@@ -1,0 +1,272 @@
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use mezon_miniapp_layout::LayoutDir;
+use mezon_miniapp_runtime::{HostLaunchConfig, MiniAppHost};
+use serde_json::json;
+
+pub struct MzaHostHandle {
+    host: Option<MiniAppHost>,
+    last_error: Option<CString>,
+}
+
+impl MzaHostHandle {
+    fn set_error(&mut self, msg: String) {
+        self.last_error = CString::new(msg).ok();
+    }
+}
+
+unsafe fn cstr_to_str<'a>(ptr: *const c_char) -> Result<&'a str, String> {
+    if ptr.is_null() {
+        return Err("Null C string pointer".into());
+    }
+    CStr::from_ptr(ptr)
+        .to_str()
+        .map_err(|_| "Invalid UTF-8 C string".to_owned())
+}
+
+#[no_mangle]
+pub extern "C" fn mza_host_create() -> *mut MzaHostHandle {
+    Box::into_raw(Box::new(MzaHostHandle {
+        host: None,
+        last_error: None,
+    }))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_destroy(handle: *mut MzaHostHandle) {
+    if !handle.is_null() {
+        drop(Box::from_raw(handle));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_load_bundle(
+    handle: *mut MzaHostHandle,
+    mza_ptr: *const u8,
+    mza_len: usize,
+    instance_id: *const c_char,
+    user_id: *const c_char,
+    display_name: *const c_char,
+    channel_id: *const c_char,
+    viewport_width: f32,
+    viewport_height: f32,
+    require_signatures: u8,
+    trusted_keys_json: *const c_char,
+) -> i32 {
+    if handle.is_null() || mza_ptr.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let bytes = std::slice::from_raw_parts(mza_ptr, mza_len);
+    let Ok(inst) = cstr_to_str(instance_id) else { h.set_error("Invalid instance_id".into()); return -1; };
+    let Ok(uid) = cstr_to_str(user_id) else { h.set_error("Invalid user_id".into()); return -1; };
+    let Ok(uname) = cstr_to_str(display_name) else { h.set_error("Invalid display_name".into()); return -1; };
+    let Ok(cid) = cstr_to_str(channel_id) else { h.set_error("Invalid channel_id".into()); return -1; };
+
+    let mut dev_keys = HashMap::new();
+    let mut reg_keys = HashMap::new();
+    if !trusted_keys_json.is_null() {
+        if let Ok(raw_json) = cstr_to_str(trusted_keys_json) {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json) {
+                if let Some(obj) = val.get("developer").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            dev_keys.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+                if let Some(obj) = val.get("registry").and_then(|v| v.as_object()) {
+                    for (k, v) in obj {
+                        if let Some(s) = v.as_str() {
+                            reg_keys.insert(k.clone(), s.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let req_sig = require_signatures != 0;
+    let cfg = HostLaunchConfig {
+        instance_id: inst,
+        user_id: uid,
+        display_name: uname,
+        channel_id: cid,
+        viewport_width,
+        viewport_height,
+        require_developer_sig: req_sig,
+        require_registry_sig: req_sig,
+        trusted_developer_keys: if req_sig { Some(&dev_keys) } else { None },
+        trusted_registry_keys: if req_sig { Some(&reg_keys) } else { None },
+        revocations: None,
+        auth_private_key_hex: None,
+        auth_public_key_hex: None,
+    };
+
+    match MiniAppHost::from_mza_bytes(bytes, cfg, None, None) {
+        Ok(host) => {
+            h.host = Some(host);
+            h.last_error = None;
+            0
+        }
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_dispatch_press(handle: *mut MzaHostHandle, node_id: u32) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.press_button(node_id) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_commit_input(
+    handle: *mut MzaHostHandle,
+    node_id: u32,
+    text_utf8: *const c_char,
+    ime_composing: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Ok(txt) = cstr_to_str(text_utf8) else {
+        h.set_error("Invalid input UTF-8".into());
+        return -1;
+    };
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.commit_input_text(node_id, txt, ime_composing != 0) {
+        Ok(_) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_update_env(
+    handle: *mut MzaHostHandle,
+    viewport_width: f32,
+    viewport_height: f32,
+    is_rtl: u8,
+    theme_token_set: u8,
+    locale_utf8: *const c_char,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let locale = cstr_to_str(locale_utf8).unwrap_or("en-US");
+    let dir = if is_rtl != 0 { LayoutDir::Rtl } else { LayoutDir::Ltr };
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.update_env(viewport_width, viewport_height, dir, theme_token_set, locale) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_compute_layout_json(handle: *mut MzaHostHandle) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    let Some(host) = &h.host else {
+        return std::ptr::null_mut();
+    };
+    let json_str = serde_json::to_string(&host.view_model.descriptors()).unwrap_or_else(|_| "[]".into());
+    CString::new(json_str).map_or(std::ptr::null_mut(), |c| c.into_raw())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_tree_snapshot_json(handle: *mut MzaHostHandle) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    let Some(host) = &h.host else {
+        return std::ptr::null_mut();
+    };
+    let snap = json!({
+        "app_id": host.manifest.id,
+        "commit_seq": host.view_model.tree.commit_seq(),
+        "node_count": host.view_model.tree.node_count(),
+        "nodes": host.view_model.descriptors(),
+    });
+    CString::new(snap.to_string()).map_or(std::ptr::null_mut(), |c| c.into_raw())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_last_error(handle: *const MzaHostHandle) -> *const c_char {
+    if handle.is_null() {
+        return std::ptr::null();
+    }
+    let h = &*handle;
+    h.last_error.as_ref().map_or(std::ptr::null(), |c| c.as_ptr())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_string_free(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn ffi_create_destroy_and_error_reporting() {
+        unsafe {
+            let h = mza_host_create();
+            assert!(!h.is_null());
+            let bad_mza = [0u8; 8];
+            let c_str = CString::new("id").unwrap();
+            let rc = mza_host_load_bundle(
+                h,
+                bad_mza.as_ptr(),
+                bad_mza.len(),
+                c_str.as_ptr(),
+                c_str.as_ptr(),
+                c_str.as_ptr(),
+                c_str.as_ptr(),
+                390.0,
+                844.0,
+                0,
+                std::ptr::null(),
+            );
+            assert_eq!(rc, -1);
+            assert!(!mza_host_last_error(h).is_null());
+            mza_host_destroy(h);
+        }
+    }
+}

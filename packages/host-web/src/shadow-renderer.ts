@@ -1,0 +1,558 @@
+import {
+  ControlMsgType,
+  EventFieldId,
+  EventKind,
+  HostTree,
+  NodeKind,
+  PropId,
+  SizeMode,
+  TokenId,
+  TypeTag,
+  encodeControlMessage,
+  tokenRadiusDp,
+  tokenSpaceDp,
+  type DecodedTlvValue,
+} from "@mezon/miniapp-wire";
+import type { MzaReader } from "@mezon/miniapp-bundle";
+import {
+  SHADOW_STYLESHEET,
+  tokenBorderColor,
+  tokenSurfaceColor,
+  tokenTextColor,
+} from "./tokens.js";
+
+export interface ShadowRendererOptions {
+  sendControlMessage: (bytes: Uint8Array) => void;
+  mintGestureToken?: () => bigint;
+  bundleReader?: MzaReader;
+  imageProxyAllowlist?: string[];
+  theme?: "light" | "dark" | "high-contrast";
+  dir?: "ltr" | "rtl";
+}
+
+function defaultGestureMint(): bigint {
+  return BigInt(Math.floor(Math.random() * 0x7fffffff) + 1);
+}
+
+export class ShadowDomRenderer {
+  private readonly shadow: ShadowRoot;
+  private readonly tree: HostTree;
+  private readonly elements = new Map<number, HTMLElement>();
+  private readonly blobUrls = new Map<number, string>();
+  private readonly inputRevisions = new Map<number, number>();
+  private readonly inputComposing = new Map<number, boolean>();
+  private eventSeq = 1;
+  private readonly mintGesture: () => bigint;
+
+  constructor(
+    private readonly hostEl: HTMLElement,
+    private readonly opts: ShadowRendererOptions
+  ) {
+    this.tree = new HostTree();
+    this.mintGesture = opts.mintGestureToken ?? defaultGestureMint;
+    this.shadow = hostEl.attachShadow({ mode: "open" });
+
+    const doc = hostEl.ownerDocument;
+    const styleEl = doc.createElement("style");
+    styleEl.textContent = SHADOW_STYLESHEET;
+    this.shadow.appendChild(styleEl);
+
+    const rootDiv = doc.createElement("div");
+    rootDiv.className = "mz-root";
+    rootDiv.dataset.nodeId = "0";
+    this.shadow.appendChild(rootDiv);
+    this.elements.set(0, rootDiv);
+
+    this.setTheme(opts.theme ?? "light");
+    this.setDir(opts.dir ?? "ltr");
+  }
+
+  getShadowRoot(): ShadowRoot {
+    return this.shadow;
+  }
+
+  getHostTree(): HostTree {
+    return this.tree;
+  }
+
+  getElement(nodeId: number): HTMLElement | undefined {
+    return this.elements.get(nodeId);
+  }
+
+  setTheme(theme: "light" | "dark" | "high-contrast"): void {
+    this.hostEl.setAttribute("data-theme", theme);
+  }
+
+  setDir(dir: "ltr" | "rtl"): void {
+    this.hostEl.setAttribute("dir", dir);
+    const root = this.elements.get(0);
+    if (root) root.dir = dir;
+  }
+
+  applyCommit(packetBytes: Uint8Array): void {
+    const startUs = Math.round(performance.now() * 1000);
+    const diff = this.tree.applyCommitBytes(packetBytes);
+    const doc = this.hostEl.ownerDocument;
+
+    for (const nodeId of diff.created) {
+      const node = this.tree.getNode(nodeId);
+      if (!node) continue;
+      const el = this.createDomElement(doc, nodeId, node.kind);
+      this.elements.set(nodeId, el);
+      const parentNode = this.tree.getNode(node.parentId ?? 0);
+      const parentEl = this.elements.get(node.parentId ?? 0);
+      if (parentEl && parentNode) {
+        const idx = parentNode.children.indexOf(nodeId);
+        const refNode = parentEl.children.item(idx) ?? null;
+        parentEl.insertBefore(el, refNode);
+      }
+    }
+
+    for (const nodeId of diff.updatedProps) {
+      this.syncProps(nodeId);
+    }
+
+    for (const nodeId of diff.updatedText) {
+      this.syncText(nodeId);
+    }
+
+    for (const parentId of diff.reorderedParents) {
+      this.syncChildrenOrder(parentId);
+    }
+
+    for (const mv of diff.moved) {
+      this.syncChildrenOrder(mv.newParentId);
+    }
+
+    for (const nodeId of diff.destroyed) {
+      const el = this.elements.get(nodeId);
+      if (el) el.remove();
+      this.elements.delete(nodeId);
+      const blob = this.blobUrls.get(nodeId);
+      if (blob) {
+        URL.revokeObjectURL(blob);
+        this.blobUrls.delete(nodeId);
+      }
+      this.inputRevisions.delete(nodeId);
+      this.inputComposing.delete(nodeId);
+    }
+
+    const durationUs = Math.max(1, Math.round(performance.now() * 1000) - startUs);
+    this.opts.sendControlMessage(
+      encodeControlMessage({
+        type: ControlMsgType.ACK_COMMIT,
+        commitSeq: this.tree.commitSeq,
+        grantedCredits: 1,
+        applyDurationUs: durationUs,
+      })
+    );
+  }
+
+  private createDomElement(doc: Document, nodeId: number, kind: number): HTMLElement {
+    let el: HTMLElement;
+    switch (kind) {
+      case NodeKind.COLUMN:
+        el = doc.createElement("div");
+        el.className = "mz-col";
+        break;
+      case NodeKind.ROW:
+        el = doc.createElement("div");
+        el.className = "mz-row";
+        break;
+      case NodeKind.STACK:
+        el = doc.createElement("div");
+        el.className = "mz-stack";
+        break;
+      case NodeKind.SPACER:
+        el = doc.createElement("div");
+        el.style.flexGrow = "1";
+        break;
+      case NodeKind.DIVIDER:
+        el = doc.createElement("hr");
+        el.className = "mz-divider";
+        break;
+      case NodeKind.SCROLL_LIST: {
+        el = doc.createElement("div");
+        el.className = "mz-scroll-list";
+        el.addEventListener("scroll", () => {
+          const node = this.tree.getNode(nodeId);
+          const hid = node?.handlers.get(EventKind.VISIBLE_RANGE_CHANGE);
+          if (!hid) return;
+          const estProp = node?.props.get(PropId.ESTIMATED_ITEM_SIZE)?.value;
+          const itemH = estProp?.tag === TypeTag.F32 ? Math.max(1, estProp.value) : 48;
+          const startIndex = Math.max(0, Math.floor(el.scrollTop / itemH));
+          const visibleCount = Math.max(1, Math.ceil((el.clientHeight || 300) / itemH));
+          this.emitUiEvent(hid, nodeId, EventKind.VISIBLE_RANGE_CHANGE, 0n, [
+            { propId: EventFieldId.START_INDEX, value: { tag: TypeTag.I32, value: startIndex } },
+            { propId: EventFieldId.END_INDEX, value: { tag: TypeTag.I32, value: startIndex + visibleCount } },
+          ]);
+        });
+        break;
+      }
+      case NodeKind.TEXT:
+      case NodeKind.RICH_TEXT:
+        el = doc.createElement(kind === NodeKind.TEXT ? "span" : "div");
+        break;
+      case NodeKind.IMAGE:
+        el = doc.createElement("img");
+        break;
+      case NodeKind.ICON:
+        el = doc.createElement("span");
+        el.setAttribute("aria-hidden", "true");
+        break;
+      case NodeKind.BUTTON: {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.className = "mz-button";
+        btn.addEventListener("click", () => {
+          const hid = this.tree.getNode(nodeId)?.handlers.get(EventKind.PRESS);
+          if (hid !== undefined) {
+            this.emitUiEvent(hid, nodeId, EventKind.PRESS, this.mintGesture(), []);
+          }
+        });
+        el = btn;
+        break;
+      }
+      case NodeKind.INPUT: {
+        const inp = doc.createElement("input");
+        inp.type = "text";
+        inp.className = "mz-input";
+        this.inputRevisions.set(nodeId, 0);
+        this.inputComposing.set(nodeId, false);
+
+        const commitInput = () => {
+          const rev = (this.inputRevisions.get(nodeId) ?? 0) + 1;
+          this.inputRevisions.set(nodeId, rev);
+          const composing = this.inputComposing.get(nodeId) ?? false;
+          this.tree.setInputState(nodeId, inp.value, rev, composing);
+          if (!composing) {
+            const hid = this.tree.getNode(nodeId)?.handlers.get(EventKind.CHANGE);
+            if (hid !== undefined) {
+              this.emitUiEvent(hid, nodeId, EventKind.CHANGE, 0n, [
+                { propId: EventFieldId.VALUE, value: { tag: TypeTag.INLINE_UTF8, value: inp.value } },
+                { propId: EventFieldId.REVISION, value: { tag: TypeTag.U32, value: rev } },
+              ]);
+            }
+          }
+        };
+
+        inp.addEventListener("compositionstart", () => {
+          this.inputComposing.set(nodeId, true);
+          this.tree.setInputState(
+            nodeId,
+            inp.value,
+            this.inputRevisions.get(nodeId) ?? 0,
+            true
+          );
+        });
+        inp.addEventListener("compositionend", () => {
+          this.inputComposing.set(nodeId, false);
+          commitInput();
+        });
+        inp.addEventListener("input", () => {
+          if (this.inputComposing.get(nodeId)) {
+            this.tree.setInputState(
+              nodeId,
+              inp.value,
+              this.inputRevisions.get(nodeId) ?? 0,
+              true
+            );
+            return;
+          }
+          commitInput();
+        });
+        inp.addEventListener("keydown", (e) => {
+          if (e.key === "Enter") {
+            const hid = this.tree.getNode(nodeId)?.handlers.get(EventKind.SUBMIT);
+            if (hid !== undefined) {
+              this.emitUiEvent(hid, nodeId, EventKind.SUBMIT, this.mintGesture(), []);
+            }
+          }
+        });
+        el = inp;
+        break;
+      }
+      case NodeKind.SWITCH: {
+        const cb = doc.createElement("input");
+        cb.type = "checkbox";
+        cb.setAttribute("role", "switch");
+        cb.addEventListener("change", () => {
+          const hid = this.tree.getNode(nodeId)?.handlers.get(EventKind.CHANGE);
+          if (hid !== undefined) {
+            this.emitUiEvent(hid, nodeId, EventKind.CHANGE, this.mintGesture(), [
+              { propId: EventFieldId.CHECKED, value: { tag: TypeTag.BOOL, value: cb.checked } },
+            ]);
+          }
+        });
+        el = cb;
+        break;
+      }
+      case NodeKind.MODAL:
+      case NodeKind.POPOVER: {
+        el = doc.createElement("div");
+        el.setAttribute("role", kind === NodeKind.MODAL ? "dialog" : "region");
+        el.style.display = "none";
+        break;
+      }
+      default:
+        el = doc.createElement("div");
+        break;
+    }
+
+    el.dataset.nodeId = String(nodeId);
+    el.dataset.kind = String(kind);
+    return el;
+  }
+
+  private emitUiEvent(
+    handlerId: number,
+    nodeId: number,
+    eventKind: number,
+    gestureToken: bigint,
+    fields: Array<{ propId: number; value: any }>
+  ): void {
+    const eventSeq = this.eventSeq++;
+    this.opts.sendControlMessage(
+      encodeControlMessage({
+        type: ControlMsgType.UI_EVENT,
+        handlerId,
+        nodeId,
+        eventKind,
+        eventSeq,
+        userGestureToken: gestureToken,
+        fields,
+      })
+    );
+  }
+
+  private resolveSpace(tlv: DecodedTlvValue | undefined): string | undefined {
+    const v = tlv?.value;
+    if (!v) return undefined;
+    if (v.tag === TypeTag.TOKEN_ID) {
+      const dp = tokenSpaceDp(v.value);
+      return dp !== undefined ? `${dp}px` : undefined;
+    }
+    if (v.tag === TypeTag.F32) return `${v.value}px`;
+    return undefined;
+  }
+
+  private resolveSize(tlv: DecodedTlvValue | undefined): string | undefined {
+    const v = tlv?.value;
+    if (!v || v.tag !== TypeTag.SIZE_SPEC) return undefined;
+    if (v.mode === SizeMode.HUG) return "fit-content";
+    if (v.mode === SizeMode.FILL) return "100%";
+    return `${v.dp ?? 0}px`;
+  }
+
+  private syncProps(nodeId: number): void {
+    const node = this.tree.getNode(nodeId);
+    const el = this.elements.get(nodeId);
+    if (!node || !el) return;
+
+    const props = node.props;
+    const w = this.resolveSize(props.get(PropId.WIDTH));
+    if (w !== undefined) el.style.width = w;
+    const h = this.resolveSize(props.get(PropId.HEIGHT));
+    if (h !== undefined) el.style.height = h;
+
+    const minW = this.resolveSize(props.get(PropId.MIN_WIDTH));
+    if (minW !== undefined) el.style.minWidth = minW;
+    const maxW = this.resolveSize(props.get(PropId.MAX_WIDTH));
+    if (maxW !== undefined) el.style.maxWidth = maxW;
+    const minH = this.resolveSize(props.get(PropId.MIN_HEIGHT));
+    if (minH !== undefined) el.style.minHeight = minH;
+    const maxH = this.resolveSize(props.get(PropId.MAX_HEIGHT));
+    if (maxH !== undefined) el.style.maxHeight = maxH;
+
+    const weight = props.get(PropId.WEIGHT)?.value;
+    if (weight?.tag === TypeTag.F32) {
+      el.style.flex = `${weight.value} 1 0px`;
+    }
+
+    const gap = this.resolveSpace(props.get(PropId.GAP));
+    if (gap !== undefined) el.style.gap = gap;
+
+    const pad = this.resolveSpace(props.get(PropId.PADDING));
+    if (pad !== undefined) el.style.padding = pad;
+    const padX = this.resolveSpace(props.get(PropId.PADDING_X));
+    if (padX !== undefined) el.style.paddingInline = padX;
+    const padY = this.resolveSpace(props.get(PropId.PADDING_Y));
+    if (padY !== undefined) el.style.paddingBlock = padY;
+    const padStart = this.resolveSpace(props.get(PropId.PADDING_START));
+    if (padStart !== undefined) el.style.paddingInlineStart = padStart;
+    const padEnd = this.resolveSpace(props.get(PropId.PADDING_END));
+    if (padEnd !== undefined) el.style.paddingInlineEnd = padEnd;
+    const padTop = this.resolveSpace(props.get(PropId.PADDING_TOP));
+    if (padTop !== undefined) el.style.paddingTop = padTop;
+    const padBottom = this.resolveSpace(props.get(PropId.PADDING_BOTTOM));
+    if (padBottom !== undefined) el.style.paddingBottom = padBottom;
+
+    const align = props.get(PropId.ALIGN)?.value;
+    if (align?.tag === TypeTag.I32) {
+      const map = ["flex-start", "center", "flex-end", "stretch"];
+      el.style.alignItems = map[align.value] ?? "stretch";
+    }
+    const justify = props.get(PropId.JUSTIFY)?.value;
+    if (justify?.tag === TypeTag.I32) {
+      const map = ["flex-start", "center", "flex-end", "space-between"];
+      el.style.justifyContent = map[justify.value] ?? "flex-start";
+    }
+
+    const overflow = props.get(PropId.OVERFLOW)?.value;
+    if (overflow?.tag === TypeTag.I32) {
+      el.style.overflow = overflow.value === 1 ? "hidden" : "visible";
+    }
+
+    const surface = props.get(PropId.SURFACE)?.value;
+    if (surface?.tag === TypeTag.TOKEN_ID) {
+      const css = tokenSurfaceColor(surface.value);
+      if (css) el.style.backgroundColor = css;
+    }
+
+    const tone = props.get(PropId.TONE)?.value;
+    if (tone?.tag === TypeTag.TOKEN_ID) {
+      const css = tokenTextColor(tone.value);
+      if (css) el.style.color = css;
+    }
+
+    const border = props.get(PropId.BORDER)?.value;
+    if (border?.tag === TypeTag.TOKEN_ID) {
+      const css = tokenBorderColor(border.value);
+      if (css) el.style.border = `1px solid ${css}`;
+    }
+
+    const radius = props.get(PropId.RADIUS)?.value;
+    if (radius?.tag === TypeTag.TOKEN_ID) {
+      const dp = tokenRadiusDp(radius.value);
+      if (dp !== undefined) el.style.borderRadius = `${dp}px`;
+    } else if (radius?.tag === TypeTag.F32) {
+      el.style.borderRadius = `${radius.value}px`;
+    }
+
+    const variant = props.get(PropId.VARIANT)?.value;
+    if (variant?.tag === TypeTag.STRING_REF) {
+      el.setAttribute("data-variant", variant.text);
+    } else if (variant?.tag === TypeTag.TOKEN_ID) {
+      if (variant.value === TokenId.TYPE_TITLE) {
+        el.style.fontSize = "18px";
+        el.style.fontWeight = "700";
+      } else if (variant.value === TokenId.TYPE_SUBTITLE) {
+        el.style.fontSize = "15px";
+        el.style.fontWeight = "600";
+      } else if (variant.value === TokenId.TYPE_CAPTION) {
+        el.style.fontSize = "12px";
+      } else if (variant.value === TokenId.TYPE_MONO) {
+        el.style.fontFamily = "monospace";
+      }
+    }
+
+    const label = props.get(PropId.LABEL)?.value;
+    if (label?.tag === TypeTag.STRING_REF && node.kind === NodeKind.BUTTON) {
+      el.textContent = label.text;
+    }
+
+    const placeholder = props.get(PropId.PLACEHOLDER)?.value;
+    if (placeholder?.tag === TypeTag.STRING_REF && node.kind === NodeKind.INPUT) {
+      (el as HTMLInputElement).placeholder = placeholder.text;
+    }
+
+    const maxLen = props.get(PropId.MAX_LENGTH)?.value;
+    if (maxLen?.tag === TypeTag.I32 && node.kind === NodeKind.INPUT) {
+      (el as HTMLInputElement).maxLength = maxLen.value;
+    }
+
+    const disabled = props.get(PropId.DISABLED)?.value;
+    if (disabled?.tag === TypeTag.BOOL && ("disabled" in el)) {
+      (el as HTMLButtonElement | HTMLInputElement).disabled = disabled.value;
+    }
+
+    const checked = props.get(PropId.CHECKED)?.value;
+    if (checked?.tag === TypeTag.BOOL && node.kind === NodeKind.SWITCH) {
+      (el as HTMLInputElement).checked = checked.value;
+    }
+
+    const open = props.get(PropId.OPEN)?.value;
+    if (open?.tag === TypeTag.BOOL && (node.kind === NodeKind.MODAL || node.kind === NodeKind.POPOVER)) {
+      el.style.display = open.value ? "flex" : "none";
+    }
+
+    const src = props.get(PropId.SRC)?.value;
+    if (src?.tag === TypeTag.STRING_REF && node.kind === NodeKind.IMAGE) {
+      this.applyImageSrc(nodeId, el as HTMLImageElement, src.text);
+    }
+
+    const iconName = props.get(PropId.ICON_NAME)?.value;
+    if (iconName?.tag === TypeTag.STRING_REF && node.kind === NodeKind.ICON) {
+      el.dataset.icon = iconName.text;
+      el.textContent = `[${iconName.text}]`;
+    }
+
+    // Accessibility attributes
+    const role = props.get(PropId.ROLE)?.value;
+    if (role?.tag === TypeTag.STRING_REF) el.setAttribute("role", role.text);
+    const a11yLabel = props.get(PropId.ACCESSIBILITY_LABEL)?.value;
+    if (a11yLabel?.tag === TypeTag.STRING_REF) el.setAttribute("aria-label", a11yLabel.text);
+    const a11yHint = props.get(PropId.ACCESSIBILITY_HINT)?.value;
+    if (a11yHint?.tag === TypeTag.STRING_REF) el.setAttribute("aria-description", a11yHint.text);
+    const live = props.get(PropId.LIVE_REGION)?.value;
+    if (live?.tag === TypeTag.STRING_REF) el.setAttribute("aria-live", live.text);
+    const focusOrder = props.get(PropId.FOCUS_ORDER)?.value;
+    if (focusOrder?.tag === TypeTag.I32) el.tabIndex = focusOrder.value;
+  }
+
+  private applyImageSrc(nodeId: number, img: HTMLImageElement, src: string): void {
+    if (src.startsWith("asset://")) {
+      const assetPath = src.slice("asset://".length);
+      if (this.opts.bundleReader?.hasFile(assetPath)) {
+        const bytes = this.opts.bundleReader.readFile(assetPath);
+        const mime = assetPath.endsWith(".svg")
+          ? "image/svg+xml"
+          : assetPath.endsWith(".jpg") || assetPath.endsWith(".jpeg")
+            ? "image/jpeg"
+            : "image/png";
+        const prev = this.blobUrls.get(nodeId);
+        if (prev) URL.revokeObjectURL(prev);
+        const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
+        this.blobUrls.set(nodeId, blobUrl);
+        img.src = blobUrl;
+        return;
+      }
+      img.removeAttribute("src");
+      img.alt = "Missing asset";
+      return;
+    }
+    try {
+      const u = new URL(src);
+      const allowed = this.opts.imageProxyAllowlist ?? [];
+      if (u.protocol === "https:" && allowed.includes(u.origin)) {
+        img.src = src;
+        return;
+      }
+    } catch {
+      // Invalid URL blocked
+    }
+    img.removeAttribute("src");
+    img.dataset.blockedSrc = src;
+  }
+
+  private syncText(nodeId: number): void {
+    const node = this.tree.getNode(nodeId);
+    const el = this.elements.get(nodeId);
+    if (!node || !el) return;
+    if (node.kind === NodeKind.INPUT) {
+      (el as HTMLInputElement).value = node.text;
+    } else {
+      el.textContent = node.text;
+    }
+  }
+
+  private syncChildrenOrder(parentId: number): void {
+    const parentNode = this.tree.getNode(parentId);
+    const parentEl = this.elements.get(parentId);
+    if (!parentNode || !parentEl) return;
+    for (const cid of parentNode.children) {
+      const childEl = this.elements.get(cid);
+      if (childEl) parentEl.appendChild(childEl);
+    }
+  }
+}

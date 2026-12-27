@@ -1,0 +1,9 @@
+{
+  "name": "@mezon/example-standup-bot",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@mezon/miniapp-sdk": "*"
+  }
+}

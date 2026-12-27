@@ -1,0 +1,252 @@
+export type HostPlatform = "web" | "desktop" | "android" | "ios";
+export type ViewportClass = "compact" | "regular";
+export type HostTheme = "light" | "dark" | "high-contrast";
+export type HostDir = "ltr" | "rtl";
+
+export interface SafeAreaInsets {
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+}
+
+export interface HostInfo {
+  readonly platform: HostPlatform;
+  readonly viewport: ViewportClass;
+  readonly widthDp: number;
+  readonly heightDp: number;
+  readonly safeArea: SafeAreaInsets;
+  readonly theme: HostTheme;
+  readonly locale: string;
+  readonly dir: HostDir;
+  readonly hostVersion: string;
+  supports(feature: string): boolean;
+}
+
+export interface ScopedUser {
+  readonly scopedId: string;
+  readonly displayName: string;
+  readonly avatarAsset?: string;
+}
+
+export interface ScopedChannel {
+  readonly scopedId: string;
+  readonly type: "dm" | "group" | "thread" | "channel";
+}
+
+export interface KvCapability {
+  get(key: string): Promise<string | null>;
+  set(key: string, value: string): Promise<void>;
+  delete(key: string): Promise<void>;
+  listKeys(prefix?: string): Promise<string[]>;
+  usageBytes(): Promise<number>;
+}
+
+export interface AuthCapability {
+  getToken(options: { audience: string }): Promise<string>;
+}
+
+export interface NetRequestInit {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+}
+
+export interface NetResponse {
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export interface NetCapability {
+  fetch(url: string, init?: NetRequestInit): Promise<NetResponse>;
+}
+
+export interface ChatCardInput {
+  title: string;
+  subtitle?: string;
+  body?: string;
+  deepLink?: string;
+}
+
+export interface ChatCapability {
+  canPostCard(): boolean;
+  postCard(card: ChatCardInput, options: { gestureToken: string }): Promise<void>;
+  replyInteraction(payload: Record<string, unknown>, options: { gestureToken: string }): Promise<void>;
+  openDeepLink(target: string): Promise<void>;
+}
+
+export interface Capabilities {
+  readonly kv: KvCapability;
+  readonly auth: AuthCapability;
+  readonly net: NetCapability;
+  readonly chat: ChatCapability;
+}
+
+export interface Logger {
+  debug(message: string, meta?: Record<string, unknown>): void;
+  info(message: string, meta?: Record<string, unknown>): void;
+  warn(message: string, meta?: Record<string, unknown>): void;
+  error(message: string, meta?: Record<string, unknown>): void;
+}
+
+export interface AppContext {
+  readonly instanceId: string;
+  readonly user: ScopedUser;
+  readonly channel: ScopedChannel;
+  readonly host: HostInfo;
+  readonly caps: Capabilities;
+  readonly log: Logger;
+  onMount(cb: () => void | Promise<void>): void;
+  onHostUpdate(cb: (host: HostInfo) => void): void;
+  onSuspend(cb: () => void | Promise<void>): void;
+  onResume(cb: () => void): void;
+  onUnmount(cb: () => void | Promise<void>): void;
+}
+
+export type SizeValue = "hug" | "fill" | number;
+export type SpaceToken = "xs" | "sm" | "md" | "lg" | "xl" | `space.${"xs" | "sm" | "md" | "lg" | "xl"}` | number;
+export type RadiusToken = "xs" | "sm" | "md" | "lg" | "xl" | `radius.${"xs" | "sm" | "md" | "lg" | "xl"}` | number;
+export type SurfaceToken = "canvas" | "card" | "elevated" | "subtle" | `surface.${"canvas" | "card" | "elevated" | "subtle"}`;
+export type ToneToken = "primary" | "secondary" | "muted" | "onAccent" | "danger" | `text.${"primary" | "secondary" | "muted" | "onAccent" | "danger"}` | `status.${"success" | "warning" | "danger" | "info"}`;
+export type TextVariant = "title" | "subtitle" | "body" | "caption" | "mono" | `type.${"title" | "subtitle" | "body" | "caption" | "mono"}`;
+export type AlignMode = "start" | "center" | "end" | "stretch";
+export type JustifyMode = "start" | "center" | "end" | "space-between";
+
+export type MaybeGetter<T> = T | (() => T);
+
+export interface PressEvent {
+  nodeId: number;
+  gestureToken: string;
+}
+
+export interface InputChangeEvent {
+  nodeId: number;
+  value: string;
+  revision: number;
+}
+
+export interface SwitchChangeEvent {
+  nodeId: number;
+  checked: boolean;
+}
+
+export interface VisibleRangeEvent {
+  nodeId: number;
+  startIndex: number;
+  endIndex: number;
+  anchorKey?: string;
+}
+
+export interface CommonProps {
+  key?: string | number;
+  width?: MaybeGetter<SizeValue>;
+  height?: MaybeGetter<SizeValue>;
+  minWidth?: MaybeGetter<number>;
+  maxWidth?: MaybeGetter<number>;
+  minHeight?: MaybeGetter<number>;
+  maxHeight?: MaybeGetter<number>;
+  weight?: MaybeGetter<number>;
+  padding?: MaybeGetter<SpaceToken>;
+  paddingX?: MaybeGetter<SpaceToken>;
+  paddingY?: MaybeGetter<SpaceToken>;
+  paddingStart?: MaybeGetter<SpaceToken>;
+  paddingEnd?: MaybeGetter<SpaceToken>;
+  paddingTop?: MaybeGetter<SpaceToken>;
+  paddingBottom?: MaybeGetter<SpaceToken>;
+  surface?: MaybeGetter<SurfaceToken>;
+  border?: MaybeGetter<"subtle" | "strong" | "focus" | `border.${"subtle" | "strong" | "focus"}`>;
+  radius?: MaybeGetter<RadiusToken>;
+  overflow?: MaybeGetter<"visible" | "clip">;
+  role?: MaybeGetter<string>;
+  accessibilityLabel?: MaybeGetter<string>;
+  accessibilityHint?: MaybeGetter<string>;
+  liveRegion?: MaybeGetter<"none" | "polite" | "assertive">;
+  focusOrder?: MaybeGetter<number>;
+  enter?: MaybeGetter<string>;
+  transition?: MaybeGetter<string>;
+  children?: unknown;
+}
+
+export interface LayoutContainerProps extends CommonProps {
+  gap?: MaybeGetter<SpaceToken>;
+  align?: MaybeGetter<AlignMode>;
+  justify?: MaybeGetter<JustifyMode>;
+}
+
+export interface InputHandle {
+  setValue(text: string): void;
+  getRevision(): number;
+}
+
+export interface ScrollListProps extends CommonProps {
+  itemCount: MaybeGetter<number>;
+  estimatedItemSize: MaybeGetter<number>;
+  overscanCount?: MaybeGetter<number>;
+  onVisibleRangeChange?: (ev: VisibleRangeEvent) => void;
+}
+
+export interface TextProps extends CommonProps {
+  value: MaybeGetter<string>;
+  variant?: MaybeGetter<TextVariant>;
+  tone?: MaybeGetter<ToneToken>;
+}
+
+export interface ButtonProps extends CommonProps {
+  label: MaybeGetter<string>;
+  variant?: MaybeGetter<"primary" | "secondary" | "ghost" | "danger">;
+  disabled?: MaybeGetter<boolean>;
+  onPress?: (ev: PressEvent) => void;
+}
+
+export interface InputProps extends CommonProps {
+  placeholder?: MaybeGetter<string>;
+  maxLength?: MaybeGetter<number>;
+  disabled?: MaybeGetter<boolean>;
+  includeComposing?: MaybeGetter<boolean>;
+  inputRef?: (handle: InputHandle) => void;
+  onChange?: (ev: InputChangeEvent) => void;
+  onSubmit?: (ev: PressEvent) => void;
+  onFocus?: () => void;
+  onBlur?: () => void;
+}
+
+export interface SwitchProps extends CommonProps {
+  checked: MaybeGetter<boolean>;
+  label?: MaybeGetter<string>;
+  disabled?: MaybeGetter<boolean>;
+  onChange?: (ev: SwitchChangeEvent) => void;
+}
+
+export interface ImageProps extends CommonProps {
+  src: MaybeGetter<string>;
+}
+
+export interface IconProps extends CommonProps {
+  name: MaybeGetter<string>;
+  tone?: MaybeGetter<ToneToken>;
+}
+
+export interface OverlayProps extends CommonProps {
+  open: MaybeGetter<boolean>;
+  onDismiss?: () => void;
+}
+
+export interface IntrinsicElements {
+  column: LayoutContainerProps;
+  row: LayoutContainerProps;
+  stack: LayoutContainerProps;
+  spacer: CommonProps;
+  divider: CommonProps;
+  scrollList: ScrollListProps;
+  text: TextProps;
+  richText: TextProps;
+  image: ImageProps;
+  icon: IconProps;
+  button: ButtonProps;
+  input: InputProps;
+  switch: SwitchProps;
+  modal: OverlayProps;
+  popover: OverlayProps;
+}

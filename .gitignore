@@ -1,0 +1,9 @@
+node_modules/
+dist/
+target/
+.mezon-dev/
+*.tsbuildinfo
+*.mza
+!examples/**/fixtures/*.mza
+*.log
+.DS_Store

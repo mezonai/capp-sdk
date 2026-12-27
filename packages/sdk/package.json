@@ -1,0 +1,29 @@
+{
+  "name": "@mezon/miniapp-sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "main": "./dist/src/index.js",
+  "types": "./dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./jsx-runtime": {
+      "types": "./dist/src/jsx-runtime.d.ts",
+      "default": "./dist/src/jsx-runtime.js"
+    },
+    "./jsx-dev-runtime": {
+      "types": "./dist/src/jsx-runtime.d.ts",
+      "default": "./dist/src/jsx-runtime.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -b",
+    "test": "node --test dist/test/*.test.js"
+  },
+  "dependencies": {
+    "@mezon/miniapp-runtime": "*",
+    "@mezon/miniapp-wire": "*"
+  }
+}

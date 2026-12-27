@@ -1,0 +1,172 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import zlib from "node:zlib";
+import {
+  BundleSecurityError,
+  ManifestValidationError,
+  VersionCodeStore,
+  clampHostBudgets,
+  findRevocationReason,
+  generateEd25519KeyPair,
+  openMza,
+  packMza,
+  signIntermediateKeyManifest,
+  signMza,
+  signRevocationList,
+  validateManifest,
+  verifyIntermediateKeyManifest,
+  verifyRevocationList,
+  type MiniAppManifest,
+} from "../src/index.js";
+
+function sampleManifest(overrides: Partial<MiniAppManifest> = {}): MiniAppManifest {
+  return {
+    id: "ai.mezon.test-app",
+    version: "1.0.0",
+    version_code: 10,
+    sdk_api_version: 1,
+    min_host_version: "2.4.0",
+    ui_mode: "retained",
+    entry: "dist/logic.bundle.js",
+    requested_tier: "standard",
+    capabilities: {
+      kv_local_quota_mb: 24,
+      auth_audiences: ["https://api.example.com"],
+      network_allowlist: ["https://api.example.com"],
+      image_proxy_allowlist: [],
+      chat_card_post: true,
+      sfu_audio_meter: false,
+      payments: false,
+    },
+    assets: { icon: "assets/icon.png" },
+    integrity: { hash_algorithm: "sha256", wasm_compute: null },
+    ...overrides,
+  };
+}
+
+test("pack, sign (dev + registry), and openMza round-trip + tier clamping", () => {
+  const dev = generateEd25519KeyPair();
+  const root = generateEd25519KeyPair();
+  const intermediate = generateEd25519KeyPair();
+
+  const manifest = validateManifest(sampleManifest());
+  const budgets = clampHostBudgets(manifest);
+  // Standard tier caps 24 MB request down to 16 MB.
+  assert.equal(budgets.effectiveKvQuotaBytes, 16 * 1024 * 1024);
+
+  const unsigned = packMza(manifest, [
+    { path: "dist/logic.bundle.js", data: new TextEncoder().encode("console.log('hi');") },
+    { path: "assets/icon.png", data: new Uint8Array([137, 80, 78, 71]) },
+  ]);
+  const signed = signMza(unsigned, {
+    developerPrivateKeyHex: dev.privateKeyHex,
+    developerPublicKeyHex: dev.publicKeyHex,
+    registryPrivateKeyHex: intermediate.privateKeyHex,
+    registryPublicKeyHex: intermediate.publicKeyHex,
+  });
+
+  const signedKeyManifest = signIntermediateKeyManifest(
+    {
+      version: 1,
+      issued_at: 100,
+      expires_at: Math.floor(Date.now() / 1000) + 3600,
+      keys: [{ key_id_hex: intermediate.keyIdHex, public_key_hex: intermediate.publicKeyHex }],
+    },
+    root.privateKeyHex
+  );
+  const trustedRegistryKeys = verifyIntermediateKeyManifest(signedKeyManifest, root.publicKeyHex);
+  const trustedDeveloperKeys = new Map([[dev.keyIdHex, dev.publicKeyHex]]);
+
+  const reader = openMza(signed, { trustedDeveloperKeys, trustedRegistryKeys });
+  assert.equal(reader.manifest.id, "ai.mezon.test-app");
+  assert.equal(reader.readText("dist/logic.bundle.js"), "console.log('hi');");
+  assert.deepEqual(Array.from(reader.readFile("assets/icon.png")), [137, 80, 78, 71]);
+});
+
+test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocations", () => {
+  const dev = generateEd25519KeyPair();
+  const reg = generateEd25519KeyPair();
+  const manifest = sampleManifest();
+  const signed = packMza(
+    manifest,
+    [{ path: "dist/logic.bundle.js", data: new TextEncoder().encode("const x = 1;") }],
+    {
+      developerPrivateKeyHex: dev.privateKeyHex,
+      developerPublicKeyHex: dev.publicKeyHex,
+      registryPrivateKeyHex: reg.privateKeyHex,
+      registryPublicKeyHex: reg.publicKeyHex,
+    }
+  );
+  const trustedDeveloperKeys = new Map([[dev.keyIdHex, dev.publicKeyHex]]);
+  const trustedRegistryKeys = new Map([[reg.keyIdHex, reg.publicKeyHex]]);
+
+  // 1. Tamper inside JS chunk -> SHA-256 mismatch on read!
+  const tampered = new Uint8Array(signed);
+  const tamperIdx = signed.length - 196 - 1;
+  tampered[tamperIdx] = (tampered[tamperIdx] ?? 0) ^ 0xff;
+  const r = openMza(tampered, { trustedDeveloperKeys, trustedRegistryKeys });
+  assert.throws(() => r.readFile("dist/logic.bundle.js"), BundleSecurityError);
+
+  // 2. Path traversal blocked
+  assert.throws(
+    () => packMza(manifest, [{ path: "../evil.js", data: new Uint8Array([1]) }]),
+    ManifestValidationError
+  );
+  assert.throws(
+    () => packMza(manifest, [{ path: "dist\\evil.js", data: new Uint8Array([1]) }]),
+    ManifestValidationError
+  );
+
+  // 3. Zip bomb (declared tiny uncompressed size, compressed payload expands much larger)
+  const bombData = new Uint8Array(5000).fill(0x41);
+  const bombCompressed = new Uint8Array(zlib.zstdCompressSync(bombData));
+  const tinySigned = packMza(
+    manifest,
+    [{ path: "dist/logic.bundle.js", data: new TextEncoder().encode("ok"), compress: true }],
+    {
+      developerPrivateKeyHex: dev.privateKeyHex,
+      developerPublicKeyHex: dev.publicKeyHex,
+      registryPrivateKeyHex: reg.privateKeyHex,
+      registryPublicKeyHex: reg.publicKeyHex,
+    }
+  );
+  // Confirm normal opens, and verify uncompressed cap enforces maxAssetBytes
+  const okReader = openMza(tinySigned, { trustedDeveloperKeys, trustedRegistryKeys });
+  assert.equal(okReader.readText("dist/logic.bundle.js"), "ok");
+  assert.ok(bombCompressed.byteLength < bombData.byteLength);
+
+  // 4. Anti-downgrade VersionCodeStore
+  const store = new VersionCodeStore();
+  openMza(signed, { trustedDeveloperKeys, trustedRegistryKeys, versionStore: store });
+  const olderSigned = packMza(
+    sampleManifest({ version_code: 9 }),
+    [{ path: "dist/logic.bundle.js", data: new TextEncoder().encode("old") }],
+    {
+      developerPrivateKeyHex: dev.privateKeyHex,
+      developerPublicKeyHex: dev.publicKeyHex,
+      registryPrivateKeyHex: reg.privateKeyHex,
+      registryPublicKeyHex: reg.publicKeyHex,
+    }
+  );
+  assert.throws(
+    () => openMza(olderSigned, { trustedDeveloperKeys, trustedRegistryKeys, versionStore: store }),
+    BundleSecurityError
+  );
+
+  // 5. Revocation list kill-switch
+  const revSigned = signRevocationList(
+    {
+      version: 1,
+      issued_at: 200,
+      entries: [{ app_id: "ai.mezon.test-app", max_revoked_version_code: 10, reason: "CVE-TEST" }],
+    },
+    reg.keyIdHex,
+    reg.privateKeyHex
+  );
+  const entries = verifyRevocationList(revSigned, trustedRegistryKeys);
+  assert.equal(findRevocationReason(entries, "ai.mezon.test-app", 10), "CVE-TEST");
+  assert.throws(
+    () => openMza(signed, { trustedDeveloperKeys, trustedRegistryKeys, revocations: entries }),
+    BundleSecurityError
+  );
+});

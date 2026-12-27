@@ -1,0 +1,15 @@
+[package]
+name = "mezon-miniapp-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[dependencies]
+mezon-miniapp-wire = { path = "../mezon-miniapp-wire" }
+mezon-miniapp-bundle = { path = "../mezon-miniapp-bundle" }
+mezon-miniapp-layout = { path = "../mezon-miniapp-layout" }
+mezon-miniapp-runtime = { path = "../mezon-miniapp-runtime" }
+serde_json.workspace = true
