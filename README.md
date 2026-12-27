@@ -65,3 +65,12 @@
 | **Phase 1: Retained UI Core** | Native chat apps, forms, polls, dashboards, workflows | Indexed `.mza` + two-layer Ed25519 signing + kill-switch; cross-origin sandboxed Web `<iframe>` + `QuickJS-ng` (Desktop/Mobile); TLV binary Wire Protocol + credit backpressure; fine-grained TSX SDK (`ctx.caps`, `caps.kv`, `caps.auth`, `caps.net`, `caps.chat`); 15 native UI primitives with host-owned `input`, virtualized `scrollList`, `Shadow DOM`, and `Taffy` parity. |
 | **Phase 2: 2D Surface & Core Wasm** | Charts, audio meters, whiteboards, casual 2D games, heavy math | Side-channel `surface2d` vector/sprite draw-command ring (Canvas2D / Skia / CoreGraphics / GPUI paths); optional Core Wasm (MVP) compute module with narrow typed-array ABI (`wasmi` interpreter-bounded on iOS); `caps.media` (`sfu_audio_meter`). |
 | **Phase 3: WebView Games & Payments** | Full 3D/engine HTML5 games & digital commerce | Separate `"ui_mode": "webview"` modal/stage runtime for Godot/Unity/WebGL/WebGPU games; `caps.payments` routed through Apple StoreKit IAP / Google Play Billing for digital goods. |
+
+---
+
+## Examples
+
+| Example | Description |
+| :--- | :--- |
+| [Standup Bot](examples/standup-bot/src/app.tsx) | Minimal counter & standup note Capp demonstrating `createSignal`, `<For>`, `ctx.caps.kv`, and gesture-gated `ctx.caps.chat.postCard` (used by cross-platform conformance tests). |
+| [Team Poll & Voting](examples/team-poll/README.md) | Full-featured Capp exercising `<scrollList>`, `<switch>`, `<modal>`, `<image src="asset://...">`, `<icon>`, `<divider>`, `<spacer>`, `inputRef`, `ctx.caps.kv`, `ctx.caps.auth`, `ctx.caps.net`, and `ctx.caps.chat`. |

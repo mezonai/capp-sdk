@@ -1,0 +1,15 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "rootDir": ".",
+    "outDir": "./dist"
+  },
+  "references": [
+    { "path": "../../packages/wire" },
+    { "path": "../../packages/bundle" },
+    { "path": "../../packages/sdk" },
+    { "path": "../../packages/host-web" },
+    { "path": "../../packages/cli" }
+  ],
+  "include": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts"]
+}

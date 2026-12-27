@@ -8,9 +8,9 @@
     "conformance"
   ],
   "scripts": {
-    "build": "tsc -b packages/wire packages/bundle packages/runtime packages/sdk packages/host-web packages/cli conformance",
+    "build": "tsc -b packages/wire packages/bundle packages/runtime packages/sdk packages/host-web packages/cli conformance examples/team-poll",
     "test": "npm run test:ts && npm run test:rust && npm run test:conformance",
-    "test:ts": "node --test packages/wire/dist/test/*.test.js packages/bundle/dist/test/*.test.js packages/runtime/dist/test/*.test.js packages/sdk/dist/test/*.test.js packages/host-web/dist/test/*.test.js packages/cli/dist/test/*.test.js",
+    "test:ts": "node --test packages/wire/dist/test/*.test.js packages/bundle/dist/test/*.test.js packages/runtime/dist/test/*.test.js packages/sdk/dist/test/*.test.js packages/host-web/dist/test/*.test.js packages/cli/dist/test/*.test.js examples/team-poll/dist/test/*.test.js",
     "test:rust": "cargo test --workspace",
     "test:conformance": "node --test conformance/dist/test/*.test.js"
   },
