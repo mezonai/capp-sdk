@@ -6,11 +6,11 @@ import {
   packMza,
   validateManifest,
   type BundleInputFile,
-  type MiniAppManifest,
-} from "@mezon/miniapp-bundle";
+  type CappManifest,
+} from "@mezon/capp-bundle";
 
 export interface BuildResult {
-  manifest: MiniAppManifest;
+  manifest: CappManifest;
   bundleJsPath: string;
   mzaPath: string;
   mzaBytes: Uint8Array;
@@ -64,12 +64,12 @@ export async function buildProject(projectDir: string, outFile?: string): Promis
     nodePaths,
     bundle: true,
     format: "iife",
-    globalName: "__MEZON_MINIAPP__",
+    globalName: "__MEZON_CAPP__",
     platform: "neutral",
     mainFields: ["module", "main"],
     target: "es2022",
     jsx: "automatic",
-    jsxImportSource: "@mezon/miniapp-sdk",
+    jsxImportSource: "@mezon/capp-sdk",
     minify: false,
     sourcemap: false,
     legalComments: "none",

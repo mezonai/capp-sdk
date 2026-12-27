@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { openMza } from "@mezon/miniapp-bundle";
+import { openMza } from "@mezon/capp-bundle";
 import {
   buildProject,
   initProject,
@@ -38,7 +38,7 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
       trustedRegistryKeys: new Map([[regKp.keyIdHex, regKp.publicKeyHex]]),
     });
     assert.equal(reader.manifest.id, "ai.mezon.cli-demo");
-    assert.match(reader.readText("dist/logic.bundle.js"), /__MEZON_MINIAPP__/);
+    assert.match(reader.readText("dist/logic.bundle.js"), /__MEZON_CAPP__/);
 
     // Clean doctor pass
     const okReport = runDoctor(appDir);

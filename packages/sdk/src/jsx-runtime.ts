@@ -62,7 +62,7 @@ export function flattenChildren(input: unknown, out: VNode[] = []): VNode[] {
   return out;
 }
 
-export const Fragment = Symbol.for("mezon.miniapp.fragment");
+export const Fragment = Symbol.for("mezon.capp.fragment");
 
 export function jsx(
   type: unknown,

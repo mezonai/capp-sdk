@@ -3,9 +3,9 @@ use std::env;
 use std::fs;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use mezon_miniapp_layout::LayoutDir;
-use mezon_miniapp_runtime::{HostLaunchConfig, MiniAppHost};
-use mezon_miniapp_wire::{node_kind, prop_id, TlvValue};
+use mezon_capp_layout::LayoutDir;
+use mezon_capp_runtime::{HostLaunchConfig, CappHost};
+use mezon_capp_wire::{node_kind, prop_id, TlvValue};
 use serde_json::{json, Value};
 
 fn main() {
@@ -37,7 +37,7 @@ fn main() {
         }
     }
 
-    let mut host = MiniAppHost::from_mza_bytes(
+    let mut host = CappHost::from_mza_bytes(
         &mza_bytes,
         HostLaunchConfig {
             instance_id: "conf-inst-1",
@@ -57,7 +57,7 @@ fn main() {
         None,
         None,
     )
-    .expect("MiniAppHost failed to load TS-built .mza in QuickJS-ng");
+    .expect("CappHost failed to load TS-built .mza in QuickJS-ng");
 
     // Locate first button ("+1 Cleared Blockers"), share button ("Share to Chat"), and input node
     let descriptors = host.view_model.descriptors();

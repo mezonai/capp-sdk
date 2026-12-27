@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) · [Architecture](architecture.md) · [Rollout & Tooling](rollout-and-tooling.md)
 
-Every Mezon mini-app is packaged as a signed, indexed `.mza` archive with declarative permissions and host-enforced resource ceilings.
+Every Mezon capp is packaged as a signed, indexed `.mza` archive with declarative permissions and host-enforced resource ceilings.
 
 ---
 
@@ -103,7 +103,7 @@ The manifest declares app identity, version constraints, UI mode, capabilities, 
 
 ## 3. Host-Enforced Resource Ceilings by Tier
 
-Mini-apps **cannot raise their own sandbox limits** via manifest configuration. The host looks up `requested_tier` (verified against the Registry-signed manifest) and enforces hard ceilings:
+Capps **cannot raise their own sandbox limits** via manifest configuration. The host looks up `requested_tier` (verified against the Registry-signed manifest) and enforces hard ceilings:
 
 | Resource / Limit | `"standard"` Tier Ceiling | `"elevated"` Tier Ceiling (Reviewed) | Enforcement Mechanism |
 | :--- | :--- | :--- | :--- |
@@ -132,7 +132,7 @@ Mini-apps **cannot raise their own sandbox limits** via manifest configuration. 
 
 | Threat Vector | Attack Scenario | Mitigation |
 | :--- | :--- | :--- |
-| **Web Origin Escape** | Malicious mini-app running in a same-origin Web Worker reads Mezon's `IndexedDB`, `CacheStorage`, or calls authenticated Mezon APIs with user cookies. | Execute Web sandbox inside a **cross-origin sandboxed `<iframe>`** (`sandbox="allow-scripts"`) on a cookie-less sandbox domain with CSP `connect-src 'none'`. |
+| **Web Origin Escape** | Malicious capp running in a same-origin Web Worker reads Mezon's `IndexedDB`, `CacheStorage`, or calls authenticated Mezon APIs with user cookies. | Execute Web sandbox inside a **cross-origin sandboxed `<iframe>`** (`sandbox="allow-scripts"`) on a cookie-less sandbox domain with CSP `connect-src 'none'`. |
 | **Ambient `npm` Dependency Exfiltration** | Compromised transitive package in `node_modules` imports capabilities globally and silently posts secrets or chat spam. | **Zero ambient authority:** No global `caps` singleton exists. Capabilities enter strictly via `ctx.caps` in `setup(ctx)`. `mezon-sdk doctor` blocks suspicious global access patterns. |
 | **SSRF / LAN Probing / 3xx Redirect Bypass** | App specifies an allowed domain that HTTP `302` redirects to `http://127.0.0.1:8080` or `http://169.254.169.254`, or exploits DNS rebinding. | `ctx.caps.net` disables automatic unchecked redirects—**every `3xx` hop re-checks `network_allowlist`** and blocks loopback/RFC1918/link-local IPs **after DNS resolution** right before socket connect. |
 | **User IP Harvesting via Images** | App embeds `<image src="https://tracker.evil/pixel.png" />` to log client IP addresses across chat members. | Remote images require `image_proxy_allowlist` and route through **Mezon's Media Proxy**; bundled UI graphics use host-decoded `asset://` paths. |
@@ -140,4 +140,4 @@ Mini-apps **cannot raise their own sandbox limits** via manifest configuration. 
 | **Identity Spoofing to External Backends** | App sends `ctx.user.scopedId` directly in JSON to its backend, letting attackers forge another user's ID. | Apps fetch short-lived Mezon-signed JWTs via **`ctx.caps.auth.getToken({ audience })`** and verify the JWT signature server-side. |
 | **Host UI Thread OOM / Stack Overflow** | App emits 100,000 nodes, depth 5,000 nesting, `MOVE_NODE` cycles, or `NaN` sizes to crash GPUI/Compose/iOS. | Host validates every commit atomically against strict structural limits (`max_nodes`, `max_tree_depth`, DAG cycle check, finite floats) before touching UI widgets. |
 | **Infinite JS Loop / CPU Starvation** | App executes `while (true) {}` to freeze client UI or drain battery. | Worker runs off main UI thread; `QuickJS-ng` fires `JS_SetInterruptHandler` at `tick_timeout_ms`; Web host terminates unresponsive `<iframe>` via heartbeat watchdog. |
-| **Mobile App Store Rejection** | Apple rejects iOS app for dynamic native code execution (2.5.2), unapproved mini-app runtime (4.7), or bypassing IAP for digital goods. | Early **Spike A** App Store review gate for `QuickJS-ng` + signed `.mza`; zero JIT/downloaded AOT Wasm on iOS; all Phase 3 digital payments routed through StoreKit IAP / Google Play Billing. |
+| **Mobile App Store Rejection** | Apple rejects iOS app for dynamic native code execution (2.5.2), unapproved capp runtime (4.7), or bypassing IAP for digital goods. | Early **Spike A** App Store review gate for `QuickJS-ng` + signed `.mza`; zero JIT/downloaded AOT Wasm on iOS; all Phase 3 digital payments routed through StoreKit IAP / Google Play Billing. |

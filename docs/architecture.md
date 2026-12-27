@@ -2,13 +2,13 @@
 
 [Back to README](../README.md)
 
-This document defines the runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI mini-apps and WebView games, and addresses security isolation, mobile App Store compliance, storage encryption, and lifecycle guarantees.
+This document defines the runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI capps and WebView games, and addresses security isolation, mobile App Store compliance, storage encryption, and lifecycle guarantees.
 
 ---
 
 ## 1. Core Architectural Principles and UI Mode Split
 
-Mini-apps fall into two fundamentally incompatible runtime categories. Trying to force full 3D game engines through a retained UI patch stream—or forcing simple chat utilities into per-panel WebViews—breaks performance, ergonomics, and security. Mezon cleanly splits them via the manifest `ui_mode` field:
+Capps fall into two fundamentally incompatible runtime categories. Trying to force full 3D game engines through a retained UI patch stream—or forcing simple chat utilities into per-panel WebViews—breaks performance, ergonomics, and security. Mezon cleanly splits them via the manifest `ui_mode` field:
 
 | Aspect | `"ui_mode": "retained"` (Phase 1 / 2) | `"ui_mode": "webview"` (Phase 3) |
 | :--- | :--- | :--- |
@@ -58,7 +58,7 @@ Using `QuickJS-ng` across all native targets provides deterministic ES2023+ sema
 - **`Intl` / ICU Footprint:** Bundling full ICU into QuickJS-ng adds 15–30 MB per binary. Do **not** ship full ICU in the sandbox. Expose compact host-resolved formatting primitives (`ctx.host.locale`, host date/number formatting helpers) and keep the sandbox JS footprint minimal.
 - **Missing Browser Globals:** Provide explicit, minimal shims only for `TextEncoder`, `TextDecoder`, `console` (routed to host telemetry/dev tools), `setTimeout`/`clearTimeout` (metered), `queueMicrotask`, and `crypto.getRandomValues` (backed by host CSPRNG). Ban `eval`, `Function` constructor in production bundles, `fetch`, `XMLHttpRequest`, and `WebSocket` globals.
 - **iOS App Store Guidelines 4.7 & 2.5.2:**
-  - Validate early with a minimal App Store review prototype (see [Spike A](rollout-and-tooling.md#1-pre-implementation-de-risking-spikes)) whether shipping `QuickJS-ng` to run signed third-party `.mza` bundles passes Apple Review under Guideline 4.7 (HTML5/Mini-App software) and 2.5.2.
+  - Validate early with a minimal App Store review prototype (see [Spike A](rollout-and-tooling.md#1-pre-implementation-de-risking-spikes)) whether shipping `QuickJS-ng` to run signed third-party `.mza` bundles passes Apple Review under Guideline 4.7 (HTML5/Capp software) and 2.5.2.
   - Keep a **JavaScriptCore (`JSContext`) adapter fallback** scoped cleanly behind the host JS runtime trait in case App Review requires WebKit/JSC on iOS.
 
 ### C. Phase 2 Core Wasm and Mobile Realities
@@ -66,12 +66,12 @@ Using `QuickJS-ng` across all native targets provides deterministic ES2023+ sema
 - **iOS Cannot Run JIT or Downloaded AOT:** `MAP_JIT` is unavailable to third-party iOS apps, and Apple Guideline 2.5.2 prohibits downloading compiled native machine code. Consequently, mobile Wasm is strictly **interpreter-bound** (`wasmi`, 10–50x slower than JIT) and **cannot fall back to downloaded native ARM64 libraries**. Document clearly to developers that mobile Wasm is intended for bounded deterministic kernels (e.g., chess engines, CRDT merges, physics ticks), not unbounded heavy compute.
 
 ### D. Native Host UI Renderer Rules
-- **Web (`Shadow DOM` Direct Keyed DOM):** Do **not** place React behind the binary patch stream; reconciling a virtual DOM over an already-diffed patch stream wastes CPU and causes double state drift. Render a thin `<MiniAppHost>` wrapper that attaches a closed/open **Shadow DOM** root (for strict CSS encapsulation) and applies binary opcodes directly to a `Map<NodeId, Element>` table.
+- **Web (`Shadow DOM` Direct Keyed DOM):** Do **not** place React behind the binary patch stream; reconciling a virtual DOM over an already-diffed patch stream wastes CPU and causes double state drift. Render a thin `<CappHost>` wrapper that attaches a closed/open **Shadow DOM** root (for strict CSS encapsulation) and applies binary opcodes directly to a `Map<NodeId, Element>` table.
 - **Desktop (Rust GPUI):**
   - Maintain a retained `HashMap<NodeId, HostNode>` arena inside a dedicated GPUI `Entity`, calling `cx.notify()` once per valid `END_COMMIT` / atomic frame commit.
   - Use GPUI's **Taffy** layout engine constrained to the [Portable Layout Subset](sdk-and-ui-spec.md#5-strict-portable-layout-subset).
   - Reuse Mezon Desktop's existing IME-safe text input component and virtualized `ListState` rather than reinventing text shaping.
-  - Wrap the mini-app view in a scoped `FocusHandle` and `KeyContext` so mini-apps cannot intercept global Mezon shortcuts (`Cmd/Ctrl+K`, `Esc` outside modal, navigation hotkeys).
+  - Wrap the capp view in a scoped `FocusHandle` and `KeyContext` so capps cannot intercept global Mezon shortcuts (`Cmd/Ctrl+K`, `Esc` outside modal, navigation hotkeys).
 - **Android (Jetpack Compose):**
   - Model retained nodes with `@Stable` snapshot-backed state holders so updates only recompose mutated leaf nodes.
   - Use `BasicTextField` backed by `TextFieldState` (Compose 1.7+) to preserve IME composition state without asynchronous cursor jumps.
@@ -94,7 +94,7 @@ iOS Keychain and Android Keystore are secure hardware-backed vaults designed for
 ## 4. Lifecycle, Multi-Instance & Cold Start
 
 ### Multi-Instance Isolation
-The same mini-app (`app_id`) may be mounted simultaneously in two different channels or side-by-side panels.
+The same capp (`app_id`) may be mounted simultaneously in two different channels or side-by-side panels.
 - Every mount receives a unique **`ctx.instanceId`** and its own isolated runtime instance (own JS heap/worker, own `NodeId` tree, own handler table).
 - `ctx.caps.kv` (local) is scoped by `(app_id, user_id)` so persisted user preferences are shared across mounts of the same app, while in-memory UI state stays isolated per `ctx.instanceId`.
 - Writes to `caps.kv` from concurrent instances are serialized through the host storage broker to avoid SQLite/IndexedDB lock races.
@@ -111,7 +111,7 @@ On mobile OSes (especially iOS), background suspension happens within millisecon
 | `onUnmount` | Panel closed or user leaves channel | **Best-effort** cleanup (`<= 100 ms` grace) before sandbox teardown; never rely on `onUnmount` for critical saves. |
 
 ### Cold-Start Optimization Pipeline
-1. **Prefetch on Intent:** Pre-fetch `mezon.app.json` and check signature/revocation metadata on channel open or mini-app card hover.
+1. **Prefetch on Intent:** Pre-fetch `mezon.app.json` and check signature/revocation metadata on channel open or capp card hover.
 2. **Content-Hash Artifact Caching:** Cache extracted `.mza` chunks and pre-compiled `QuickJS-ng` bytecode (keyed by `(sha256_bundle, engine_bytecode_version)`) so repeat launches skip JS parsing.
 3. **Host-Direct Asset Decoding:** UI icons and images referenced via `asset://` are decoded directly by the native host from the indexed `.mza` archive without copying bytes into the sandbox JS heap.
 4. **Lazy Compute:** Phase 2 `wasm_compute` modules load and instantiate lazily on first invoke rather than blocking initial UI mount.

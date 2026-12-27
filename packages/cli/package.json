@@ -1,5 +1,5 @@
 {
-  "name": "@mezon/miniapp-cli",
+  "name": "@mezon/capp-cli",
   "version": "0.1.0",
   "type": "module",
   "bin": {
@@ -18,8 +18,8 @@
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@mezon/miniapp-bundle": "*",
-    "@mezon/miniapp-host-web": "*",
-    "@mezon/miniapp-wire": "*"
+    "@mezon/capp-bundle": "*",
+    "@mezon/capp-host-web": "*",
+    "@mezon/capp-wire": "*"
   }
 }

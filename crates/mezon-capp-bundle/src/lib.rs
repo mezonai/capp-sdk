@@ -11,8 +11,8 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
-    fn sample_manifest() -> MiniAppManifest {
-        MiniAppManifest {
+    fn sample_manifest() -> CappManifest {
+        CappManifest {
             id: "ai.mezon.rust-test".into(),
             version: "1.0.0".into(),
             version_code: 5,

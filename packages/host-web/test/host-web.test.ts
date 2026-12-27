@@ -15,8 +15,8 @@ import {
   decodeControlMessage,
   encodeCommit,
   encodeControlMessage,
-} from "@mezon/miniapp-wire";
-import { generateEd25519KeyPair, type MiniAppManifest } from "@mezon/miniapp-bundle";
+} from "@mezon/capp-wire";
+import { generateEd25519KeyPair, type CappManifest } from "@mezon/capp-bundle";
 import {
   CapabilityBroker,
   SANDBOX_CSP,
@@ -27,7 +27,7 @@ import {
   verifyJwtEd25519,
 } from "../src/index.js";
 
-function makeManifest(): MiniAppManifest {
+function makeManifest(): CappManifest {
   return {
     id: "ai.mezon.web-test",
     version: "1.0.0",

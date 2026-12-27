@@ -12,8 +12,8 @@ pub use sandbox::*;
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-    use mezon_miniapp_bundle::{
-        generate_keypair, ManifestCapabilities, MiniAppManifest, ResourceTier, UiMode,
+    use mezon_capp_bundle::{
+        generate_keypair, ManifestCapabilities, CappManifest, ResourceTier, UiMode,
     };
 
     #[test]
@@ -68,7 +68,7 @@ mod tests {
             .is_err());
 
         let kp = generate_keypair();
-        let manifest = MiniAppManifest {
+        let manifest = CappManifest {
             id: "ai.mezon.auth-test".into(),
             version: "1.0.0".into(),
             version_code: 1,

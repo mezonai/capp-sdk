@@ -12,8 +12,8 @@ import {
   tokenRadiusDp,
   tokenSpaceDp,
   type DecodedTlvValue,
-} from "@mezon/miniapp-wire";
-import type { MzaReader } from "@mezon/miniapp-bundle";
+} from "@mezon/capp-wire";
+import type { MzaReader } from "@mezon/capp-bundle";
 import {
   SHADOW_STYLESHEET,
   tokenBorderColor,

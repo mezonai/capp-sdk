@@ -1,6 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
-import { clampHostBudgets, openMza, validateManifest } from "@mezon/miniapp-bundle";
+import { clampHostBudgets, openMza, validateManifest } from "@mezon/capp-bundle";
 
 export interface DoctorFinding {
   severity: "error" | "warn";
@@ -24,7 +24,7 @@ const BANNED_GLOBALS = [
   { name: "WebSocket", re: /\bnew\s+WebSocket\b/ },
 ];
 
-const AMBIENT_CAPS_IMPORT_RE = /import\s*\{[^}]*\bcaps\b[^}]*\}\s*from\s*["']@mezon\/miniapp-sdk["']/;
+const AMBIENT_CAPS_IMPORT_RE = /import\s*\{[^}]*\bcaps\b[^}]*\}\s*from\s*["']@mezon\/capp-sdk["']/;
 const HEX_COLOR_RE = /["']#[0-9a-fA-F]{3,8}["']/;
 
 function scanFiles(dir: string, exts: string[], out: string[]): void {

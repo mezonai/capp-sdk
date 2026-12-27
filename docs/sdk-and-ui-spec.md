@@ -1,17 +1,17 @@
-# TypeScript SDK & UI Specification (`@mezon/miniapp-sdk`)
+# TypeScript SDK & UI Specification (`@mezon/capp-sdk`)
 
 [Back to README](../README.md) · [Architecture](architecture.md) · [Wire Protocol](wire-protocol.md)
 
-`@mezon/miniapp-sdk` uses a **two-layer architecture** so authoring feels idiomatic and concise like modern TypeScript/TSX while runtime execution stays fast enough for non-JIT `QuickJS-ng` within a 4 ms patch budget.
+`@mezon/capp-sdk` uses a **two-layer architecture** so authoring feels idiomatic and concise like modern TypeScript/TSX while runtime execution stays fast enough for non-JIT `QuickJS-ng` within a 4 ms patch budget.
 
 ---
 
 ## 1. Two-Layer SDK Design
 
-1. **Layer 0 — `@mezon/miniapp-runtime` (Low-Level Retained Tree & Patch Emitter):**
+1. **Layer 0 — `@mezon/capp-runtime` (Low-Level Retained Tree & Patch Emitter):**
    - Owns numeric `node_id: u32` allocation, reconciler key tracking (kept strictly inside JS), handler registration (`handler_id: u32`), binary command buffer encoding, and credit-based commit flushing.
    - Guarantees zero full-tree JSON serialization and zero string event names on the wire.
-2. **Layer 1 — `@mezon/miniapp-sdk` (Fine-Grained Reactive TSX + Signals):**
+2. **Layer 1 — `@mezon/capp-sdk` (Fine-Grained Reactive TSX + Signals):**
    - Exposes `defineApp`, `createSignal`, `createMemo`, `createEffect`, and typed JSX/TSX intrinsics (`<column>`, `<row>`, `<text>`, `<button>`, `<input>`, etc.).
    - **Why Signals over manual `ctx.render()` + VDOM diffing:** Calling `ctx.render()` to rebuild and diff an entire virtual DOM tree inside non-JIT QuickJS blows a 4 ms frame budget on moderately sized lists. Fine-grained reactive bindings attach directly to individual property setters and list ranges, emitting minimal `PATCH_PROPS` / `SET_TEXT` binary ops only for mutated nodes.
    - **Typed Closures instead of String Event Names:** JSX props accept real TypeScript closures (`onPress={() => handleItem(item.id)}`). The SDK binds closures to numeric `handler_id`s internally via `BIND_HANDLER`, preserving full type safety and lexical state capture without leaking JS keys or strings across the bridge.
@@ -26,7 +26,7 @@ The example below fixes all issues in the original draft:
 - **Semantic design tokens & capability checks:** Uses host-resolved semantic tokens (`surface="card"`, `tone="muted"`) and `ctx.host.supports(...)`.
 
 ```tsx
-import { defineApp, createSignal, For } from "@mezon/miniapp-sdk";
+import { defineApp, createSignal, For } from "@mezon/capp-sdk";
 
 interface StandupEntry {
   id: string;
@@ -135,7 +135,7 @@ export default defineApp({
 
 ## 3. Context (`ctx`) & Capability Modules (`ctx.caps`)
 
-All host metadata and capabilities are injected strictly through `setup(ctx)` (Object-Capability pattern). Third-party npm dependencies bundled inside the mini-app have zero ambient access to network, storage, or chat posting unless explicitly passed a reference to `ctx.caps`.
+All host metadata and capabilities are injected strictly through `setup(ctx)` (Object-Capability pattern). Third-party npm dependencies bundled inside the capp have zero ambient access to network, storage, or chat posting unless explicitly passed a reference to `ctx.caps`.
 
 ### Context (`ctx`) API
 
@@ -143,7 +143,7 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 | :--- | :--- | :--- |
 | `ctx.instanceId` | `string` | Unique opaque identifier for this mounted instance (isolates multiple open panels of the same app). |
 | `ctx.user` | `{ scopedId: string; displayName: string; avatarAsset?: string }` | Pairwise app-scoped user ID (never exposes global Mezon user ID or raw PII). |
-| `ctx.channel` | `{ scopedId: string; type: "dm" \| "group" \| "thread" \| "channel" }` | Scoped channel context where the mini-app was launched. |
+| `ctx.channel` | `{ scopedId: string; type: "dm" \| "group" \| "thread" \| "channel" }` | Scoped channel context where the capp was launched. |
 | `ctx.host` | `HostInfo` | `{ platform, viewport: "compact" \| "regular", safeArea, theme: "light" \| "dark" \| "high-contrast", locale, dir: "ltr" \| "rtl", hostVersion, supports(feature) }`. |
 | `ctx.caps` | `Capabilities` | Capability-scoped module handles gated by `mezon.app.json` + host policies. |
 | `ctx.log` | `{ debug, info, warn, error }` | Structured logging routed to `mezon-sdk dev` console or quarantined telemetry (size-capped). |
@@ -213,13 +213,13 @@ Retained trees must respect the host `max_nodes` limit (3,000 nodes). Large feed
 
 ### Images & Media (`asset://` vs Remote `https://`)
 - **Bundled Assets (`asset://icons/logo.png`):** Host decodes directly from the indexed `.mza` file chunk onto GPU/native image caches—zero bytes pass through the sandbox JS heap.
-- **Remote Images (`https://...`):** Must either be routed through **Mezon's Media Proxy** (stripping client IP, checking MIME/dimensions, re-encoding unsafe formats) or match `image_proxy_allowlist` in `mezon.app.json`. Arbitrary unproxied external URLs are rejected so mini-apps cannot embed 1x1 tracking pixels to harvest user IPs.
+- **Remote Images (`https://...`):** Must either be routed through **Mezon's Media Proxy** (stripping client IP, checking MIME/dimensions, re-encoding unsafe formats) or match `image_proxy_allowlist` in `mezon.app.json`. Arbitrary unproxied external URLs are rejected so capps cannot embed 1x1 tracking pixels to harvest user IPs.
 
 ---
 
 ## 5. Strict Portable Layout Subset
 
-GPUI uses **Taffy** (CSS Flexbox), Web uses **CSS Flexbox**, while Jetpack Compose (`Column`/`Row`) and SwiftUI (`VStack`/`HStack`) differ significantly on `flex-shrink`, `flex-basis`, and wrapping. To guarantee visual parity without platform-specific forks, `@mezon/miniapp-sdk` enforces a strict portable layout subset:
+GPUI uses **Taffy** (CSS Flexbox), Web uses **CSS Flexbox**, while Jetpack Compose (`Column`/`Row`) and SwiftUI (`VStack`/`HStack`) differ significantly on `flex-shrink`, `flex-basis`, and wrapping. To guarantee visual parity without platform-specific forks, `@mezon/capp-sdk` enforces a strict portable layout subset:
 
 | Property | Allowed Values | Cross-Platform Mapping Rule |
 | :--- | :--- | :--- |

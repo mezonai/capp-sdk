@@ -20,7 +20,7 @@ async function main(): Promise<void> {
       const target = path.resolve(cwd, args[0] ?? ".");
       const appId = getArg(args, "--id") ?? "ai.mezon.sample-app";
       initProject(target, appId);
-      console.log(`Initialized mini-app in ${target}`);
+      console.log(`Initialized capp in ${target}`);
       break;
     }
     case "build": {

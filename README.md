@@ -1,8 +1,8 @@
-# Mezon Mini-App SDK (`@mezon/miniapp-sdk`)
+# Mezon Capp SDK (`@mezon/capp-sdk`)
 
 > **Golden Rule:** Share 1 UI contract, 1 SDK, and 1 bundle format — never share 1 renderer.
 
-`@mezon/miniapp-sdk` enables developers to build interactive, capability-scoped mini-apps once in TypeScript/TSX (with optional Phase 2 Core Wasm compute) and run them natively inside Mezon across **Web**, **Desktop (Rust GPUI)**, **Android (Jetpack Compose)**, and **iOS (UIKit / SwiftUI)** without embedding heavyweight per-panel WebViews.
+`@mezon/capp-sdk` enables developers to build interactive, capability-scoped capps once in TypeScript/TSX (with optional Phase 2 Core Wasm compute) and run them natively inside Mezon across **Web**, **Desktop (Rust GPUI)**, **Android (Jetpack Compose)**, and **iOS (UIKit / SwiftUI)** without embedding heavyweight per-panel WebViews.
 
 ---
 
@@ -10,9 +10,9 @@
 
 ```text
 +------------------------------------------------------------------------------+
-| Authoring Layer: @mezon/miniapp-sdk                                          |
+| Authoring Layer: @mezon/capp-sdk                                             |
 |  - Layer 1: Fine-grained reactive TSX + Signals (closure-bound handler IDs)  |
-|  - Layer 0: Retained tree & binary patch emitter (@mezon/miniapp-runtime)    |
+|  - Layer 0: Retained tree & binary patch emitter (@mezon/capp-runtime)       |
 |  - Phase 2: Optional Core Wasm compute module (narrow typed-array ABI)       |
 +------------------------------------------------------------------------------+
                                       |

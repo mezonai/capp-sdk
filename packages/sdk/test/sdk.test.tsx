@@ -9,7 +9,7 @@ import {
   decodeCommit,
   decodeControlMessage,
   encodeControlMessage,
-} from "@mezon/miniapp-wire";
+} from "@mezon/capp-wire";
 import * as sdk from "../src/index.js";
 import { For, Show, createSignal, defineApp, mountApp } from "../src/index.js";
 

@@ -1,4 +1,4 @@
-import { TokenId } from "@mezon/miniapp-wire";
+import { TokenId } from "@mezon/capp-wire";
 
 export const SHADOW_STYLESHEET = `
 :host {

@@ -1,4 +1,4 @@
-import { defineApp, createSignal, For } from "@mezon/miniapp-sdk";
+import { defineApp, createSignal, For } from "@mezon/capp-sdk";
 
 interface StandupEntry {
   id: string;

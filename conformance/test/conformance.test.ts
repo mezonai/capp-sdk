@@ -13,7 +13,7 @@ import {
   TypeTag,
   encodeCommit,
   type PatchOpInput,
-} from "@mezon/miniapp-wire";
+} from "@mezon/capp-wire";
 import {
   BundleSecurityError,
   generateEd25519KeyPair,
@@ -21,9 +21,9 @@ import {
   packMza,
   signRevocationList,
   verifyRevocationList,
-} from "@mezon/miniapp-bundle";
-import { buildProject, runDoctor, signCommand } from "@mezon/miniapp-cli";
-import { ShadowDomRenderer } from "@mezon/miniapp-host-web";
+} from "@mezon/capp-bundle";
+import { buildProject, runDoctor, signCommand } from "@mezon/capp-cli";
+import { ShadowDomRenderer } from "@mezon/capp-host-web";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../../..");
@@ -65,7 +65,7 @@ test("End-to-End Cross-Platform Conformance: TS standup-bot -> .mza -> Rust Quic
     // Execute the TS-built signed .mza inside Rust QuickJS-ng + Taffy
     const rawOut = execFileSync(
       "cargo",
-      ["run", "-q", "-p", "mezon-miniapp-runtime", "--bin", "conformance_runner", "--", signedPath, keysJsonPath],
+      ["run", "-q", "-p", "mezon-capp-runtime", "--bin", "conformance_runner", "--", signedPath, keysJsonPath],
       { cwd: repoRoot, encoding: "utf8" }
     );
     const rustResult = JSON.parse(rawOut) as {

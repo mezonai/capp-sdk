@@ -7,14 +7,14 @@ import {
   ControlMsgType,
   decodeControlMessage,
   encodeControlMessage,
-} from "@mezon/miniapp-wire";
+} from "@mezon/capp-wire";
 import {
   clampHostBudgets,
   signEd25519,
   verifyEd25519,
   type EffectiveHostBudgets,
-  type MiniAppManifest,
-} from "@mezon/miniapp-bundle";
+  type CappManifest,
+} from "@mezon/capp-bundle";
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
@@ -184,7 +184,7 @@ export interface NetProxyDeps {
 }
 
 export interface CapabilityBrokerOptions {
-  manifest: MiniAppManifest;
+  manifest: CappManifest;
   userId: string;
   channelId: string;
   authPrivateKeyHex: string;

@@ -1,11 +1,11 @@
 [package]
-name = "mezon-miniapp-layout"
+name = "mezon-capp-layout"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-mezon-miniapp-wire = { path = "../mezon-miniapp-wire" }
+mezon-capp-wire = { path = "../mezon-capp-wire" }
 taffy.workspace = true
 serde.workspace = true
 thiserror.workspace = true

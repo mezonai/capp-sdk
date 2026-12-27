@@ -16,10 +16,10 @@ import {
   validateManifest,
   verifyIntermediateKeyManifest,
   verifyRevocationList,
-  type MiniAppManifest,
+  type CappManifest,
 } from "../src/index.js";
 
-function sampleManifest(overrides: Partial<MiniAppManifest> = {}): MiniAppManifest {
+function sampleManifest(overrides: Partial<CappManifest> = {}): CappManifest {
   return {
     id: "ai.mezon.test-app",
     version: "1.0.0",

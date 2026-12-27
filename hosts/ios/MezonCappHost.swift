@@ -1,7 +1,7 @@
 import UIKit
 import Foundation
 
-/// UIKit + Taffy-rect retained host adapter backed by `mezon_miniapp_ffi.h`.
+/// UIKit + Taffy-rect retained host adapter backed by `mezon_capp_ffi.h`.
 /// Avoids SwiftUI `AnyView` erasure and `TextField` focus pitfalls on dynamic runtime-mutated trees.
 public enum MezonNodeKind: UInt16 {
     case root = 0
@@ -37,7 +37,7 @@ public struct MezonLayoutRect: Decodable {
     public let height: CGFloat
 }
 
-public final class MezonMiniAppHostViewController: UIViewController, UITextFieldDelegate {
+public final class MezonCappHostViewController: UIViewController, UITextFieldDelegate {
     private var hostHandle: OpaquePointer?
     private var viewsById: [UInt32: UIView] = [:]
     private var inputRevisions: [UInt32: UInt32] = [:]

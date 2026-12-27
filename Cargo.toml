@@ -1,11 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/mezon-miniapp-wire",
-    "crates/mezon-miniapp-bundle",
-    "crates/mezon-miniapp-layout",
-    "crates/mezon-miniapp-runtime",
-    "crates/mezon-miniapp-ffi",
+    "crates/mezon-capp-wire",
+    "crates/mezon-capp-bundle",
+    "crates/mezon-capp-layout",
+    "crates/mezon-capp-runtime",
+    "crates/mezon-capp-ffi",
 ]
 
 [workspace.package]

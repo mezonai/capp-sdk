@@ -382,7 +382,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36"
 
 [[package]]
-name = "mezon-miniapp-bundle"
+name = "mezon-capp-bundle"
 version = "0.1.0"
 dependencies = [
  "ed25519-dalek",
@@ -396,37 +396,37 @@ dependencies = [
 ]
 
 [[package]]
-name = "mezon-miniapp-ffi"
+name = "mezon-capp-ffi"
 version = "0.1.0"
 dependencies = [
- "mezon-miniapp-bundle",
- "mezon-miniapp-layout",
- "mezon-miniapp-runtime",
- "mezon-miniapp-wire",
+ "mezon-capp-bundle",
+ "mezon-capp-layout",
+ "mezon-capp-runtime",
+ "mezon-capp-wire",
  "serde_json",
 ]
 
 [[package]]
-name = "mezon-miniapp-layout"
+name = "mezon-capp-layout"
 version = "0.1.0"
 dependencies = [
- "mezon-miniapp-wire",
+ "mezon-capp-wire",
  "serde",
  "taffy",
  "thiserror",
 ]
 
 [[package]]
-name = "mezon-miniapp-runtime"
+name = "mezon-capp-runtime"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "base64",
  "ed25519-dalek",
  "hex",
- "mezon-miniapp-bundle",
- "mezon-miniapp-layout",
- "mezon-miniapp-wire",
+ "mezon-capp-bundle",
+ "mezon-capp-layout",
+ "mezon-capp-wire",
  "rand",
  "rquickjs",
  "rusqlite",
@@ -437,7 +437,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "mezon-miniapp-wire"
+name = "mezon-capp-wire"
 version = "0.1.0"
 dependencies = [
  "thiserror",

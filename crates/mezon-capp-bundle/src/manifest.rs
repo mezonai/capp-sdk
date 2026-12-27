@@ -47,7 +47,7 @@ pub struct ManifestIntegrity {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct MiniAppManifest {
+pub struct CappManifest {
     pub id: String,
     pub version: String,
     pub version_code: u64,
@@ -122,7 +122,7 @@ pub fn canonicalize_bundle_path(raw: &str) -> Result<String, ManifestError> {
     Ok(parts.join("/"))
 }
 
-pub fn validate_manifest(m: &mut MiniAppManifest) -> Result<(), ManifestError> {
+pub fn validate_manifest(m: &mut CappManifest) -> Result<(), ManifestError> {
     if m.id.split('.').count() < 2 || m.id.split('.').any(|s| s.is_empty()) {
         return Err(ManifestError::Invalid(format!("Invalid reverse-DNS id: {}", m.id)));
     }
@@ -169,7 +169,7 @@ pub fn validate_manifest(m: &mut MiniAppManifest) -> Result<(), ManifestError> {
     Ok(())
 }
 
-pub fn clamp_host_budgets(m: &MiniAppManifest) -> EffectiveHostBudgets {
+pub fn clamp_host_budgets(m: &CappManifest) -> EffectiveHostBudgets {
     let ceilings = match m.requested_tier {
         ResourceTier::Standard => STANDARD_CEILINGS,
         ResourceTier::Elevated => ELEVATED_CEILINGS,

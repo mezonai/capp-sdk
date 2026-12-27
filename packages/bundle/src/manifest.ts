@@ -21,7 +21,7 @@ export interface ManifestIntegrity {
   wasm_compute: string | null;
 }
 
-export interface MiniAppManifest {
+export interface CappManifest {
   id: string;
   version: string;
   version_code: number;
@@ -123,7 +123,7 @@ function assertOriginUrl(raw: string, fieldName: string): void {
   }
 }
 
-export function validateManifest(input: unknown): MiniAppManifest {
+export function validateManifest(input: unknown): CappManifest {
   if (!input || typeof input !== "object") {
     throw new ManifestValidationError("Manifest must be a JSON object");
   }
@@ -239,7 +239,7 @@ export function validateManifest(input: unknown): MiniAppManifest {
   };
 }
 
-export function clampHostBudgets(manifest: MiniAppManifest): EffectiveHostBudgets {
+export function clampHostBudgets(manifest: CappManifest): EffectiveHostBudgets {
   const ceiling = TIER_CEILINGS[manifest.requested_tier];
   const clampedKvMb = Math.min(manifest.capabilities.kv_local_quota_mb, ceiling.maxKvMb);
   return {

@@ -45,7 +45,7 @@ export function initProject(targetDir: string, appId = "ai.mezon.sample-app"): v
   );
   fs.writeFileSync(path.join(targetDir, "assets/icon.png"), SAMPLE_PNG);
 
-  const appTsx = `import { defineApp, createSignal } from "@mezon/miniapp-sdk";
+  const appTsx = `import { defineApp, createSignal } from "@mezon/capp-sdk";
 
 export default defineApp({
   setup(ctx) {
@@ -73,7 +73,7 @@ export default defineApp({
       moduleResolution: "NodeNext",
       strict: true,
       jsx: "react-jsx",
-      jsxImportSource: "@mezon/miniapp-sdk",
+      jsxImportSource: "@mezon/capp-sdk",
     },
     include: ["src/**/*.ts", "src/**/*.tsx"],
   };

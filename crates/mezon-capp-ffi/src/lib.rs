@@ -1,12 +1,12 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
-use mezon_miniapp_layout::LayoutDir;
-use mezon_miniapp_runtime::{HostLaunchConfig, MiniAppHost};
+use mezon_capp_layout::LayoutDir;
+use mezon_capp_runtime::{HostLaunchConfig, CappHost};
 use serde_json::json;
 
 pub struct MzaHostHandle {
-    host: Option<MiniAppHost>,
+    host: Option<CappHost>,
     last_error: Option<CString>,
 }
 
@@ -104,7 +104,7 @@ pub unsafe extern "C" fn mza_host_load_bundle(
         auth_public_key_hex: None,
     };
 
-    match MiniAppHost::from_mza_bytes(bytes, cfg, None, None) {
+    match CappHost::from_mza_bytes(bytes, cfg, None, None) {
         Ok(host) => {
             h.host = Some(host);
             h.last_error = None;

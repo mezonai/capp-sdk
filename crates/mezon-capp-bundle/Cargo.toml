@@ -1,5 +1,5 @@
 [package]
-name = "mezon-miniapp-bundle"
+name = "mezon-capp-bundle"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

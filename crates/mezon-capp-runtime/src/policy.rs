@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
-use mezon_miniapp_bundle::{sha256_bytes, sign_ed25519, verify_ed25519, MiniAppManifest};
+use mezon_capp_bundle::{sha256_bytes, sign_ed25519, verify_ed25519, CappManifest};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde_json::json;
@@ -112,7 +112,7 @@ pub struct AuthTokenBroker {
 
 impl AuthTokenBroker {
     pub fn new(
-        manifest: &MiniAppManifest,
+        manifest: &CappManifest,
         user_id: String,
         channel_id: String,
         private_key_hex: String,

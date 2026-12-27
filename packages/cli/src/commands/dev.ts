@@ -1,6 +1,6 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { SANDBOX_CSP, buildSandboxIframeHtml } from "@mezon/miniapp-host-web";
+import { SANDBOX_CSP, buildSandboxIframeHtml } from "@mezon/capp-host-web";
 import { buildProject } from "./build.js";
 
 export interface DevServerHandle {

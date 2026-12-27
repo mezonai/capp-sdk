@@ -7,8 +7,8 @@ import {
   TypeTag,
   type TlvEntry,
   type TlvValue,
-} from "@mezon/miniapp-wire";
-import { type DispatchedUiEvent, type MiniAppRuntime } from "@mezon/miniapp-runtime";
+} from "@mezon/capp-wire";
+import { type DispatchedUiEvent, type CappRuntime } from "@mezon/capp-runtime";
 import { expandStaticVNodes } from "./components.js";
 import { createEffect } from "./signals.js";
 import type { VNode } from "./jsx-runtime.js";
@@ -183,7 +183,7 @@ interface MountedSlot {
 export class RetainedReconciler {
   private rootChildren: MountedSlot[] = [];
 
-  constructor(private readonly runtime: MiniAppRuntime) {}
+  constructor(private readonly runtime: CappRuntime) {}
 
   mount(renderFn: () => VNode): () => void {
     return createEffect(() => {

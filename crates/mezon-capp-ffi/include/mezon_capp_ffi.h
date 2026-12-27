@@ -1,5 +1,5 @@
-#ifndef MEZON_MINIAPP_FFI_H
-#define MEZON_MINIAPP_FFI_H
+#ifndef MEZON_CAPP_FFI_H
+#define MEZON_CAPP_FFI_H
 
 #include <stdint.h>
 #include <stddef.h>

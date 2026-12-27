@@ -13,13 +13,13 @@ import {
   decodeCommit,
   decodeControlMessage,
   encodeControlMessage,
-} from "@mezon/miniapp-wire";
-import { CapabilityError, MiniAppRuntime } from "../src/index.js";
+} from "@mezon/capp-wire";
+import { CapabilityError, CappRuntime } from "../src/index.js";
 
 test("microtask coalescing & credit-based backpressure", async () => {
   const commits: Uint8Array[] = [];
   const capCalls: Uint8Array[] = [];
-  const runtime = new MiniAppRuntime({
+  const runtime = new CappRuntime({
     sendCommit: (p) => commits.push(p),
     sendCapCall: (p) => capCalls.push(p),
   });
@@ -70,7 +70,7 @@ test("microtask coalescing & credit-based backpressure", async () => {
 test("handler dispatch with user_gesture_token, input revision tracking, and CAP_CALL RPC", async () => {
   const commits: Uint8Array[] = [];
   const capCalls: Uint8Array[] = [];
-  const runtime = new MiniAppRuntime({
+  const runtime = new CappRuntime({
     sendCommit: (p) => commits.push(p),
     sendCapCall: (p) => capCalls.push(p),
   });

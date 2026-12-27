@@ -11,6 +11,6 @@ export {
   type Setter,
 } from "./signals.js";
 export { For, Show } from "./components.js";
-export { defineApp, mountApp, type AppDefinition, type HostMountConfig, type MountedMiniApp } from "./define-app.js";
+export { defineApp, mountApp, type AppDefinition, type HostMountConfig, type MountedCapp } from "./define-app.js";
 export { Fragment, jsx, jsxs } from "./jsx-runtime.js";
 export type * from "./types.js";

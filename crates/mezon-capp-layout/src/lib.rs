@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use mezon_miniapp_wire::{
+use mezon_capp_wire::{
     node_kind, prop_id, size_mode, token_id, HostNode, HostTree, TlvValue,
 };
 use serde::Serialize;
@@ -331,7 +331,7 @@ impl TaffyLayoutEngine {
 
 pub mod gpui_adapter {
     use super::*;
-    use mezon_miniapp_wire::{CommitDiff, HostValidationError, WireLimits};
+    use mezon_capp_wire::{CommitDiff, HostValidationError, WireLimits};
 
     #[derive(Debug, Clone, Serialize)]
     pub struct GpuiElementDescriptor {
@@ -359,14 +359,14 @@ pub mod gpui_adapter {
             reserved.insert(("ctrl", "tab"));
             reserved.insert(("alt", "f4"));
             Self {
-                key_context: "MezonMiniAppPanel",
+                key_context: "MezonCappPanel",
                 reserved_shortcuts: reserved,
             }
         }
     }
 
     impl FocusScopeGuard {
-        pub fn can_miniapp_capture_key(&self, modifier: &str, key: &str) -> bool {
+        pub fn can_capp_capture_key(&self, modifier: &str, key: &str) -> bool {
             let m = modifier.to_ascii_lowercase();
             let k = key.to_ascii_lowercase();
             !self.reserved_shortcuts.contains(&(m.as_str(), k.as_str()))
@@ -375,7 +375,7 @@ pub mod gpui_adapter {
 
     /// Retained GPUI view-model holding the validated HostTree, computed Taffy layout,
     /// dirty commit generation (for `cx.notify()`), and scoped FocusHandle/KeyContext guard.
-    pub struct GpuiMiniAppViewModel {
+    pub struct GpuiCappViewModel {
         pub tree: HostTree,
         pub rects: HashMap<u32, LayoutRect>,
         pub dirty_generation: u64,
@@ -385,7 +385,7 @@ pub mod gpui_adapter {
         pub viewport_height: f32,
     }
 
-    impl GpuiMiniAppViewModel {
+    impl GpuiCappViewModel {
         pub fn new(limits: WireLimits, viewport_width: f32, viewport_height: f32) -> Self {
             Self {
                 tree: HostTree::new(limits),
@@ -438,7 +438,7 @@ pub mod gpui_adapter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mezon_miniapp_wire::{
+    use mezon_capp_wire::{
         encode_commit, token_id, type_tag, DecodedTlv, PatchOp, STANDARD_LIMITS,
     };
 
@@ -513,7 +513,7 @@ mod tests {
             ],
         );
 
-        let mut vm = gpui_adapter::GpuiMiniAppViewModel::new(STANDARD_LIMITS, 400.0, 600.0);
+        let mut vm = gpui_adapter::GpuiCappViewModel::new(STANDARD_LIMITS, 400.0, 600.0);
         vm.apply_commit_and_layout(&packet).unwrap();
         assert_eq!(vm.dirty_generation, 1);
 
@@ -529,7 +529,7 @@ mod tests {
         assert!(rtl_rects[&2].x > rtl_rects[&3].x);
 
         // Global shortcut guard prevents hijacking Cmd+K
-        assert!(!vm.focus_guard.can_miniapp_capture_key("cmd", "k"));
-        assert!(vm.focus_guard.can_miniapp_capture_key("cmd", "b"));
+        assert!(!vm.focus_guard.can_capp_capture_key("cmd", "k"));
+        assert!(vm.focus_guard.can_capp_capture_key("cmd", "b"));
     }
 }

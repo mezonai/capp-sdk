@@ -1,5 +1,5 @@
 {
-  "name": "@mezon/miniapp-runtime",
+  "name": "@mezon/capp-runtime",
   "version": "0.1.0",
   "type": "module",
   "main": "./dist/src/index.js",
@@ -15,6 +15,6 @@
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@mezon/miniapp-wire": "*"
+    "@mezon/capp-wire": "*"
   }
 }

@@ -1,10 +1,10 @@
 use std::collections::HashMap;
-use mezon_miniapp_bundle::{
-    generate_keypair, open_mza, MiniAppManifest, OpenMzaOptions, RevocationEntry, VersionCodeStore,
+use mezon_capp_bundle::{
+    generate_keypair, open_mza, CappManifest, OpenMzaOptions, RevocationEntry, VersionCodeStore,
 };
-use mezon_miniapp_layout::gpui_adapter::GpuiMiniAppViewModel;
-use mezon_miniapp_layout::{LayoutDir, LayoutRect, TaffyLayoutEngine};
-use mezon_miniapp_wire::{
+use mezon_capp_layout::gpui_adapter::GpuiCappViewModel;
+use mezon_capp_layout::{LayoutDir, LayoutRect, TaffyLayoutEngine};
+use mezon_capp_wire::{
     cap_id, cap_status, decode_control_message, encode_control_message, event_field_id,
     event_kind, type_tag, ControlMessage, DecodedTlv, HostValidationError, TlvValue, ELEVATED_LIMITS,
     STANDARD_LIMITS,
@@ -19,7 +19,7 @@ use crate::sandbox::{QuickJsSandbox, SandboxError};
 #[derive(Debug, Error)]
 pub enum HostError {
     #[error("Bundle error: {0}")]
-    Bundle(#[from] mezon_miniapp_bundle::BundleError),
+    Bundle(#[from] mezon_capp_bundle::BundleError),
     #[error("Sandbox error: {0}")]
     Sandbox(#[from] SandboxError),
     #[error("Wire/Tree validation error: {0}")]
@@ -44,10 +44,10 @@ pub struct HostLaunchConfig<'a> {
     pub auth_public_key_hex: Option<String>,
 }
 
-pub struct MiniAppHost {
-    pub manifest: MiniAppManifest,
+pub struct CappHost {
+    pub manifest: CappManifest,
     pub sandbox: QuickJsSandbox,
-    pub view_model: GpuiMiniAppViewModel,
+    pub view_model: GpuiCappViewModel,
     pub kv: EncryptedKvStore,
     pub auth: AuthTokenBroker,
     pub net: NetPolicyChecker,
@@ -58,7 +58,7 @@ pub struct MiniAppHost {
     event_seq: u32,
 }
 
-impl MiniAppHost {
+impl CappHost {
     pub fn from_mza_bytes(
         mza_bytes: &[u8],
         cfg: HostLaunchConfig<'_>,
@@ -108,11 +108,11 @@ impl MiniAppHost {
         let chat = ChatGestureGuard::new(manifest.capabilities.chat_card_post);
 
         let limits = match manifest.requested_tier {
-            mezon_miniapp_bundle::ResourceTier::Standard => STANDARD_LIMITS,
-            mezon_miniapp_bundle::ResourceTier::Elevated => ELEVATED_LIMITS,
+            mezon_capp_bundle::ResourceTier::Standard => STANDARD_LIMITS,
+            mezon_capp_bundle::ResourceTier::Elevated => ELEVATED_LIMITS,
         };
         let view_model =
-            GpuiMiniAppViewModel::new(limits, cfg.viewport_width, cfg.viewport_height);
+            GpuiCappViewModel::new(limits, cfg.viewport_width, cfg.viewport_height);
 
         let sandbox = QuickJsSandbox::new(
             budgets.ceilings.max_heap_mb * 1024 * 1024,

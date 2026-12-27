@@ -1,4 +1,4 @@
-package ai.mezon.miniapp.host
+package ai.mezon.capp.host
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,11 +21,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 
 /**
- * JNI bridge targeting `crates/mezon-miniapp-ffi` (`libmezon_miniapp_ffi.so`).
+ * JNI bridge targeting `crates/mezon-capp-ffi` (`libmezon_capp_ffi.so`).
  */
-object MezonMiniAppNativeBridge {
+object MezonCappNativeBridge {
     init {
-        System.loadLibrary("mezon_miniapp_ffi")
+        System.loadLibrary("mezon_capp_ffi")
     }
 
     external fun hostCreate(): Long
@@ -112,7 +112,7 @@ class HostNodeState(
 }
 
 @Composable
-fun MezonMiniAppHostView(
+fun MezonCappHostView(
     hostHandle: Long,
     nodes: Map<Int, HostNodeState>,
     darkTheme: Boolean,
@@ -217,7 +217,7 @@ private fun RenderNode(
         }
         NodeKind.BUTTON -> {
             Button(
-                onClick = { MezonMiniAppNativeBridge.hostDispatchPress(hostHandle, node.id) },
+                onClick = { MezonCappNativeBridge.hostDispatchPress(hostHandle, node.id) },
                 enabled = !node.disabled,
                 modifier = mod
             ) {
@@ -229,7 +229,7 @@ private fun RenderNode(
                 val txt = node.textFieldState.text.toString()
                 if (!node.imeComposing) {
                     node.inputRevision += 1
-                    MezonMiniAppNativeBridge.hostCommitInput(hostHandle, node.id, txt, false)
+                    MezonCappNativeBridge.hostCommitInput(hostHandle, node.id, txt, false)
                 }
             }
             BasicTextField(
@@ -249,7 +249,7 @@ private fun RenderNode(
         NodeKind.SWITCH -> {
             Switch(
                 checked = node.checked,
-                onCheckedChange = { MezonMiniAppNativeBridge.hostDispatchPress(hostHandle, node.id) },
+                onCheckedChange = { MezonCappNativeBridge.hostDispatchPress(hostHandle, node.id) },
                 enabled = !node.disabled,
                 modifier = mod
             )

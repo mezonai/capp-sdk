@@ -4,7 +4,7 @@ import {
   generateEd25519KeyPair,
   signMza,
   type Ed25519KeyPairHex,
-} from "@mezon/miniapp-bundle";
+} from "@mezon/capp-bundle";
 
 export function keygenCommand(outPath?: string): Ed25519KeyPairHex {
   const kp = generateEd25519KeyPair();

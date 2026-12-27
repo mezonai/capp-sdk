@@ -16,7 +16,7 @@ import {
   encodeControlMessage,
   type PatchOpInput,
   type TlvEntry,
-} from "@mezon/miniapp-wire";
+} from "@mezon/capp-wire";
 
 export interface HostBridge {
   sendCommit(packet: Uint8Array): void;
@@ -79,7 +79,7 @@ function visibilityToName(v: number): "visible" | "hidden" | "suspended" {
   return "visible";
 }
 
-export class MiniAppRuntime {
+export class CappRuntime {
   private nextNodeId = 1;
   private nextHandlerId = 1;
   private nextReqId = 1;

@@ -1,5 +1,5 @@
 {
-  "name": "mezon-miniapp-monorepo",
+  "name": "mezon-capp-monorepo",
   "private": true,
   "type": "module",
   "workspaces": [

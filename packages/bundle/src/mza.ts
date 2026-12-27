@@ -1,5 +1,5 @@
 import zlib from "node:zlib";
-import { ByteWriter } from "@mezon/miniapp-wire";
+import { ByteWriter } from "@mezon/capp-wire";
 import {
   keyIdFromPublicKeyHex,
   sha256Bytes,
@@ -13,7 +13,7 @@ import {
   clampHostBudgets,
   validateManifest,
   type EffectiveHostBudgets,
-  type MiniAppManifest,
+  type CappManifest,
 } from "./manifest.js";
 
 export const MZA_MAGIC = 0x31415a4d; // "MZA1" LE
@@ -94,7 +94,7 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 export function packMza(
-  manifestInput: MiniAppManifest,
+  manifestInput: CappManifest,
   files: BundleInputFile[],
   signOpts?: SignMzaOptions
 ): Uint8Array {
@@ -319,7 +319,7 @@ export class MzaReader {
 
   constructor(
     private readonly bytes: Uint8Array,
-    public readonly manifest: MiniAppManifest,
+    public readonly manifest: CappManifest,
     public readonly budgets: EffectiveHostBudgets,
     entries: MzaTocEntry[]
   ) {

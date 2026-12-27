@@ -8,7 +8,7 @@ use crate::crypto::{
 };
 use crate::manifest::{
     canonicalize_bundle_path, clamp_host_budgets, validate_manifest, EffectiveHostBudgets,
-    ManifestError, MiniAppManifest,
+    ManifestError, CappManifest,
 };
 
 pub const MZA_MAGIC: u32 = 0x3141_5A4D; // "MZA1" LE
@@ -82,7 +82,7 @@ impl VersionCodeStore {
 }
 
 pub fn pack_mza(
-    manifest_in: &MiniAppManifest,
+    manifest_in: &CappManifest,
     files: &[BundleInputFile<'_>],
     sign_opts: Option<&SignMzaOptions<'_>>,
 ) -> Result<Vec<u8>, BundleError> {
@@ -196,7 +196,7 @@ pub fn pack_mza(
 
 pub struct MzaReader<'a> {
     bytes: &'a [u8],
-    pub manifest: MiniAppManifest,
+    pub manifest: CappManifest,
     pub budgets: EffectiveHostBudgets,
     entries: HashMap<String, MzaTocEntry>,
 }
@@ -372,7 +372,7 @@ pub fn open_mza<'a>(bytes: &'a [u8], opts: OpenMzaOptions<'_>) -> Result<MzaRead
         }
     }
 
-    let mut manifest: MiniAppManifest = serde_json::from_slice(&bytes[manifest_offset + 4..toc_offset])
+    let mut manifest: CappManifest = serde_json::from_slice(&bytes[manifest_offset + 4..toc_offset])
         .map_err(|e| BundleError::Security(format!("Invalid manifest JSON: {e}")))?;
     validate_manifest(&mut manifest)?;
     let budgets = clamp_host_budgets(&manifest);

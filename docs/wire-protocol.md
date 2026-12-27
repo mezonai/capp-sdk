@@ -12,7 +12,7 @@ The wire protocol carries retained UI mutations, host events, and capability RPC
    - Encoding FlatBuffers inside non-JIT `QuickJS-ng` creates excessive object allocation, string encoding overhead, and builder boilerplate for small 1–10 op UI updates.
    - A compact **little-endian binary command buffer** written straight into an `ArrayBuffer` via `DataView` (paired with a shared trailing UTF-8 string table) minimizes GC pressure in JS and allows zero-copy slice parsing in Rust (`GPUI`), Kotlin (`Compose`), Swift (`UIKit`), and TypeScript (`Web`).
 2. **TLV Property Encoding (Replacing Fixed Bitmasks):**
-   - Fixed prop bitmasks (`PATCH_PROPS(id, mask, payload)`) break forward compatibility: if a newer mini-app sets an unknown prop bit, an older host client does not know the payload byte length of that property and loses byte alignment for the rest of the packet.
+   - Fixed prop bitmasks (`PATCH_PROPS(id, mask, payload)`) break forward compatibility: if a newer capp sets an unknown prop bit, an older host client does not know the payload byte length of that property and loses byte alignment for the rest of the packet.
    - Using **Tag-Length-Value (`TLV`)** entries (`prop_id: u16`, `type_tag: u8`, `byte_len: u16`, `payload`) allows older hosts to cleanly skip unknown properties by advancing `byte_len` bytes while applying all recognized properties.
 3. **Numeric `node_id: u32` Only on the Wire:**
    - Reconciler string `key`s exist strictly inside the Layer 0 JS runtime and **never cross the wire**. All opcodes—including `REORDER_CHILDREN`—address nodes solely by dense `u32` IDs (`node_id = 0` is reserved for the host-owned root container).
@@ -110,23 +110,23 @@ Sent by the host after applying a commit on the next frame/vsync.
 
 ## 5. Demand-Driven Credit-Based Backpressure
 
-Waking every mounted mini-app worker on every 60–120 Hz display vsync wastes battery, saturates mobile threads, and increases idle CPU usage across multi-panel Desktop sessions.
+Waking every mounted capp worker on every 60–120 Hz display vsync wastes battery, saturates mobile threads, and increases idle CPU usage across multi-panel Desktop sessions.
 
 **Credit-Based Protocol Rules:**
-1. **Zero Idle Vsyncs:** Idle mini-apps receive **no** vsync notifications.
+1. **Zero Idle Vsyncs:** Idle capps receive **no** vsync notifications.
 2. **Microtask Coalescing:** Reactive signal mutations inside a JS turn queue dirty opcodes and flush as **one** commit packet at the end of the current microtask.
 3. **In-Flight Credit Window (Max = 2):**
    - Each mounted instance starts with `credits = 2`.
    - Sending a commit decrements `credits` by `1`.
    - If `credits == 0`, subsequent mutations continue coalescing inside the JS runtime instead of flooding the IPC channel.
    - When the host finishes applying `commit_seq` on the next vsync/render tick, it replies with `ACK_COMMIT(commit_seq, granted_credits=1, apply_duration_us)`, restoring a credit and allowing the next coalesced commit to flush immediately.
-4. **Opt-In Vsync for `surface2d` (Phase 2):** Only mini-apps with a currently **visible** `surface2d` node subscribe to host vsync frame tokens on the side-channel ring; scrolling the surface off-screen pauses frame notifications automatically.
+4. **Opt-In Vsync for `surface2d` (Phase 2):** Only capps with a currently **visible** `surface2d` node subscribe to host vsync frame tokens on the side-channel ring; scrolling the surface off-screen pauses frame notifications automatically.
 
 ---
 
 ## 6. Mandatory Host-Side Structural Validation & DoS Limits
 
-A compromised or buggy mini-app must never crash, OOM, or deadlock the host UI thread. Every host adapter enforces identical hard limits before applying any commit:
+A compromised or buggy capp must never crash, OOM, or deadlock the host UI thread. Every host adapter enforces identical hard limits before applying any commit:
 
 | Limit / Invariant | Default Standard Tier Limit | Failure Handling |
 | :--- | :--- | :--- |

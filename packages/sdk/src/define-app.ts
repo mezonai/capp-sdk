@@ -1,5 +1,5 @@
-import { CapId } from "@mezon/miniapp-wire";
-import { MiniAppRuntime, type HostBridge, type HostSnapshot } from "@mezon/miniapp-runtime";
+import { CapId } from "@mezon/capp-wire";
+import { CappRuntime, type HostBridge, type HostSnapshot } from "@mezon/capp-runtime";
 import { RetainedReconciler } from "./reconciler.js";
 import type { VNode } from "./jsx-runtime.js";
 import type {
@@ -28,12 +28,12 @@ export interface HostMountConfig {
   bridge: HostBridge;
 }
 
-export interface MountedMiniApp {
-  runtime: MiniAppRuntime;
+export interface MountedCapp {
+  runtime: CappRuntime;
   dispose: () => void;
 }
 
-function createCapabilities(runtime: MiniAppRuntime): Capabilities {
+function createCapabilities(runtime: CappRuntime): Capabilities {
   return {
     kv: {
       get: (key) => runtime.callCapability<string | null>(CapId.KV, 1, { key }),
@@ -80,8 +80,8 @@ function toHostInfo(
   };
 }
 
-export function mountApp(app: AppDefinition, config: HostMountConfig): MountedMiniApp {
-  const runtime = new MiniAppRuntime(config.bridge, config.initialHost);
+export function mountApp(app: AppDefinition, config: HostMountConfig): MountedCapp {
+  const runtime = new CappRuntime(config.bridge, config.initialHost);
   const features = new Set(config.supportedFeatures ?? []);
   const caps = createCapabilities(runtime);
 

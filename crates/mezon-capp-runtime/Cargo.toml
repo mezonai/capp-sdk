@@ -1,13 +1,13 @@
 [package]
-name = "mezon-miniapp-runtime"
+name = "mezon-capp-runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
-mezon-miniapp-wire = { path = "../mezon-miniapp-wire" }
-mezon-miniapp-bundle = { path = "../mezon-miniapp-bundle" }
-mezon-miniapp-layout = { path = "../mezon-miniapp-layout" }
+mezon-capp-wire = { path = "../mezon-capp-wire" }
+mezon-capp-bundle = { path = "../mezon-capp-bundle" }
+mezon-capp-layout = { path = "../mezon-capp-layout" }
 rquickjs.workspace = true
 rusqlite.workspace = true
 aes-gcm.workspace = true
