@@ -16,17 +16,16 @@ jobs:
           node-version: "20"
           cache: "npm"
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - name: Install native C/C++ build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential pkg-config libssl-dev libzstd-dev
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build TypeScript packages & examples
+      - name: Build TypeScript & native C/C++ targets
         run: npm run build
 
-      - name: Run TS, Rust, and Conformance test suites
+      - name: Run TS, native C/C++, and Conformance test suites
         run: npm test
 
       - name: Verify npm publish tarballs

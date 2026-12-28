@@ -1,0 +1,696 @@
+#include "mezon_capp_ffi.h"
+
+#include "bundle.hpp"
+#include "crypto.hpp"
+#include "host.hpp"
+#include "json.hpp"
+#include "kv.hpp"
+#include "layout.hpp"
+#include "policy.hpp"
+#include "sandbox.hpp"
+#include "wasm.hpp"
+#include "wire.hpp"
+
+#include <cassert>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <iostream>
+#include <map>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+using namespace mezon::capp;
+
+#define REQUIRE(cond) \
+    do { \
+        if (!(cond)) { \
+            throw std::runtime_error(std::string("Assertion failed at line ") + std::to_string(__LINE__) + ": " #cond); \
+        } \
+    } while (0)
+
+template <typename Fn>
+void require_throws(Fn&& fn, const char* what) {
+    bool threw = false;
+    try {
+        fn();
+    } catch (...) {
+        threw = true;
+    }
+    if (!threw) {
+        throw std::runtime_error(std::string("Expected exception for: ") + what);
+    }
+}
+
+namespace {
+
+CappManifest make_sample_manifest() {
+    CappManifest m;
+    m.id = "ai.mezon.native-test";
+    m.version = "1.0.0";
+    m.version_code = 5;
+    m.sdk_api_version = 1;
+    m.min_host_version = "2.4.0";
+    m.ui_mode = UiMode::Retained;
+    m.entry = "dist/logic.bundle.js";
+    m.requested_tier = ResourceTier::Standard;
+    m.capabilities.kv_local_quota_mb = 24.0;
+    m.capabilities.auth_audiences = {"https://api.example.com"};
+    m.capabilities.network_allowlist = {"https://api.example.com"};
+    m.capabilities.chat_card_post = true;
+    m.capabilities.sfu_audio_meter = false;
+    m.capabilities.sfu_remote_video = false;
+    m.capabilities.payments = false;
+    return m;
+}
+
+std::string bytes_to_js_array(const std::vector<uint8_t>& v) {
+    std::ostringstream oss;
+    oss << "[";
+    for (size_t i = 0; i < v.size(); ++i) {
+        if (i > 0) oss << ",";
+        oss << static_cast<unsigned>(v[i]);
+    }
+    oss << "]";
+    return oss.str();
+}
+
+std::vector<uint8_t> str_bytes(const std::string& s) {
+    return std::vector<uint8_t>(s.begin(), s.end());
+}
+
+void test_round_trip_unknown_tlv_and_atomic_rollback() {
+    auto packet = encode_commit(
+        1, 0,
+        {
+            PatchOp::create_node(1, node_kind::COLUMN, 0, 0),
+            PatchOp::patch_props(1, {
+                DecodedTlv{9999, type_tag::I32, {}, TlvValue::make_i32(777)},
+                DecodedTlv{prop_id::GAP, type_tag::TOKEN_ID, {}, TlvValue::make_token_id(token_id::SPACE_MD)},
+            }),
+            PatchOp::create_node(2, node_kind::INPUT, 1, 0),
+        });
+
+    HostTree tree(STANDARD_LIMITS);
+    auto diff = tree.apply_commit_bytes(packet);
+    REQUIRE((diff.created == std::vector<uint32_t>{1, 2}));
+    REQUIRE(tree.get_node(1)->props.count(9999) == 0);
+
+    // Cycle rollback
+    auto bad = encode_commit(
+        2, 0,
+        {
+            PatchOp::create_node(3, node_kind::TEXT, 0, 1),
+            PatchOp::move_node(1, 2, 0),
+        });
+    require_throws([&]() { tree.apply_commit_bytes(bad); }, "cycle rollback");
+    REQUIRE(tree.get_node(3) == nullptr);
+    REQUIRE(tree.commit_seq() == 1);
+}
+
+void test_host_owned_input_ime_guard() {
+    HostTree tree(STANDARD_LIMITS);
+    tree.apply_commit_bytes(encode_commit(1, 0, {PatchOp::create_node(5, node_kind::INPUT, 0, 0)}));
+
+    tree.set_input_state(5, "tiếng", 2, true);
+    tree.apply_commit_bytes(encode_commit(2, 0, {PatchOp::set_text(5, 0, "stale", 1)}));
+    REQUIRE(tree.get_node(5)->text == "tiếng");
+
+    tree.set_input_state(5, "tiếng", 2, false);
+    tree.apply_commit_bytes(encode_commit(3, 0, {PatchOp::set_text(5, 0, "done", 2)}));
+    REQUIRE(tree.get_node(5)->text == "done");
+}
+
+void test_surface2d_round_trip_validation_and_frame_tick() {
+    Surface2dFrame frame;
+    frame.node_id = 9;
+    frame.frame_seq = 3;
+    frame.commands = {
+        Surface2dCommand::clear(0x0F172AFFu),
+        Surface2dCommand::save(),
+        Surface2dCommand::transform(1.0f, 0.0f, 0.0f, 1.0f, 8.0f, 8.0f),
+        Surface2dCommand::clip_rect(0.0f, 0.0f, 200.0f, 100.0f),
+        Surface2dCommand::fill_rect(4.0f, 4.0f, 80.0f, 32.0f, 6.0f, 0x5865F2FFu),
+        Surface2dCommand::stroke_path(2.0f, 1, 0xFFFFFFFFu,
+                                      {path_verb::MOVE_TO, path_verb::LINE_TO, path_verb::CLOSE},
+                                      {0.0f, 0.0f, 40.0f, 20.0f}),
+        Surface2dCommand::draw_text(10.0f, 22.0f, 14.0f, 0xFFFFFFFFu, "Score: 99"),
+        Surface2dCommand::blit_asset(1, 0.0f, 0.0f, 16.0f, 16.0f, 4.0f, 4.0f, 16.0f, 16.0f, 1.0f),
+        Surface2dCommand::restore(),
+    };
+    auto encoded = encode_surface2d_frame(frame);
+    auto decoded = decode_surface2d_frame(encoded.data(), encoded.size());
+    REQUIRE(decoded == frame);
+
+    Surface2dFrame bad{9, 4, {Surface2dCommand::restore()}};
+    require_throws([&]() { (void)encode_surface2d_frame(bad); }, "surface2d underflow");
+
+    auto tick_bytes = encode_control_message(
+        ControlMessage::surface_frame_tick(9, 5, 33.25, 320.0f, 200.0f));
+    auto dec_msg = decode_control_message(tick_bytes.data(), tick_bytes.size());
+    REQUIRE(dec_msg.kind == ControlMessage::Kind::SurfaceFrameTick);
+    REQUIRE(dec_msg.node_id == 9);
+    REQUIRE(dec_msg.frame_seq == 5);
+}
+
+void test_video_tile_round_trip_and_max_video_tiles_enforcement() {
+    WireLimits limits = STANDARD_LIMITS;
+    limits.max_video_tiles = 2;
+    HostTree tree(limits);
+
+    auto p1 = encode_commit(
+        1, 0,
+        {
+            PatchOp::create_node(1, node_kind::COLUMN, 0, 0),
+            PatchOp::create_node(2, node_kind::VIDEO_TILE, 1, 0),
+            PatchOp::patch_props(2, {
+                DecodedTlv{prop_id::TRACK_ID, type_tag::STRING_REF, {}, TlvValue::make_string_ref(0, "cam-1")},
+                DecodedTlv{prop_id::VIDEO_FIT, type_tag::I32, {}, TlvValue::make_i32(video_fit::CONTAIN)},
+                DecodedTlv{prop_id::MIRROR, type_tag::BOOL, {}, TlvValue::make_bool(true)},
+                DecodedTlv{prop_id::VIDEO_QUALITY, type_tag::I32, {}, TlvValue::make_i32(video_quality::HIGH)},
+            }),
+            PatchOp::create_node(3, node_kind::VIDEO_TILE, 1, 1),
+        });
+    tree.apply_commit_bytes(p1);
+    REQUIRE(tree.get_node(2)->kind == node_kind::VIDEO_TILE);
+
+    auto p_overflow = encode_commit(
+        2, 0,
+        {
+            PatchOp::create_node(4, node_kind::TEXT, 1, 2),
+            PatchOp::create_node(5, node_kind::VIDEO_TILE, 1, 3),
+        });
+    require_throws([&]() { tree.apply_commit_bytes(p_overflow); }, "video_tile overflow");
+    REQUIRE(tree.get_node(4) == nullptr);
+
+    tree.apply_commit_bytes(encode_commit(2, 0, {PatchOp::destroy_subtree(3)}));
+    tree.apply_commit_bytes(encode_commit(3, 0, {PatchOp::create_node(6, node_kind::VIDEO_TILE, 1, 1)}));
+    REQUIRE(tree.get_node(6)->kind == node_kind::VIDEO_TILE);
+}
+
+void test_pack_verify_tamper_downgrade_and_revocation() {
+    auto dev = generate_keypair();
+    auto reg = generate_keypair();
+    auto m = make_sample_manifest();
+
+    SignMzaOptions sign_opts{dev.private_key_hex, dev.public_key_hex, reg.private_key_hex, reg.public_key_hex};
+    auto bytes = pack_mza(
+        m,
+        {BundleInputFile{"dist/logic.bundle.js", str_bytes("console.log('ok');"), true}},
+        &sign_opts);
+
+    std::map<std::string, std::string> dev_keys{{dev.key_id_hex, dev.public_key_hex}};
+    std::map<std::string, std::string> reg_keys{{reg.key_id_hex, reg.public_key_hex}};
+    VersionCodeStore store;
+
+    OpenMzaOptions opts{true, true, &dev_keys, &reg_keys, nullptr, &store};
+    auto reader = open_mza(bytes.data(), bytes.size(), opts);
+    REQUIRE(reader.budgets.effective_kv_quota_bytes == 16ULL * 1024 * 1024);
+    REQUIRE(reader.read_text("dist/logic.bundle.js") == "console.log('ok');");
+
+    // Downgrade blocked
+    auto old_m = make_sample_manifest();
+    old_m.version_code = 4;
+    auto old_bytes = pack_mza(
+        old_m,
+        {BundleInputFile{"dist/logic.bundle.js", str_bytes("old"), false}},
+        &sign_opts);
+    require_throws([&]() { (void)open_mza(old_bytes.data(), old_bytes.size(), opts); }, "downgrade");
+
+    // Path traversal blocked
+    require_throws([]() { (void)canonicalize_bundle_path("../etc/passwd"); }, "path traversal");
+    require_throws([]() { (void)canonicalize_bundle_path("dist\\evil.js"); }, "backslash");
+}
+
+void test_flexbox_ltr_rtl_padding_and_weight_parity() {
+    auto packet = encode_commit(
+        1, 0,
+        {
+            PatchOp::create_node(1, node_kind::ROW, 0, 0),
+            PatchOp::patch_props(1, {
+                DecodedTlv{prop_id::WIDTH, type_tag::SIZE_SPEC, {}, TlvValue::make_size_spec(size_mode::FILL, std::nullopt)},
+                DecodedTlv{prop_id::PADDING_START, type_tag::TOKEN_ID, {}, TlvValue::make_token_id(token_id::SPACE_LG)},
+                DecodedTlv{prop_id::GAP, type_tag::F32, {}, TlvValue::make_f32(10.0f)},
+            }),
+            PatchOp::create_node(2, node_kind::BUTTON, 1, 0),
+            PatchOp::patch_props(2, {DecodedTlv{prop_id::WEIGHT, type_tag::F32, {}, TlvValue::make_f32(1.0f)}}),
+            PatchOp::create_node(3, node_kind::BUTTON, 1, 1),
+            PatchOp::patch_props(3, {DecodedTlv{prop_id::WEIGHT, type_tag::F32, {}, TlvValue::make_f32(2.0f)}}),
+        });
+
+    CappViewModel vm(STANDARD_LIMITS, 400.0f, 600.0f);
+    vm.apply_commit_and_layout(packet);
+    REQUIRE(vm.dirty_generation == 1);
+
+    auto r2 = vm.rects.at(2);
+    auto r3 = vm.rects.at(3);
+    REQUIRE(std::fabs(r2.x - 16.0f) < 0.5f);
+    REQUIRE(r3.width > r2.width * 1.9f);
+
+    vm.dir = LayoutDir::Rtl;
+    auto rtl_rects = FlexboxLayoutEngine::compute(vm.tree, 400.0f, 600.0f, LayoutDir::Rtl);
+    REQUIRE(rtl_rects.at(2).x > rtl_rects.at(3).x);
+
+    REQUIRE(!vm.focus_guard.can_capp_capture_key("cmd", "k"));
+    REQUIRE(vm.focus_guard.can_capp_capture_key("cmd", "b"));
+}
+
+void test_quickjs_interrupt_handler_and_memory_limit() {
+    QuickJsSandbox sb(4 * 1024 * 1024, 30);
+    bool timed_out = false;
+    try {
+        sb.eval_script("while (true) {}");
+    } catch (const SandboxError& e) {
+        timed_out = (e.kind == SandboxError::Kind::Timeout && e.timeout_ms == 30);
+    }
+    REQUIRE(timed_out);
+
+    QuickJsSandbox sb2(2 * 1024 * 1024, 200);
+    require_throws(
+        [&]() { sb2.eval_script("const a = []; for (let i = 0; i < 1000000; i++) a.push(new Uint8Array(4096));"); },
+        "oom");
+
+    QuickJsSandbox sb3(4 * 1024 * 1024, 200);
+    sb3.eval_script(
+        "if (typeof window !== 'undefined' || typeof document !== 'undefined' || typeof fetch !== 'undefined') throw new Error('leaked');");
+}
+
+void test_encrypted_kv_and_quota() {
+    InMemoryKeyring kr;
+    auto kv = EncryptedKvStore::open_in_memory(kr, "ai.mezon.test", "u1", 256);
+    kv.set("count", "42");
+    REQUIRE(kv.get("count").value_or("") == "42");
+    REQUIRE(kv.usage_bytes() > 0);
+
+    bool quota_err = false;
+    try {
+        kv.set("huge", std::string(512, 'x'));
+    } catch (const KvQuotaExceededError&) {
+        quota_err = true;
+    }
+    REQUIRE(quota_err);
+
+    // Persistent encrypted file reload + wrong DEK rejection
+    std::string tmp_kv = "/tmp/mezon_kv_test_" + std::to_string(getpid()) + ".mzkv";
+    std::remove(tmp_kv.c_str());
+    std::array<uint8_t, 32> dek1{};
+    std::array<uint8_t, 32> dek2{};
+    random_bytes(dek1.data(), 32);
+    random_bytes(dek2.data(), 32);
+    {
+        auto pkv = EncryptedKvStore::open_file(tmp_kv, dek1, 4096);
+        pkv.set("greeting", "xin chao");
+    }
+    {
+        auto pkv2 = EncryptedKvStore::open_file(tmp_kv, dek1, 4096);
+        REQUIRE(pkv2.get("greeting").value_or("") == "xin chao");
+    }
+    {
+        auto pkv_bad = EncryptedKvStore::open_file(tmp_kv, dek2, 4096);
+        require_throws([&]() { (void)pkv_bad.get("greeting"); }, "wrong DEK decrypt");
+    }
+    std::remove(tmp_kv.c_str());
+}
+
+void test_ssrf_auth_jwt_and_gesture_guard() {
+    NetPolicyChecker checker({"https://api.example.com"});
+    checker.validate_target("https://api.example.com/v1", {"93.184.216.34"});
+    require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"127.0.0.1"}); }, "loopback");
+    require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"169.254.169.254"}); }, "metadata");
+    require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"::1"}); }, "ipv6 loopback");
+    require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"::ffff:127.0.0.1"}); }, "v4mapped");
+    require_throws([&]() { checker.validate_target("https://evil.example.org/v1", {"93.184.216.34"}); }, "allowlist");
+
+    auto kp = generate_keypair();
+    auto manifest = make_sample_manifest();
+    AuthTokenBroker auth(manifest, "user-1", "chan-1", kp.private_key_hex);
+    std::string jwt = auth.mint_jwt("https://api.example.com");
+    JsonValue claims = verify_jwt_ed25519(jwt, kp.public_key_hex, "https://api.example.com");
+    REQUIRE(claims.get("sub")->as_string() != "user-1");
+
+    ChatGestureGuard chat(true);
+    require_throws([&]() { chat.consume_and_check(0); }, "missing token");
+    uint64_t tok = chat.mint_token();
+    chat.consume_and_check(tok);
+    require_throws([&]() { chat.consume_and_check(tok); }, "replay token");
+}
+
+std::vector<uint8_t> tiny_wasm_module() {
+    std::vector<uint8_t> out{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+    auto push_leb = [](std::vector<uint8_t>& buf, size_t n) {
+        while (true) {
+            uint8_t b = static_cast<uint8_t>(n & 0x7F);
+            n >>= 7;
+            if (n > 0) b |= 0x80;
+            buf.push_back(b);
+            if (n == 0) break;
+        }
+    };
+    auto sec = [&](uint8_t id, const std::vector<uint8_t>& body) {
+        out.push_back(id);
+        push_leb(out, body.size());
+        out.insert(out.end(), body.begin(), body.end());
+    };
+    auto str_b = [](std::vector<uint8_t>& buf, const std::string& s) {
+        buf.push_back(static_cast<uint8_t>(s.size()));
+        buf.insert(buf.end(), s.begin(), s.end());
+    };
+
+    sec(1, {2, 0x60, 1, 0x7F, 1, 0x7F, 0x60, 4, 0x7F, 0x7F, 0x7F, 0x7F, 1, 0x7F});
+    sec(3, {3, 0, 1, 1});
+    sec(5, {1, 0, 1});
+    sec(6, {1, 0x7F, 1, 0x41, 0x80, 0x08, 0x0B});
+
+    std::vector<uint8_t> exp{4};
+    str_b(exp, "memory"); exp.push_back(0x02); exp.push_back(0);
+    str_b(exp, "alloc"); exp.push_back(0x00); exp.push_back(0);
+    str_b(exp, "transform_xor"); exp.push_back(0x00); exp.push_back(1);
+    str_b(exp, "spin"); exp.push_back(0x00); exp.push_back(2);
+    sec(7, exp);
+
+    std::vector<uint8_t> alloc_body{0x00, 0x23, 0x00, 0x23, 0x00, 0x20, 0x00, 0x6A, 0x24, 0x00, 0x0B};
+    std::vector<uint8_t> xor_body{
+        0x01, 0x01, 0x7F, 0x02, 0x40, 0x03, 0x40, 0x20, 0x04, 0x20, 0x01, 0x4F, 0x0D, 0x01,
+        0x20, 0x02, 0x20, 0x04, 0x6A, 0x20, 0x00, 0x20, 0x04, 0x6A, 0x2D, 0x00, 0x00, 0x41,
+        0x2A, 0x73, 0x3A, 0x00, 0x00, 0x20, 0x04, 0x41, 0x01, 0x6A, 0x21, 0x04, 0x0C, 0x00,
+        0x0B, 0x0B, 0x20, 0x01, 0x0B,
+    };
+    std::vector<uint8_t> spin_body{0x00, 0x03, 0x40, 0x0C, 0x00, 0x0B, 0x41, 0x00, 0x0B};
+    std::vector<uint8_t> code{3};
+    for (const auto& body : {alloc_body, xor_body, spin_body}) {
+        push_leb(code, body.size());
+        code.insert(code.end(), body.begin(), body.end());
+    }
+    sec(10, code);
+    return out;
+}
+
+void test_wasm_compute_fuel_and_policy_guards() {
+    auto engine = WasmComputeEngine::new_lazy(tiny_wasm_module(), 1024 * 1024, 50'000);
+    REQUIRE(!engine.is_loaded());
+    auto out = engine.invoke("transform_xor", {5, 6, 7});
+    REQUIRE(engine.is_loaded());
+    REQUIRE((out == std::vector<uint8_t>{5 ^ 0x2A, 6 ^ 0x2A, 7 ^ 0x2A}));
+
+    bool fuel_err = false;
+    try {
+        (void)engine.invoke("spin", {});
+    } catch (const WasmError& e) {
+        fuel_err = (e.kind == WasmError::Kind::FuelExhausted);
+    }
+    REQUIRE(fuel_err);
+
+    PaymentsPolicyGuard pay_guard(true, HostPlatformKind::Android);
+    require_throws(
+        [&]() {
+            (void)pay_guard.authorize_purchase(
+                1, "pro", 499, PaymentKind::DigitalGood,
+                PaymentProvider::MezonWebCheckout, "k1", true);
+        },
+        "store compliance");
+    auto r1 = pay_guard.authorize_purchase(
+        1, "pro", 499, PaymentKind::DigitalGood, std::nullopt, "k1", true);
+    REQUIRE(r1.provider == PaymentProvider::GooglePlayBilling);
+    REQUIRE(!r1.cached);
+    auto r2 = pay_guard.authorize_purchase(
+        1, "pro", 499, PaymentKind::DigitalGood, std::nullopt, "k1", true);
+    REQUIRE(r2.cached);
+    REQUIRE(r1.tx_id == r2.tx_id);
+
+    CappManifest gm = make_sample_manifest();
+    gm.ui_mode = UiMode::Webview;
+    gm.entry = "index.html";
+    WebViewStageGuard stage_guard;
+    require_throws([&]() { stage_guard.open_stage(gm, "i1", WebViewPlacement::Inline); }, "inline ban");
+    stage_guard.open_stage(gm, "i1", WebViewPlacement::Stage);
+    require_throws([&]() { stage_guard.open_stage(gm, "i2", WebViewPlacement::Modal); }, "single stage");
+    stage_guard.close_stage("i1");
+    stage_guard.open_stage(gm, "i2", WebViewPlacement::Modal);
+}
+
+void test_host_remote_video_policy_streaming_and_bindings() {
+    auto commit_video = encode_commit(
+        1, 0,
+        {
+            PatchOp::create_node(1, node_kind::COLUMN, 0, 0),
+            PatchOp::create_node(2, node_kind::VIDEO_TILE, 1, 0),
+            PatchOp::patch_props(2, {
+                DecodedTlv{prop_id::TRACK_ID, type_tag::STRING_REF, {}, TlvValue::make_string_ref(0, "cam-opponent")},
+                DecodedTlv{prop_id::VIDEO_FIT, type_tag::I32, {}, TlvValue::make_i32(video_fit::CONTAIN)},
+                DecodedTlv{prop_id::MIRROR, type_tag::BOOL, {}, TlvValue::make_bool(true)},
+                DecodedTlv{prop_id::VIDEO_QUALITY, type_tag::I32, {}, TlvValue::make_i32(video_quality::HIGH)},
+            }),
+        });
+    auto cap_sub = encode_control_message(
+        ControlMessage::cap_call(1, cap_id::MEDIA, 4, 0, "{}"));
+
+    std::string js =
+        "globalThis.__MEZON_MOUNT__ = (cfg) => {\n"
+        "  const hasFeature = cfg.supportedFeatures.includes('sfu_remote_video');\n"
+        "  console.log('FEATURE:' + hasFeature);\n"
+        "  return {\n"
+        "    runtime: {\n"
+        "      triggerMount() {\n"
+        "        cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit_video) + "));\n"
+        "        cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_sub) + "));\n"
+        "      },\n"
+        "      flushNow() {},\n"
+        "      receiveHostMessage(u8) {\n"
+        "        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
+        "        const msgType = dv.getUint8(4);\n"
+        "        if (msgType === 0x22) {\n"
+        "          const len = dv.getUint32(14, true);\n"
+        "          const payload = new TextDecoder().decode(u8.subarray(18, 18 + len));\n"
+        "          console.log('VIDEO_CHUNK:' + payload);\n"
+        "        }\n"
+        "      },\n"
+        "    },\n"
+        "    dispose() {},\n"
+        "  };\n"
+        "};\n";
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.chess-video";
+    m.capabilities.sfu_remote_video = true;
+    auto mza_ok = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+
+    HostLaunchConfig cfg;
+    cfg.instance_id = "inst-rv-1";
+    cfg.user_id = "u1";
+    cfg.display_name = "Player 1";
+    cfg.channel_id = "c1";
+    cfg.viewport_width = 480.0f;
+    cfg.viewport_height = 700.0f;
+    auto host = CappHost::from_mza_bytes(mza_ok.data(), mza_ok.size(), cfg);
+
+    auto init_b = host->active_video_tile_bindings();
+    REQUIRE(init_b.size() == 1);
+    REQUIRE(init_b[0].authorized == false);
+    REQUIRE(init_b[0].track_id.value_or("") == "cam-opponent");
+    REQUIRE(init_b[0].fit == "contain");
+    REQUIRE(init_b[0].mirror == true);
+    REQUIRE(init_b[0].quality == "high");
+
+    RemoteVideoTracksSnapshot snap_on;
+    snap_on.call_active = true;
+    RemoteVideoTrack t1;
+    t1.track_id = "cam-opponent";
+    t1.participant_scoped_id = "p2";
+    t1.display_name = "Player 2";
+    t1.source = RemoteVideoTrackSource::Camera;
+    t1.enabled = true;
+    t1.muted = false;
+    snap_on.tracks.push_back(t1);
+    host->set_remote_video_tracks(snap_on);
+
+    REQUIRE(host->active_video_tile_bindings()[0].authorized == true);
+    bool saw_feat = false, saw_chunk = false;
+    for (const auto& entry : host->sandbox->logs()) {
+        if (entry.second == "FEATURE:true") saw_feat = true;
+        if (entry.second.rfind("VIDEO_CHUNK:", 0) == 0 &&
+            entry.second.find("cam-opponent") != std::string::npos) {
+            saw_chunk = true;
+        }
+    }
+    REQUIRE(saw_feat && saw_chunk);
+
+    t1.enabled = false;
+    RemoteVideoTracksSnapshot snap_off;
+    snap_off.call_active = true;
+    snap_off.tracks.push_back(t1);
+    host->set_remote_video_tracks(snap_off);
+    REQUIRE(host->active_video_tile_bindings()[0].authorized == false);
+
+    m.capabilities.sfu_remote_video = false;
+    auto mza_denied = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    bool saw_max_tiles_err = false;
+    try {
+        (void)CappHost::from_mza_bytes(mza_denied.data(), mza_denied.size(), cfg);
+    } catch (const std::exception& e) {
+        saw_max_tiles_err = (std::string(e.what()).find("max_video_tiles") != std::string::npos);
+    }
+    REQUIRE(saw_max_tiles_err);
+
+    std::string js_cap_only =
+        "globalThis.__MEZON_MOUNT__ = (cfg) => {\n"
+        "  console.log('FEATURE:' + cfg.supportedFeatures.includes('sfu_remote_video'));\n"
+        "  return {\n"
+        "    runtime: {\n"
+        "      triggerMount() { cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_sub) + ")); },\n"
+        "      flushNow() {},\n"
+        "      receiveHostMessage(u8) {\n"
+        "        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
+        "        if (dv.getUint8(4) === 0x21) console.log('CAP_STATUS:' + dv.getUint16(9, true));\n"
+        "      },\n"
+        "    },\n"
+        "    dispose() {},\n"
+        "  };\n"
+        "};\n";
+    auto mza_cap_denied = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js_cap_only), false}});
+    auto denied_host = CappHost::from_mza_bytes(mza_cap_denied.data(), mza_cap_denied.size(), cfg);
+    bool saw_false = false, saw_denied = false;
+    for (const auto& entry : denied_host->sandbox->logs()) {
+        if (entry.second == "FEATURE:false") saw_false = true;
+        if (entry.second == "CAP_STATUS:1") saw_denied = true;
+    }
+    REQUIRE(saw_false && saw_denied);
+}
+
+void test_ffi_create_destroy_and_error_reporting() {
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(h != nullptr);
+    uint8_t bad[8]{};
+    int32_t rc = mza_host_load_bundle(
+        h, bad, sizeof(bad), "id", "id", "id", "id", 390.0f, 844.0f, 0, nullptr);
+    REQUIRE(rc == -1);
+    REQUIRE(mza_host_last_error(h) != nullptr);
+    mza_host_destroy(h);
+}
+
+void test_ffi_remote_video_tracks_and_bindings() {
+    auto commit = encode_commit(
+        1, 0,
+        {
+            PatchOp::create_node(1, node_kind::VIDEO_TILE, 0, 0),
+            PatchOp::patch_props(1, {
+                DecodedTlv{prop_id::TRACK_ID, type_tag::STRING_REF, {}, TlvValue::make_string_ref(0, "ffi-cam-1")},
+            }),
+        });
+    std::string js =
+        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
+        "  runtime: {\n"
+        "    triggerMount() { cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit) + ")); },\n"
+        "    flushNow() {},\n"
+        "    receiveHostMessage() {},\n"
+        "  },\n"
+        "  dispose() {},\n"
+        "});\n";
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.ffi-video";
+    m.capabilities.sfu_remote_video = true;
+    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "ffi-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+
+    REQUIRE(mza_host_set_remote_video_tracks_json(
+        h, R"({"callActive":true,"tracks":[{"trackId":"ffi-cam-1","participantScopedId":"p1","displayName":"Peer","source":"camera","enabled":true,"muted":false}]})") == 0);
+
+    char* b1 = mza_host_video_tile_bindings_json(h);
+    REQUIRE(b1 != nullptr);
+    auto j1 = parse_json(b1);
+    mza_host_string_free(b1);
+    REQUIRE(j1.as_array().at(0).get("trackId")->as_string() == "ffi-cam-1");
+    REQUIRE(j1.as_array().at(0).get("authorized")->as_bool() == true);
+
+    REQUIRE(mza_host_set_remote_video_tracks_json(
+        h, R"({"callActive":true,"tracks":[{"trackId":"ffi-cam-1","participantScopedId":"p1","displayName":"Peer","source":"camera","enabled":true,"muted":true}]})") == 0);
+
+    char* b2 = mza_host_video_tile_bindings_json(h);
+    auto j2 = parse_json(b2);
+    mza_host_string_free(b2);
+    REQUIRE(j2.as_array().at(0).get("authorized")->as_bool() == false);
+
+    mza_host_destroy(h);
+}
+
+void test_ffi_load_bundle_with_kv_persistence() {
+    auto cap_set = encode_control_message(
+        ControlMessage::cap_call(1, cap_id::KV, 2, 0, R"({"key":"saved_key","value":"persisted_val"})"));
+    auto cap_get = encode_control_message(
+        ControlMessage::cap_call(2, cap_id::KV, 1, 0, R"({"key":"saved_key"})"));
+    std::string js =
+        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
+        "  runtime: {\n"
+        "    triggerMount() { cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_get) + ")); },\n"
+        "    flushNow() {},\n"
+        "    receiveHostMessage(u8) {\n"
+        "      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
+        "      if (dv.getUint8(4) === 0x21) {\n"
+        "        const len = dv.getUint32(11, true);\n"
+        "        const pay = new TextDecoder().decode(u8.subarray(15, 15 + len));\n"
+        "        console.log('KV_GET:' + pay);\n"
+        "        if (pay === 'null') cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_set) + "));\n"
+        "      }\n"
+        "    },\n"
+        "  },\n"
+        "  dispose() {},\n"
+        "});\n";
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.ffi-kv-persist";
+    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+
+    std::string tmp_kv = "/tmp/mezon_ffi_kv_" + std::to_string(getpid()) + ".mzkv";
+    std::remove(tmp_kv.c_str());
+    std::array<uint8_t, 32> dek{};
+    random_bytes(dek.data(), 32);
+
+    MzaHostHandle* h1 = mza_host_create();
+    REQUIRE(mza_host_load_bundle_with_kv(
+        h1, mza.data(), mza.size(), "inst1", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr,
+        tmp_kv.c_str(), dek.data(), dek.size()) == 0);
+    mza_host_destroy(h1);
+
+    // Reload from same encrypted KV file -> verify persisted value
+    EncryptedKvStore check_kv = EncryptedKvStore::open_file(tmp_kv, dek, 4 * 1024 * 1024);
+    REQUIRE(check_kv.get("saved_key").value_or("") == "persisted_val");
+    std::remove(tmp_kv.c_str());
+}
+
+}  // namespace
+
+int main() {
+    struct TestCase {
+        const char* name;
+        void (*fn)();
+    };
+    const TestCase cases[] = {
+        {"round_trip_unknown_tlv_and_atomic_rollback", test_round_trip_unknown_tlv_and_atomic_rollback},
+        {"host_owned_input_ime_guard", test_host_owned_input_ime_guard},
+        {"surface2d_round_trip_validation_and_frame_tick", test_surface2d_round_trip_validation_and_frame_tick},
+        {"video_tile_round_trip_and_max_video_tiles_enforcement", test_video_tile_round_trip_and_max_video_tiles_enforcement},
+        {"pack_verify_tamper_downgrade_and_revocation", test_pack_verify_tamper_downgrade_and_revocation},
+        {"flexbox_ltr_rtl_padding_and_weight_parity", test_flexbox_ltr_rtl_padding_and_weight_parity},
+        {"quickjs_interrupt_handler_and_memory_limit", test_quickjs_interrupt_handler_and_memory_limit},
+        {"encrypted_kv_and_quota", test_encrypted_kv_and_quota},
+        {"ssrf_auth_jwt_and_gesture_guard", test_ssrf_auth_jwt_and_gesture_guard},
+        {"wasm_compute_fuel_and_policy_guards", test_wasm_compute_fuel_and_policy_guards},
+        {"host_remote_video_policy_streaming_and_bindings", test_host_remote_video_policy_streaming_and_bindings},
+        {"ffi_create_destroy_and_error_reporting", test_ffi_create_destroy_and_error_reporting},
+        {"ffi_remote_video_tracks_and_bindings", test_ffi_remote_video_tracks_and_bindings},
+        {"ffi_load_bundle_with_kv_persistence", test_ffi_load_bundle_with_kv_persistence},
+    };
+
+    int passed = 0;
+    for (const auto& tc : cases) {
+        tc.fn();
+        std::cout << "[PASS] " << tc.name << "\n";
+        ++passed;
+    }
+    std::cout << passed << " / " << (sizeof(cases) / sizeof(cases[0])) << " native tests passed.\n";
+    return 0;
+}

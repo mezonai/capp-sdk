@@ -7,7 +7,7 @@ A **Mezon Channel App (Capp)** is a sandboxed TypeScript/TSX app compiled into a
 ## 1. Prerequisites
 
 - **Node.js >= 20.0.0** and **npm**
-- (Optional, only if modifying or embedding the Rust host engine) **Rust stable** (`rustup`)
+- **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL**, and **Zstd** (for building the native C/C++17 `libmezon_capp_ffi` runtime & running conformance tests)
 
 ---
 

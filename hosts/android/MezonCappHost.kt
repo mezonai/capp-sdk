@@ -28,7 +28,7 @@ import com.sun.jna.ptr.NativeLongByReference
 typealias MzaHostHandle = Pointer
 
 /**
- * Direct C-FFI binding matching `crates/mezon-capp-ffi/include/mezon_capp_ffi.h` (`libmezon_capp_ffi`).
+ * Direct C-FFI binding matching `include/mezon_capp_ffi.h` (`native/` -> `libmezon_capp_ffi`).
  */
 internal interface MezonCappCffi : Library {
     fun mza_host_create(): Pointer?
@@ -99,7 +99,7 @@ internal interface MezonCappCffi : Library {
 }
 
 /**
- * Direct C-FFI bridge (via JNA) targeting `crates/mezon-capp-ffi` (`libmezon_capp_ffi.so`).
+ * Direct C-FFI bridge (via JNA) targeting `native/` (`libmezon_capp_ffi.so`).
  */
 object MezonCappNativeBridge {
     private val cffi: MezonCappCffi by lazy {

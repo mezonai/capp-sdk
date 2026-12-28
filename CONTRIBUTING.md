@@ -6,7 +6,7 @@ Thank you for helping improve `@mezon/capp-sdk` and its cross-platform runtimes!
 
 ### Prerequisites
 - **Node.js >= 20** and `npm`
-- **Rust** (stable toolchain via `rustup`) if working on `crates/` or running cross-platform conformance tests
+- **CMake (>= 3.18)**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** to build [`native/`](native/) (`libmezon_capp_ffi`) and run cross-platform conformance tests
 
 ### Build & Test Everything
 ```bash
@@ -19,8 +19,8 @@ npm test
 
 Individual test suites:
 - TypeScript packages & examples: `npm run test:ts`
-- Rust workspace crates: `npm run test:rust`
-- Cross-platform conformance (TS -> `.mza` -> Rust QuickJS-ng + Taffy -> Web Shadow DOM): `npm run test:conformance`
+- Native C/C++17 runtime & C-FFI suite: `npm run test:native`
+- Cross-platform conformance (TS -> `.mza` -> Native C/C++ QuickJS-ng -> Web Shadow DOM): `npm run test:conformance`
 
 ## Pull Request Checklist
 1. Preserve sandbox safety invariants: never introduce ambient browser globals (`window`, `document`, `fetch`, `localStorage`) inside SDK runtime modules.

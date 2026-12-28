@@ -22,10 +22,12 @@
     "conformance"
   ],
   "scripts": {
-    "build": "tsc -b packages/wire packages/bundle packages/runtime packages/sdk packages/host-web packages/cli conformance examples/team-poll",
-    "test": "npm run test:ts && npm run test:rust && npm run test:conformance",
+    "build": "npm run build:ts && npm run build:native",
+    "build:ts": "tsc -b packages/wire packages/bundle packages/runtime packages/sdk packages/host-web packages/cli conformance examples/team-poll",
+    "build:native": "cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel",
+    "test": "npm run test:ts && npm run test:native && npm run test:conformance",
     "test:ts": "node --test packages/wire/dist/test/*.test.js packages/bundle/dist/test/*.test.js packages/runtime/dist/test/*.test.js packages/sdk/dist/test/*.test.js packages/host-web/dist/test/*.test.js packages/cli/dist/test/*.test.js examples/team-poll/dist/test/*.test.js",
-    "test:rust": "cargo test --workspace",
+    "test:native": "./native/build/mezon_capp_native_tests",
     "test:conformance": "node --test conformance/dist/test/*.test.js"
   },
   "devDependencies": {

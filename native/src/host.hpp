@@ -1,0 +1,137 @@
+#pragma once
+
+#include "bundle.hpp"
+#include "json.hpp"
+#include "kv.hpp"
+#include "layout.hpp"
+#include "policy.hpp"
+#include "sandbox.hpp"
+#include "wasm.hpp"
+#include "wire.hpp"
+
+#include <array>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace mezon::capp {
+
+struct HostLaunchConfig {
+    std::string instance_id;
+    std::string user_id;
+    std::string display_name;
+    std::string channel_id;
+    float viewport_width = 0.0f;
+    float viewport_height = 0.0f;
+    bool require_developer_sig = false;
+    bool require_registry_sig = false;
+    const std::map<std::string, std::string>* trusted_developer_keys = nullptr;
+    const std::map<std::string, std::string>* trusted_registry_keys = nullptr;
+    const std::vector<RevocationEntry>* revocations = nullptr;
+    std::optional<std::string> auth_private_key_hex;
+    std::optional<std::string> auth_public_key_hex;
+    std::optional<std::string> kv_db_path;
+    std::optional<std::array<uint8_t, 32>> kv_dek;
+};
+
+struct ActiveVideoTileBinding {
+    uint32_t node_id = 0;
+    LayoutRect rect;
+    std::optional<std::string> track_id;
+    bool authorized = false;
+    std::string fit = "cover";
+    bool mirror = false;
+    std::string quality = "auto";
+};
+
+JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b);
+
+class CappHost {
+public:
+    CappManifest manifest;
+    std::unique_ptr<QuickJsSandbox> sandbox;
+    CappViewModel view_model;
+    EncryptedKvStore kv;
+    AuthTokenBroker auth;
+    NetPolicyChecker net;
+    ChatGestureGuard chat;
+    MediaPolicyGuard media;
+    PaymentsPolicyGuard payments;
+    std::optional<WasmComputeEngine> wasm_engine;
+    std::string auth_public_key_hex;
+    std::vector<JsonValue> posted_cards;
+    std::vector<std::vector<uint8_t>> applied_commits;
+    std::vector<Surface2dFrame> surface2d_frames;
+
+    static std::unique_ptr<CappHost> from_mza_bytes(
+        const uint8_t* mza_bytes,
+        size_t mza_len,
+        const HostLaunchConfig& cfg,
+        KeyringProvider* keyring = nullptr,
+        VersionCodeStore* version_store = nullptr);
+
+    void pump_outbound();
+
+    void set_remote_video_tracks(RemoteVideoTracksSnapshot snapshot);
+    const RemoteVideoTracksSnapshot& remote_video_tracks() const { return remote_video_snapshot_; }
+    std::vector<ActiveVideoTileBinding> active_video_tile_bindings() const;
+    JsonValue active_video_tile_bindings_json() const;
+
+    void press_button(uint32_t node_id);
+    uint32_t commit_input_text(uint32_t node_id, const std::string& text, bool ime_composing);
+    std::vector<uint8_t> read_asset(const std::string& asset_path) const;
+    void dispatch_switch_change(uint32_t node_id, bool checked);
+    void dispatch_submit(uint32_t node_id);
+    void dispatch_visible_range(uint32_t node_id, int32_t start_index, int32_t end_index);
+    void dispatch_dismiss(uint32_t node_id);
+    std::vector<JsonValue> take_posted_cards();
+    Surface2dFrame submit_surface2d_packet(const uint8_t* packet_bytes, size_t len);
+    std::vector<Surface2dFrame> take_surface2d_frames();
+    void dispatch_surface_frame_tick(uint32_t node_id, uint32_t frame_seq, double timestamp_ms,
+                                     float width_dp, float height_dp);
+    std::vector<uint8_t> invoke_wasm_compute(const std::string& fn_name,
+                                             const uint8_t* input, size_t input_len) const;
+    void update_env(float viewport_width, float viewport_height, LayoutDir dir,
+                    uint8_t theme_token_set, const std::string& locale);
+
+    const std::unordered_map<uint32_t, LayoutRect>& layout_rects() const { return view_model.rects; }
+
+private:
+    CappHost(
+        CappManifest manifest_in,
+        std::unique_ptr<QuickJsSandbox> sandbox_in,
+        CappViewModel vm_in,
+        EncryptedKvStore kv_in,
+        AuthTokenBroker auth_in,
+        NetPolicyChecker net_in,
+        std::optional<WasmComputeEngine> wasm_in,
+        std::string auth_pub_in,
+        std::vector<uint8_t> mza_copy)
+        : manifest(std::move(manifest_in)),
+          sandbox(std::move(sandbox_in)),
+          view_model(std::move(vm_in)),
+          kv(std::move(kv_in)),
+          auth(std::move(auth_in)),
+          net(std::move(net_in)),
+          chat(manifest.capabilities.chat_card_post),
+          media(manifest.capabilities.sfu_audio_meter, manifest.capabilities.sfu_remote_video),
+          payments(manifest.capabilities.payments, HostPlatformKind::Desktop),
+          wasm_engine(std::move(wasm_in)),
+          auth_public_key_hex(std::move(auth_pub_in)),
+          mza_bytes_(std::move(mza_copy)) {}
+
+    std::vector<std::vector<uint8_t>> handle_cap_call(const uint8_t* bytes, size_t len);
+
+    RemoteVideoTracksSnapshot remote_video_snapshot_;
+    std::unordered_map<uint32_t, uint32_t> remote_video_subscriptions_;
+    std::vector<uint8_t> mza_bytes_;
+    uint32_t event_seq_ = 1;
+};
+
+}  // namespace mezon::capp

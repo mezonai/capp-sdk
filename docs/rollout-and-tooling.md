@@ -9,7 +9,7 @@ This document defines platform verification criteria, runtime capability profile
 ## 1. Platform Verification Gates
 
 ### App Store Review Compliance (Guideline 4.7 & 2.5.2)
-- Signed `.mza` bundles execute inside isolated JS workers (`JavaScriptCore` / `QuickJS-ng`) with zero JIT and pure-interpreter Core Wasm (`wasmi`) compute.
+- Signed `.mza` bundles execute inside isolated JS workers (`JavaScriptCore` / `QuickJS-ng`) with zero JIT and pure-interpreter Core Wasm (`WasmComputeEngine`) compute.
 - Digital goods and in-app subscriptions route exclusively through Apple StoreKit In-App Purchase (`apple_iap`) on iOS and Google Play Billing (`google_play_billing`) on Android.
 
 ### Cross-Renderer Parity & IME Input Verification
@@ -23,7 +23,7 @@ This document defines platform verification criteria, runtime capability profile
 | Profile | Deliverables & Runtime Guarantees | Verification Criteria |
 | :--- | :--- | :--- |
 | **Retained UI Core** | Indexed `.mza` packer + Ed25519 two-layer signing + revocation list; Wire Protocol v1 (`MZUI`/`MZMS`, TLV properties, atomic commits, credit backpressure, structural DoS limits); cross-origin Web `<iframe>` + `QuickJS-ng`/`JSC`; `@mezon/capp-sdk` Signals + TSX + 16 primitives. | Golden patch-stream replay & layout snapshot suites pass across hosts; cold start `< 50 ms` warm on Desktop/Web. |
-| **2D Graphics, Audio & Core Wasm** | Side-channel `surface2d` (`MZ2D`) binary draw-command ring (`SURFACE_FRAME_TICK`) + Canvas2D / native surface replay; lazy Core Wasm (MVP) runtime (`CoreWasmComputeRunner` on Web, fuel-metered `wasmi` on Rust hosts); `ctx.caps.media` (`sfu_audio_meter` stream, host-direct `sfu_remote_video` + `<videoTile>`, and gesture-gated `pickMedia`). | 60 Hz `surface2d` frames never stall button `ACK_COMMIT`; Wasm infinite loops halt cleanly when fuel is exhausted; remote call cameras render natively in `<videoTile>` without JS pixel readback. |
+| **2D Graphics, Audio & Core Wasm** | Side-channel `surface2d` (`MZ2D`) binary draw-command ring (`SURFACE_FRAME_TICK`) + Canvas2D / native surface replay; lazy Core Wasm (MVP) runtime (`CoreWasmComputeRunner` on Web, fuel-metered `WasmComputeEngine` on native C-FFI hosts); `ctx.caps.media` (`sfu_audio_meter` stream, host-direct `sfu_remote_video` + `<videoTile>`, and gesture-gated `pickMedia`). | 60 Hz `surface2d` frames never stall button `ACK_COMMIT`; Wasm infinite loops halt cleanly when fuel is exhausted; remote call cameras render natively in `<videoTile>` without JS pixel readback. |
 | **WebView Stage & Commerce** | Dedicated `"ui_mode": "webview"` Stage/Modal shell (`WebViewStageManager` / `WebViewStageGuard`) for WebGL/WebGPU games with single-active-stage ceiling and inline ban; `ctx.caps.payments` with StoreKit IAP, Play Billing, idempotency, and confirmation sheets. | Game bundles run strictly isolated in `stage`/`modal` containers; mobile digital purchase checks enforce `apple_iap` / `google_play_billing`. |
 
 ---
@@ -44,8 +44,8 @@ This document defines platform verification criteria, runtime capability profile
 
 Because Mezon runs distinct native UI renderers across Web, Desktop, Android, and iOS, correctness is enforced continuously:
 
-1. **Golden Binary Patch-Stream Replay:** Runs canonical TS bundles through `mezon-sdk build` -> Rust `QuickJS-ng` + `Taffy` (`conformance_runner`) -> Web `ShadowDomRenderer`, verifying identical retained trees, posted cards, and encrypted KV state.
-2. **`surface2d` Binary Parity:** Encodes multi-command `MZ2D` frames in TypeScript and decodes/validates them in Rust `mezon-capp-wire` and `CappHost`.
+1. **Golden Binary Patch-Stream Replay:** Runs canonical TS bundles through `mezon-sdk build` -> Native C/C++ `QuickJS-ng` (`conformance_runner`) -> Web `ShadowDomRenderer`, verifying identical retained trees, posted cards, and encrypted KV state.
+2. **`surface2d` Binary Parity:** Encodes multi-command `MZ2D` frames in TypeScript and decodes/validates them in C++ (`native/src/wire.cpp`) and `CappHost`.
 3. **Wire-Protocol & Wasm Fuzzing:** Rejects malformed headers, unknown ops, `NaN` floats, stack overflows/underflows, `MOVE_NODE` cycles, `max_nodes` violations, revoked versions, and exhausted Wasm fuel budgets without crashes or partial mutations.
 
 ---
@@ -73,7 +73,7 @@ Threshold breaches feed directly into the **Mezon Registry Revocation & Quaranti
 | :--- | :--- | :--- | :--- |
 | Same-origin Web Worker | Shared origin with `app.mezon.ai` lets malicious code read Mezon IndexedDB/cookies. | Execute Web logic inside a **cross-origin sandboxed `<iframe>`** (`sandbox="allow-scripts"`) with strict CSP `connect-src 'none'` + watchdog. | [Architecture](architecture.md#a-web-sandbox-isolation-why-a-same-origin-worker-fails) |
 | Raw GPU texture streaming vs 3D engines | ~500 MB/s RGBA uploads; Metal/Vulkan/DX12 fragmentation; game engines need WebGL/WebGPU. | Provide **`surface2d`** (`MZ2D`) vector/sprite ring for 2D UI graphics and dedicated **`"ui_mode": "webview"`** Stage/Modal shell for 3D game engines. | [Architecture](architecture.md#1-core-architectural-principles-and-ui-mode-split) |
-| Mobile JIT / IAP restrictions | iOS blocks `MAP_JIT` & downloaded AOT (2.5.2); digital goods must use StoreKit IAP / Play Billing. | Pure-interpreter `wasmi` for native Core Wasm; JSC/QuickJS worker; mandatory `apple_iap` / `google_play_billing` enforcement for mobile digital purchases. | [Architecture](architecture.md#c-core-wasm-and-mobile-realities) |
+| Mobile JIT / IAP restrictions | iOS blocks `MAP_JIT` & downloaded AOT (2.5.2); digital goods must use StoreKit IAP / Play Billing. | Pure-interpreter C++ Core Wasm (`WasmComputeEngine`); JSC/QuickJS worker; mandatory `apple_iap` / `google_play_billing` enforcement for mobile digital purchases. | [Architecture](architecture.md#c-core-wasm-and-mobile-realities) |
 | Keychain/Keystore size misuse | Storing 16 MB `caps.kv` inside OS Keychain/Keystore causes slowdowns and transaction errors. | Store only a **32-byte wrapping DEK** in Keychain/Keystore/OS keyring; store encrypted payloads in SQLite/IndexedDB. | [Architecture](architecture.md#e-storage-encryption-architecture-fixing-keychainkeystore-misuse) |
 | Backend auth & object capability | Client-supplied `ctx.user` is spoofable; ambient imports leak capabilities to `node_modules`. | Inject **`ctx.caps`** only via `setup(ctx)`; verify identity server-side with signed JWTs from **`ctx.caps.auth.getToken`**. | [SDK & UI Spec](sdk-and-ui-spec.md#ctxcapsauth-signed-identity-tokens) |
 | Async bridge IME glitches & list bloat | Async worker edits break Vietnamese Telex/VNI & CJK IME; 10k-node lists breach node budgets. | **Host-owned `input`** (`expected_revision` check) + windowed **`scrollList`** with `onVisibleRangeChange`. | [SDK & UI Spec](sdk-and-ui-spec.md#host-owned-input-specification-fixing-ime-and-bridge-lag) |

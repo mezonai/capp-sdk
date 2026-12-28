@@ -1,7 +1,7 @@
 import UIKit
 import Foundation
 
-/// UIKit + Taffy-rect retained host adapter backed by `mezon_capp_ffi.h`.
+/// UIKit + C-FFI layout-rect retained host adapter backed by `mezon_capp_ffi.h`.
 /// Avoids SwiftUI `AnyView` erasure and `TextField` focus pitfalls on dynamic runtime-mutated trees.
 public enum MezonNodeKind: UInt16 {
     case root = 0
