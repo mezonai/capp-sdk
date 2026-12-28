@@ -10,6 +10,26 @@ use serde_json::{json, Value};
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if args.len() == 3 && args[1] == "--verify-surface2d-b64" {
+        let bytes = STANDARD
+            .decode(&args[2])
+            .expect("Failed to decode base64 surface2d packet");
+        let frame = mezon_capp_wire::decode_surface2d_frame(&bytes)
+            .expect("decode_surface2d_frame failed");
+        let reencoded = mezon_capp_wire::encode_surface2d_frame(&frame)
+            .expect("encode_surface2d_frame failed");
+        println!(
+            "{}",
+            json!({
+                "node_id": frame.node_id,
+                "frame_seq": frame.frame_seq,
+                "command_count": frame.commands.len(),
+                "reencoded_b64": STANDARD.encode(&reencoded),
+            })
+        );
+        return;
+    }
+
     if args.len() < 3 {
         eprintln!("Usage: conformance_runner <mza_path> <keys_json_path>");
         std::process::exit(1);

@@ -77,11 +77,69 @@ export interface ChatCapability {
   openDeepLink(target: string): Promise<void>;
 }
 
+export interface AudioMeterSample {
+  levelRms: number;
+  peakDb: number;
+  timestampMs: number;
+  speaking: boolean;
+}
+
+export interface MediaPickResult {
+  assetToken: string;
+  mimeType: string;
+  width?: number;
+  height?: number;
+  byteSize: number;
+}
+
+export interface MediaCapability {
+  isAudioMeterEnabled(): boolean;
+  subscribeAudioMeter(onSample: (sample: AudioMeterSample) => void): () => void;
+  pickMedia(
+    options: { accept: Array<"image" | "audio" | "video">; maxBytes?: number },
+    opts: { gestureToken: string }
+  ): Promise<MediaPickResult>;
+}
+
+export type PaymentProvider = "apple_iap" | "google_play_billing" | "mezon_web_checkout";
+export type PaymentKind = "digital_good" | "subscription" | "physical_good";
+
+export interface PurchaseRequest {
+  productId: string;
+  amountMinor: number;
+  currency: string;
+  kind: PaymentKind;
+  idempotencyKey: string;
+  description?: string;
+  provider?: PaymentProvider;
+}
+
+export interface PurchaseReceipt {
+  transactionId: string;
+  provider: PaymentProvider;
+  productId: string;
+  amountMinor: number;
+  currency: string;
+  verified: boolean;
+}
+
+export interface PaymentsCapability {
+  isAvailable(): boolean;
+  requestPurchase(req: PurchaseRequest, opts: { gestureToken: string }): Promise<PurchaseReceipt>;
+}
+
+export interface ComputeCapability {
+  isAvailable(): boolean;
+  invoke(fnName: string, input: Uint8Array): Promise<Uint8Array>;
+}
+
 export interface Capabilities {
   readonly kv: KvCapability;
   readonly auth: AuthCapability;
   readonly net: NetCapability;
   readonly chat: ChatCapability;
+  readonly media: MediaCapability;
+  readonly payments: PaymentsCapability;
 }
 
 export interface Logger {
@@ -97,6 +155,7 @@ export interface AppContext {
   readonly channel: ScopedChannel;
   readonly host: HostInfo;
   readonly caps: Capabilities;
+  readonly compute: ComputeCapability;
   readonly log: Logger;
   onMount(cb: () => void | Promise<void>): void;
   onHostUpdate(cb: (host: HostInfo) => void): void;
@@ -233,6 +292,50 @@ export interface OverlayProps extends CommonProps {
   onDismiss?: () => void;
 }
 
+export interface Surface2dHandle {
+  clear(colorRgba: number): Surface2dHandle;
+  save(): Surface2dHandle;
+  restore(): Surface2dHandle;
+  transform(a: number, b: number, c: number, d: number, tx: number, ty: number): Surface2dHandle;
+  clipRect(x: number, y: number, w: number, h: number): Surface2dHandle;
+  fillRect(x: number, y: number, w: number, h: number, radius: number, colorRgba: number): Surface2dHandle;
+  strokePath(opts: {
+    strokeWidth: number;
+    capJoin?: number;
+    colorRgba: number;
+    verbs: number[];
+    points: number[];
+  }): Surface2dHandle;
+  drawText(opts: { x: number; y: number; sizeDp: number; colorRgba: number; text: string }): Surface2dHandle;
+  blitAsset(opts: {
+    assetId: number;
+    sx: number;
+    sy: number;
+    sw: number;
+    sh: number;
+    dx: number;
+    dy: number;
+    dw: number;
+    dh: number;
+    alpha?: number;
+  }): Surface2dHandle;
+  flush(): Uint8Array;
+}
+
+export interface SurfaceFrameEvent {
+  nodeId: number;
+  frameSeq: number;
+  timestampMs: number;
+  widthDp: number;
+  heightDp: number;
+  surface: Surface2dHandle;
+}
+
+export interface Surface2dProps extends CommonProps {
+  surfaceRef?: (handle: Surface2dHandle) => void;
+  onFrame?: (ev: SurfaceFrameEvent) => void;
+}
+
 export interface IntrinsicElements {
   column: LayoutContainerProps;
   row: LayoutContainerProps;
@@ -249,4 +352,5 @@ export interface IntrinsicElements {
   switch: SwitchProps;
   modal: OverlayProps;
   popover: OverlayProps;
+  surface2d: Surface2dProps;
 }

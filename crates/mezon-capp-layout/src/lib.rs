@@ -129,6 +129,10 @@ fn build_style(node: &HostNode, dir: LayoutDir) -> Style {
             style.size.width = Dimension::Length(20.0);
             style.size.height = Dimension::Length(20.0);
         }
+        node_kind::SURFACE_2D => {
+            style.size.width = Dimension::Percent(1.0);
+            style.size.height = Dimension::Length(200.0);
+        }
         node_kind::MODAL | node_kind::POPOVER => {
             let open = node
                 .props

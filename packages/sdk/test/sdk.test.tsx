@@ -1,17 +1,21 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  CapId,
+  CapStatus,
   ControlMsgType,
   EventKind,
   HostTree,
   NodeKind,
   Opcode,
+  Surface2dOp,
   decodeCommit,
   decodeControlMessage,
+  decodeSurface2dFrame,
   encodeControlMessage,
 } from "@mezon/capp-wire";
 import * as sdk from "../src/index.js";
-import { For, Show, createSignal, defineApp, mountApp } from "../src/index.js";
+import { For, Show, createSignal, defineApp, mountApp, type Surface2dHandle } from "../src/index.js";
 
 test("SDK exports zero ambient caps singleton", () => {
   assert.equal("caps" in sdk, false);
@@ -123,4 +127,166 @@ test("reactive TSX mount, minimal single-node patch on signal update, keyed For 
   if (sentCap.type === ControlMsgType.CAP_CALL) {
     assert.equal(sentCap.userGestureToken, 0x9999n);
   }
+});
+
+test("SDK supports surface2d, media audio meter/picker, payments, and Core Wasm compute", async () => {
+  const commits: Uint8Array[] = [];
+  const capCalls: Uint8Array[] = [];
+  const surfaceFrames: Uint8Array[] = [];
+  const audioSamples: number[] = [];
+  let computeOut: Uint8Array | null = null;
+  const unsubRef: { fn: (() => void) | null } = { fn: null };
+
+  const app = defineApp({
+    setup(ctx) {
+      let surface: Surface2dHandle | null = null;
+      return () => (
+        <column width="fill">
+          <surface2d
+            key="board"
+            width="fill"
+            height={200}
+            surfaceRef={(h) => {
+              surface = h;
+            }}
+            onFrame={(ev) => {
+              ev.surface
+                .clear(0x000000ff)
+                .fillRect(0, 0, ev.widthDp, 24, 4, 0x5865f2ff)
+                .drawText({ x: 8, y: 16, sizeDp: 12, colorRgba: 0xffffffff, text: `f=${ev.frameSeq}` })
+                .flush();
+            }}
+          />
+          <button
+            key="act"
+            label="Buy & Compute"
+            onPress={async (ev) => {
+              assert.equal(ctx.host.supports("surface2d"), true);
+              assert.equal(ctx.caps.media.isAudioMeterEnabled(), true);
+              assert.equal(ctx.caps.payments.isAvailable(), true);
+              assert.equal(ctx.compute.isAvailable(), true);
+
+              unsubRef.fn = ctx.caps.media.subscribeAudioMeter((s) => audioSamples.push(s.levelRms));
+              const receiptPromise = ctx.caps.payments.requestPurchase(
+                {
+                  productId: "pro_theme",
+                  amountMinor: 199,
+                  currency: "USD",
+                  kind: "digital_good",
+                  idempotencyKey: "idem-1",
+                },
+                { gestureToken: ev.gestureToken }
+              );
+              const computePromise = ctx.compute.invoke("transform_xor", new Uint8Array([1, 2, 3]));
+              const [receipt, out] = await Promise.all([receiptPromise, computePromise]);
+              assert.equal(receipt.verified, true);
+              computeOut = out;
+              surface?.clear(0xffffffff).flush();
+            }}
+          />
+        </column>
+      );
+    },
+  });
+
+  const mounted = mountApp(app, {
+    instanceId: "inst-p23",
+    platform: "web",
+    hostVersion: "2.5.0",
+    supportedFeatures: ["surface2d", "wasm_compute", "sfu_audio_meter", "payments"],
+    user: { scopedId: "u-2", displayName: "Linh" },
+    channel: { scopedId: "c-2", type: "channel" },
+    bridge: {
+      sendCommit: (p) => commits.push(p),
+      sendCapCall: (p) => capCalls.push(p),
+      sendSurfaceFrame: (p) => surfaceFrames.push(p),
+    },
+  });
+  mounted.runtime.flushNow();
+
+  const tree = new HostTree();
+  tree.applyCommitBytes(commits[0]!);
+  const surfaceNodeId = mounted.runtime.getNodeIdByKey("board")!;
+  assert.equal(tree.getNode(surfaceNodeId)?.kind, NodeKind.SURFACE_2D);
+
+  // Trigger SURFACE_FRAME_TICK
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.SURFACE_FRAME_TICK,
+      nodeId: surfaceNodeId,
+      frameSeq: 1,
+      timestampMs: 16.6,
+      widthDp: 320,
+      heightDp: 200,
+    })
+  );
+  assert.equal(surfaceFrames.length, 1);
+  const decodedSurface = decodeSurface2dFrame(surfaceFrames[0]!);
+  assert.equal(decodedSurface.nodeId, surfaceNodeId);
+  assert.equal(decodedSurface.commands[0]?.op, Surface2dOp.CLEAR);
+
+  // Press button to trigger media subscription + payment + compute RPCs
+  const btnId = mounted.runtime.getNodeIdByKey("act")!;
+  const pressHandler = tree.getNode(btnId)?.handlers.get(EventKind.PRESS)!;
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.UI_EVENT,
+      handlerId: pressHandler,
+      nodeId: btnId,
+      eventKind: EventKind.PRESS,
+      eventSeq: 2,
+      userGestureToken: 0x777n,
+      fields: [],
+    })
+  );
+
+  // Answer media subscribe, payment CAP_CALL, and compute CAP_CALL
+  assert.equal(capCalls.length, 3);
+  const mediaCall = decodeControlMessage(capCalls[0]!);
+  const payCall = decodeControlMessage(capCalls[1]!);
+  const computeCall = decodeControlMessage(capCalls[2]!);
+  assert.ok(mediaCall.type === ControlMsgType.CAP_CALL && mediaCall.capId === CapId.MEDIA);
+  assert.ok(payCall.type === ControlMsgType.CAP_CALL && payCall.capId === CapId.PAYMENTS && payCall.userGestureToken === 0x777n);
+  assert.ok(computeCall.type === ControlMsgType.CAP_CALL && computeCall.capId === CapId.COMPUTE);
+
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_STREAM_CHUNK,
+      reqId: mediaCall.reqId,
+      seq: 1,
+      isFinal: false,
+      payload: JSON.stringify({ levelRms: 0.75, peakDb: -4, timestampMs: 100, speaking: true }),
+    })
+  );
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: payCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({
+        transactionId: "tx-1",
+        provider: "mezon_web_checkout",
+        productId: "pro_theme",
+        amountMinor: 199,
+        currency: "USD",
+        verified: true,
+      }),
+    })
+  );
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: computeCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({ outputBase64: Buffer.from([1 ^ 0x2a, 2 ^ 0x2a, 3 ^ 0x2a]).toString("base64") }),
+    })
+  );
+
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(audioSamples, [0.75]);
+  assert.deepEqual(Array.from(computeOut ?? []), [1 ^ 0x2a, 2 ^ 0x2a, 3 ^ 0x2a]);
+  unsubRef.fn?.();
+  assert.equal(capCalls.length, 4);
+  const cancelMsg = decodeControlMessage(capCalls[3]!);
+  assert.equal(cancelMsg.type, ControlMsgType.CAP_CANCEL);
 });

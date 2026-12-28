@@ -170,3 +170,47 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
     BundleSecurityError
   );
 });
+
+test("validateManifest enforces WebView stage/modal presentation", () => {
+  const stageManifest = validateManifest(
+    sampleManifest({
+      ui_mode: "webview",
+      entry: "dist/index.html",
+      webview: {
+        presentation: "stage",
+        webgl: true,
+        webgpu: false,
+        preferred_aspect_ratio: "16:9",
+      },
+    })
+  );
+  assert.equal(stageManifest.ui_mode, "webview");
+  assert.equal(stageManifest.webview?.presentation, "stage");
+  assert.equal(stageManifest.webview?.webgl, true);
+  assert.equal(stageManifest.webview?.webgpu, false);
+
+  const modalManifest = validateManifest(
+    sampleManifest({
+      ui_mode: "webview",
+      entry: "dist/index.html",
+      webview: {
+        presentation: "modal",
+      },
+    })
+  );
+  assert.equal(modalManifest.webview?.presentation, "modal");
+
+  assert.throws(
+    () =>
+      validateManifest(
+        sampleManifest({
+          ui_mode: "webview",
+          entry: "dist/index.html",
+          webview: {
+            presentation: "inline" as never,
+          },
+        })
+      ),
+    ManifestValidationError
+  );
+});

@@ -10,32 +10,32 @@ This document defines the runtime architecture across all four Mezon client targ
 
 Capps fall into two fundamentally incompatible runtime categories. Trying to force full 3D game engines through a retained UI patch stream—or forcing simple chat utilities into per-panel WebViews—breaks performance, ergonomics, and security. Mezon cleanly splits them via the manifest `ui_mode` field:
 
-| Aspect | `"ui_mode": "retained"` (Phase 1 / 2) | `"ui_mode": "webview"` (Phase 3) |
+| Aspect | `"ui_mode": "retained"` | `"ui_mode": "webview"` |
 | :--- | :--- | :--- |
-| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, charts, casual 2D canvases (`surface2d`). | Full 3D/physics games, Godot/Unity/Phaser/Pixi exports, WebGL/WebGPU scenes. |
+| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, charts, 2D canvases (`surface2d`). | Full 3D/physics games, Godot/Unity/Babylon.js/Pixi exports, WebGL/WebGPU scenes. |
 | **Placement** | Inline in chat threads, sidebars, popovers, modals. | Dedicated stage/modal container only (never inline in chat). |
-| **Rendering** | Native host widgets (`Shadow DOM`, `GPUI`, `Compose`, `UIKit`/`SwiftUI`). | Host WebView / Browser `<iframe>` with WebGL/WebGPU. |
-| **Cold Start & RAM** | Target `< 50 ms` warm, `< 20 MB` RSS per instance. | High startup/memory overhead; strict single-active-stage limit. |
+| **Rendering** | Native host widgets (`Shadow DOM`, `GPUI`, `Compose`/`Views`, `UIKit`). | Host WebView / Sandboxed `<iframe>` with WebGL/WebGPU. |
+| **Cold Start & RAM** | Target `< 50 ms` warm, `< 20 MB` RSS per instance. | Higher startup/memory overhead; strict single-active-stage limit (`maxActive = 1`). |
 
-### Why `surface2d` Replaces Cross-Platform GPU Texture Bridging (Phase 2)
+### Why `surface2d` Replaces Cross-Platform GPU Texture Bridging
 
 A unified raw GPU surface across Web, Desktop, and Mobile fails for two concrete reasons:
 1. **Pixel Ring Bandwidth:** Streaming raw 1080p@60Hz RGBA frames across a JS/Wasm binary ring consumes ~500 MB/s of memory bandwidth, burning mobile battery and saturating worker bridges.
 2. **GPUI Graphics Backend Fragmentation:** Rust GPUI runs on **Metal** (macOS), **Blade/Vulkan** (Linux), and **DirectX** (Windows) without a single portable external GPU texture import API. Supporting zero-copy external GPU textures in Desktop alone would require three distinct native graphics bridges, plus WebGPU/Metal/Vulkan parity across mobile.
 
-**Resolution:** Phase 2 introduces [`surface2d`](wire-protocol.md#7-phase-2-side-channel-binary-ring-surface2d-and-streams)—a compact, retained/immediate **2D Draw-Command List** (`CLEAR`, `SAVE`/`RESTORE`, `TRANSFORM`, `CLIP_RECT`, `FILL_RECT`, `STROKE_PATH`, `DRAW_TEXT`, `BLIT_ASSET`) sent over a decoupled binary ring and rasterized natively via Canvas2D (Web), GPUI/Skia paths (Desktop), Android Canvas/Skia, and CoreGraphics/Metal (iOS). Full 3D/shader engines use Phase 3 `"ui_mode": "webview"`.
+**Resolution:** [`surface2d`](wire-protocol.md#7-side-channel-binary-ring-surface2d-and-streams) provides a compact, retained/immediate **2D Draw-Command List** (`CLEAR`, `SAVE`/`RESTORE`, `TRANSFORM`, `CLIP_RECT`, `FILL_RECT`, `STROKE_PATH`, `DRAW_TEXT`, `BLIT_ASSET`) sent over a decoupled binary ring (`MZ2D`) and rasterized natively via Canvas2D (Web), GPUI/Skia paths (Desktop), Android Canvas/Skia, and CoreGraphics/Metal (iOS). Full 3D/shader engines use `"ui_mode": "webview"` in a dedicated stage/modal shell.
 
 ---
 
-## 2. Revised 4-Target Runtime Matrix
+## 2. 4-Target Runtime Matrix
 
-| Concern | Web | Desktop (Rust GPUI) | Android (Compose) | iOS (UIKit / SwiftUI) |
+| Concern | Web | Desktop (Rust GPUI) | Android | iOS |
 | :--- | :--- | :--- | :--- | :--- |
-| **Logic Sandbox** | Cross-origin sandboxed `<iframe>` (`<app-hash>.sandbox.mezon-apps.net` or opaque `sandbox="allow-scripts"`) + strict CSP (`connect-src 'none'`) + main-thread watchdog `terminate()`. | `QuickJS-ng` on dedicated worker thread with `JS_SetMemoryLimit` and `JS_SetInterruptHandler`. | `QuickJS-ng` on dedicated background thread with `JS_SetMemoryLimit` and `JS_SetInterruptHandler`. | `QuickJS-ng` on dedicated background thread (subject to early App Store 4.7/2.5.2 gate; JSC fallback if required). |
-| **Optional Compute (Phase 2)** | Core Wasm (MVP) inside sandboxed `<iframe>` / sub-worker (typed-array ABI). | Core Wasm (MVP) via `wasmtime` with fuel/epoch metering. | Core Wasm (MVP) via `wasmi` / bounded runtime (no native 3P fallback). | Core Wasm (MVP) via pure interpreter (`wasmi`, fuel-metered; **no JIT / no downloaded AOT**). |
-| **UI Renderer** | Direct keyed DOM applicator inside a **Shadow DOM** root (no React double-reconciliation). | GPUI `Entity` holding `HashMap<NodeId, HostNode>` + **Taffy** layout + scoped `FocusHandle`/`KeyContext`. | Jetpack Compose with `@Stable` node state holders, `TextFieldState` (Compose 1.7+), `LazyColumn`. | **UIKit + Taffy/Yoga** or **SwiftUI** (`@Observable` per-node); benchmarked before Phase 1 lock-in. |
-| **2D Surface (Phase 2)** | `<canvas>` (Canvas2D) driven by `surface2d` command ring. | GPUI canvas / Skia 2D draw-command replay. | Android `Canvas` / Skia draw-command replay. | CoreGraphics / Metal-backed `CALayer` draw-command replay. |
-| **Storage & Auth** | Sandbox-origin IndexedDB (or host-proxied encrypted store if opaque origin) + Host Auth Broker (`ctx.caps.auth`). | OS keyring per-app wrapping key + encrypted local SQLite/LMDB + Host Auth Broker. | Android Keystore per-app wrapping key + encrypted local SQLite/LMDB + Host Auth Broker. | iOS Keychain per-app wrapping key + encrypted local SQLite/LMDB + Host Auth Broker. |
+| **Logic Sandbox** | Cross-origin sandboxed `<iframe>` + strict CSP (`connect-src 'none'`) + main-thread watchdog. | `QuickJS-ng` on dedicated worker thread with `JS_SetMemoryLimit` and `JS_SetInterruptHandler`. | `QuickJS-ng` / `libmezon_capp_ffi` worker thread with memory/interrupt limits. | `JavaScriptCore` / `QuickJS-ng` on dedicated background queue (App Store 4.7/2.5.2 compliant). |
+| **Optional Compute** | Core Wasm (MVP) via `CoreWasmComputeRunner` (zero imports, typed-array ABI). | Core Wasm (MVP) via `wasmi` with fuel metering (`WasmComputeEngine`). | Core Wasm (MVP) via `wasmi` interpreter (fuel-metered). | Core Wasm (MVP) via pure interpreter (`wasmi`, fuel-metered; **no JIT / no downloaded AOT**). |
+| **UI Renderer** | Direct keyed DOM applicator inside a **Shadow DOM** root (`<canvas>` for `surface2d`). | GPUI `Entity` holding `HashMap<NodeId, HostNode>` + **Taffy** layout + scoped `FocusHandle`/`KeyContext`. | Native Android Views / Jetpack Compose (`TextFieldState` / composing-safe `EditText`). | **UIKit** native controls (`UITextField` with `markedTextRange` IME guard) + `UIScrollView`. |
+| **2D Surface (`surface2d`)** | `<canvas>` (Canvas2D) driven by `surface2d` (`MZ2D`) command ring. | GPUI canvas / Skia 2D draw-command replay. | Android `Canvas` / Skia draw-command replay. | CoreGraphics / Metal-backed `CALayer` draw-command replay. |
+| **Storage & Auth** | Origin-isolated / host-proxied AES-GCM store + Host Auth Broker (`ctx.caps.auth`). | OS keyring per-app DEK wrapping + encrypted SQLite + Host Auth Broker. | Android Keystore per-app DEK wrapping + encrypted SQLite + Host Auth Broker. | iOS Keychain per-app DEK wrapping + encrypted SQLite + Host Auth Broker. |
 
 ---
 
@@ -47,7 +47,7 @@ A standard `Worker` spawned from Mezon's main web origin (`https://app.mezon.ai`
 **Required Web Architecture:**
 1. Host the sandbox bootstrapper on a **dedicated, cookie-less cross-origin domain** (e.g., `https://<app-hash>.sandbox.mezon-apps.net`) inside an `<iframe sandbox="allow-scripts">` (never add `allow-same-origin` if using a shared sandbox origin; if per-app origins are used, ensure zero cookies/credentials exist on that domain).
 2. Enforce strict HTTP CSP on the sandbox document:
-   - `default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; img-src 'none'; style-src 'none';` (add `'wasm-unsafe-eval'` only in Phase 2 when Wasm is enabled).
+   - `default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; img-src 'none'; style-src 'none';` (with `'wasm-unsafe-eval'` added only when `integrity.wasm_compute` or `ui_mode: "webview"` is enabled).
 3. All capability calls (`kv`, `auth`, `net`, `chat`) and UI patches cross `MessageChannel` / `postMessage` to the Mezon host shell.
 4. Because browsers do not expose per-worker heap enforcement APIs (`JS_SetMemoryLimit`), the host runs a **main-thread heartbeat watchdog**: if a sandbox fails to respond within `tick_timeout_ms`, the host tears down the `<iframe>` and marks the instance crashed.
 
@@ -61,9 +61,9 @@ Using `QuickJS-ng` across all native targets provides deterministic ES2023+ sema
   - Validate early with a minimal App Store review prototype (see [Spike A](rollout-and-tooling.md#1-pre-implementation-de-risking-spikes)) whether shipping `QuickJS-ng` to run signed third-party `.mza` bundles passes Apple Review under Guideline 4.7 (HTML5/Capp software) and 2.5.2.
   - Keep a **JavaScriptCore (`JSContext`) adapter fallback** scoped cleanly behind the host JS runtime trait in case App Review requires WebKit/JSC on iOS.
 
-### C. Phase 2 Core Wasm and Mobile Realities
-- **Start with Core Wasm (MVP), not full Wasm Component Model:** In Phase 2, keep `wasm_compute` on a small Core Wasm module with a narrow typed-array memory/function ABI so it works identically across browser `WebAssembly`, Desktop `wasmtime`, and mobile `wasmi`.
-- **iOS Cannot Run JIT or Downloaded AOT:** `MAP_JIT` is unavailable to third-party iOS apps, and Apple Guideline 2.5.2 prohibits downloading compiled native machine code. Consequently, mobile Wasm is strictly **interpreter-bound** (`wasmi`, 10–50x slower than JIT) and **cannot fall back to downloaded native ARM64 libraries**. Document clearly to developers that mobile Wasm is intended for bounded deterministic kernels (e.g., chess engines, CRDT merges, physics ticks), not unbounded heavy compute.
+### C. Core Wasm and Mobile Realities
+- **Core Wasm (MVP) with Typed-Array ABI:** `integrity.wasm_compute` uses a Core Wasm (MVP) module with zero ambient imports and a narrow typed-array memory ABI (`alloc`, `dealloc`, `<fn>(in_ptr, in_len, out_ptr, out_cap) -> i32`) so it runs identically across browser `WebAssembly` and native `wasmi`.
+- **iOS & Mobile Execution Constraints:** `MAP_JIT` is unavailable to third-party iOS apps, and Apple Guideline 2.5.2 prohibits downloading compiled native machine code. Consequently, mobile/native Core Wasm is strictly **interpreter-bound** (`wasmi` with fuel metering) and **cannot fall back to downloaded native binaries**. Document clearly to developers that Wasm compute is intended for bounded deterministic kernels (e.g., chess engines, CRDT merges, physics steps), not unbounded heavy compute.
 
 ### D. Native Host UI Renderer Rules
 - **Web (`Shadow DOM` Direct Keyed DOM):** Do **not** place React behind the binary patch stream; reconciling a virtual DOM over an already-diffed patch stream wastes CPU and causes double state drift. Render a thin `<CappHost>` wrapper that attaches a closed/open **Shadow DOM** root (for strict CSS encapsulation) and applies binary opcodes directly to a `Map<NodeId, Element>` table.
@@ -114,4 +114,4 @@ On mobile OSes (especially iOS), background suspension happens within millisecon
 1. **Prefetch on Intent:** Pre-fetch `mezon.app.json` and check signature/revocation metadata on channel open or capp card hover.
 2. **Content-Hash Artifact Caching:** Cache extracted `.mza` chunks and pre-compiled `QuickJS-ng` bytecode (keyed by `(sha256_bundle, engine_bytecode_version)`) so repeat launches skip JS parsing.
 3. **Host-Direct Asset Decoding:** UI icons and images referenced via `asset://` are decoded directly by the native host from the indexed `.mza` archive without copying bytes into the sandbox JS heap.
-4. **Lazy Compute:** Phase 2 `wasm_compute` modules load and instantiate lazily on first invoke rather than blocking initial UI mount.
+4. **Lazy Compute:** `wasm_compute` modules load, validate `\0asm` magic, and instantiate lazily on first `ctx.compute.invoke(...)` rather than blocking initial UI mount.

@@ -10,8 +10,11 @@ import {
   NodeKind,
   Opcode,
   STANDARD_LIMITS,
+  Surface2dOp,
   TypeTag,
+  decodeSurface2dFrame,
   encodeCommit,
+  encodeSurface2dFrame,
   type PatchOpInput,
 } from "@mezon/capp-wire";
 import {
@@ -171,4 +174,71 @@ test("Adversarial conformance matrix: wire fuzzing, node/depth caps, revocation 
   assert.throws(() => renderer.applyCommit(encodeCommit(1, 0, ops)));
   assert.equal(renderer.getHostTree().nodeCount, 1);
   assert.equal(TypeTag.BOOL, 1);
+});
+
+test("Cross-Platform Surface2D MZ2D Binary Conformance: TS <-> Rust round-trip", () => {
+  const frameBytes = encodeSurface2dFrame({
+    nodeId: 42,
+    frameSeq: 7,
+    commands: [
+      { op: Surface2dOp.CLEAR, colorRgba: 0x101218ff },
+      { op: Surface2dOp.SAVE },
+      { op: Surface2dOp.TRANSFORM, a: 1, b: 0, c: 0, d: 1, tx: 12, ty: 8 },
+      {
+        op: Surface2dOp.FILL_RECT,
+        x: 4,
+        y: 6,
+        w: 120,
+        h: 32,
+        radius: 6,
+        colorRgba: 0x5865f2ff,
+      },
+      {
+        op: Surface2dOp.DRAW_TEXT,
+        x: 10,
+        y: 26,
+        sizeDp: 14,
+        colorRgba: 0xffffffff,
+        text: "Tiếng Việt MZ2D!",
+      },
+      { op: Surface2dOp.RESTORE },
+    ],
+  });
+
+  const rawOut = execFileSync(
+    "cargo",
+    [
+      "run",
+      "-q",
+      "-p",
+      "mezon-capp-runtime",
+      "--bin",
+      "conformance_runner",
+      "--",
+      "--verify-surface2d-b64",
+      Buffer.from(frameBytes).toString("base64"),
+    ],
+    { cwd: repoRoot, encoding: "utf8" }
+  );
+
+  const rustOut = JSON.parse(rawOut) as {
+    node_id: number;
+    frame_seq: number;
+    command_count: number;
+    reencoded_b64: string;
+  };
+  assert.equal(rustOut.node_id, 42);
+  assert.equal(rustOut.frame_seq, 7);
+  assert.equal(rustOut.command_count, 6);
+
+  const roundTripped = decodeSurface2dFrame(new Uint8Array(Buffer.from(rustOut.reencoded_b64, "base64")));
+  assert.equal(roundTripped.nodeId, 42);
+  assert.equal(roundTripped.frameSeq, 7);
+  assert.equal(roundTripped.commands.length, 6);
+  assert.equal(roundTripped.commands[0]?.op, Surface2dOp.CLEAR);
+  assert.equal(roundTripped.commands[3]?.op, Surface2dOp.FILL_RECT);
+  assert.equal(roundTripped.commands[4]?.op, Surface2dOp.DRAW_TEXT);
+  if (roundTripped.commands[4]?.op === Surface2dOp.DRAW_TEXT) {
+    assert.equal(roundTripped.commands[4].text, "Tiếng Việt MZ2D!");
+  }
 });

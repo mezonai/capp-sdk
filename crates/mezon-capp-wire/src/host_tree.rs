@@ -225,7 +225,7 @@ impl HostTree {
                     if staged.contains_key(&node_id) {
                         return Err(HostValidationError::Validation(format!("Duplicate node_id {node_id}")));
                     }
-                    if !(node_kind::COLUMN..=node_kind::POPOVER).contains(&kind) {
+                    if !(node_kind::COLUMN..=node_kind::SURFACE_2D).contains(&kind) {
                         return Err(HostValidationError::Validation(format!("Unknown node kind {kind}")));
                     }
                     if staged.len() >= self.limits.max_nodes {

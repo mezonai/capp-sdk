@@ -92,6 +92,7 @@ pub struct QuickJsSandbox {
     tick_timeout_ms: u64,
     commits: Arc<Mutex<Vec<Vec<u8>>>>,
     cap_calls: Arc<Mutex<Vec<Vec<u8>>>>,
+    surface_frames: Arc<Mutex<Vec<Vec<u8>>>>,
     logs: Arc<Mutex<Vec<(String, String)>>>,
 }
 
@@ -120,6 +121,7 @@ impl QuickJsSandbox {
         let ctx = Context::full(&rt).map_err(|e| SandboxError::Js(e.to_string()))?;
         let commits = Arc::new(Mutex::new(Vec::new()));
         let cap_calls = Arc::new(Mutex::new(Vec::new()));
+        let surface_frames = Arc::new(Mutex::new(Vec::new()));
         let logs = Arc::new(Mutex::new(Vec::new()));
 
         ctx.with(|c| -> Result<(), SandboxError> {
@@ -143,6 +145,18 @@ impl QuickJsSandbox {
                 Function::new(c.clone(), move |arr: TypedArray<'_, u8>| {
                     if let Some(bytes) = arr.as_bytes() {
                         cap_c.lock().unwrap().push(bytes.to_vec());
+                    }
+                })
+                .map_err(|e| SandboxError::Js(e.to_string()))?,
+            )
+            .map_err(|e| SandboxError::Js(e.to_string()))?;
+
+            let surf_c = surface_frames.clone();
+            g.set(
+                "__mezon_send_surface_frame",
+                Function::new(c.clone(), move |arr: TypedArray<'_, u8>| {
+                    if let Some(bytes) = arr.as_bytes() {
+                        surf_c.lock().unwrap().push(bytes.to_vec());
                     }
                 })
                 .map_err(|e| SandboxError::Js(e.to_string()))?,
@@ -197,6 +211,7 @@ impl QuickJsSandbox {
             tick_timeout_ms,
             commits,
             cap_calls,
+            surface_frames,
             logs,
         })
     }
@@ -263,12 +278,13 @@ impl QuickJsSandbox {
     instanceId: {inst},
     platform: "desktop",
     hostVersion: "2.4.0",
-    supportedFeatures: [],
+    supportedFeatures: ["surface2d", "wasm_compute", "sfu_audio_meter", "payments"],
     user: {{ scopedId: {uid}, displayName: {uname} }},
     channel: {{ scopedId: {cid}, type: "channel" }},
     bridge: {{
       sendCommit: (u8) => globalThis.__mezon_send_commit(u8),
       sendCapCall: (u8) => globalThis.__mezon_send_cap_call(u8),
+      sendSurfaceFrame: (u8) => globalThis.__mezon_send_surface_frame(u8),
     }},
   }});
   globalThis.__MEZON_MOUNTED_INSTANCE__ = mounted;
@@ -317,6 +333,11 @@ impl QuickJsSandbox {
 
     pub fn drain_cap_calls(&self) -> Vec<Vec<u8>> {
         let mut guard = self.cap_calls.lock().unwrap();
+        std::mem::take(&mut *guard)
+    }
+
+    pub fn drain_surface_frames(&self) -> Vec<Vec<u8>> {
+        let mut guard = self.surface_frames.lock().unwrap();
         std::mem::take(&mut *guard)
     }
 

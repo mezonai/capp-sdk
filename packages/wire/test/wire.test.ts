@@ -15,6 +15,8 @@ import {
   PropId,
   SizeMode,
   STANDARD_LIMITS,
+  Surface2dOp,
+  PathVerb,
   ThemeTokenSet,
   TokenId,
   TypeTag,
@@ -22,8 +24,10 @@ import {
   ViewportClass,
   decodeCommit,
   decodeControlMessage,
+  decodeSurface2dFrame,
   encodeCommit,
   encodeControlMessage,
+  encodeSurface2dFrame,
 } from "../src/index.js";
 
 test("commit round-trip encode & decode with TLV and string deduplication", () => {
@@ -234,4 +238,74 @@ test("reverse control messages & credit tracker", () => {
   credits.ack(1);
   assert.equal(credits.available, 1);
   assert.ok(new ByteWriter().toUint8Array().length === 0);
+});
+
+test("surface2d MZ2D round-trip, validation guards, and SURFACE_FRAME_TICK", () => {
+  const bytes = encodeSurface2dFrame({
+    nodeId: 42,
+    frameSeq: 7,
+    commands: [
+      { op: Surface2dOp.CLEAR, colorRgba: 0x112233ff },
+      { op: Surface2dOp.SAVE },
+      { op: Surface2dOp.TRANSFORM, a: 1, b: 0, c: 0, d: 1, tx: 10, ty: 20 },
+      { op: Surface2dOp.CLIP_RECT, x: 0, y: 0, w: 300, h: 180 },
+      { op: Surface2dOp.FILL_RECT, x: 4, y: 4, w: 120, h: 40, radius: 8, colorRgba: 0x5865f2ff },
+      {
+        op: Surface2dOp.STROKE_PATH,
+        strokeWidth: 2,
+        capJoin: 1,
+        colorRgba: 0xffffffff,
+        verbs: [PathVerb.MOVE_TO, PathVerb.LINE_TO, PathVerb.CLOSE],
+        points: [0, 0, 50, 50],
+      },
+      { op: Surface2dOp.DRAW_TEXT, x: 12, y: 24, sizeDp: 14, colorRgba: 0xffffffff, text: "FPS: 60" },
+      { op: Surface2dOp.BLIT_ASSET, assetId: 1, sx: 0, sy: 0, sw: 32, sh: 32, dx: 8, dy: 8, dw: 32, dh: 32, alpha: 0.9 },
+      { op: Surface2dOp.RESTORE },
+    ],
+  });
+
+  const decoded = decodeSurface2dFrame(bytes);
+  assert.equal(decoded.nodeId, 42);
+  assert.equal(decoded.frameSeq, 7);
+  assert.equal(decoded.commands.length, 9);
+  assert.equal(decoded.commands[6]?.op, Surface2dOp.DRAW_TEXT);
+  if (decoded.commands[6]?.op === Surface2dOp.DRAW_TEXT) {
+    assert.equal(decoded.commands[6].text, "FPS: 60");
+  }
+
+  // Stack overflow & underflow rejected
+  assert.throws(() =>
+    encodeSurface2dFrame({
+      nodeId: 42,
+      frameSeq: 8,
+      commands: Array.from({ length: 33 }, () => ({ op: Surface2dOp.SAVE })),
+    })
+  );
+  assert.throws(() =>
+    encodeSurface2dFrame({ nodeId: 42, frameSeq: 9, commands: [{ op: Surface2dOp.RESTORE }] })
+  );
+  assert.throws(() =>
+    encodeSurface2dFrame({
+      nodeId: 42,
+      frameSeq: 10,
+      commands: [{ op: Surface2dOp.FILL_RECT, x: Number.NaN, y: 0, w: 10, h: 10, radius: 0, colorRgba: 0 }],
+    })
+  );
+
+  // SURFACE_FRAME_TICK reverse control message
+  const tickBytes = encodeControlMessage({
+    type: ControlMsgType.SURFACE_FRAME_TICK,
+    nodeId: 42,
+    frameSeq: 12,
+    timestampMs: 1234.5,
+    widthDp: 320,
+    heightDp: 200,
+  });
+  const decTick = decodeControlMessage(tickBytes);
+  assert.equal(decTick.type, ControlMsgType.SURFACE_FRAME_TICK);
+  if (decTick.type === ControlMsgType.SURFACE_FRAME_TICK) {
+    assert.equal(decTick.nodeId, 42);
+    assert.equal(decTick.frameSeq, 12);
+    assert.equal(decTick.timestampMs, 1234.5);
+  }
 });

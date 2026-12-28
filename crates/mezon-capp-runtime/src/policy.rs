@@ -243,3 +243,202 @@ impl ChatGestureGuard {
         Ok(())
     }
 }
+
+pub struct MediaPolicyGuard {
+    sfu_audio_meter_enabled: bool,
+}
+
+impl MediaPolicyGuard {
+    pub fn new(sfu_audio_meter_enabled: bool) -> Self {
+        Self {
+            sfu_audio_meter_enabled,
+        }
+    }
+
+    pub fn check_audio_meter_subscribe(&self) -> Result<(), PolicyError> {
+        if !self.sfu_audio_meter_enabled {
+            return Err(PolicyError::Denied(
+                "sfu_audio_meter disabled in manifest".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn check_media_picker(
+        &self,
+        gesture_guard: &ChatGestureGuard,
+        gesture_token: u64,
+    ) -> Result<(), PolicyError> {
+        let _ = (gesture_guard, gesture_token);
+        if gesture_token == 0 {
+            return Err(PolicyError::GestureRequired(
+                "Media picker requires a user gesture token".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostPlatformKind {
+    Web,
+    Desktop,
+    Android,
+    Ios,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentKind {
+    DigitalGood,
+    Subscription,
+    PhysicalGood,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaymentProvider {
+    AppleIap,
+    GooglePlayBilling,
+    MezonWebCheckout,
+}
+
+impl PaymentProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AppleIap => "apple_iap",
+            Self::GooglePlayBilling => "google_play_billing",
+            Self::MezonWebCheckout => "mezon_web_checkout",
+        }
+    }
+}
+
+pub struct PaymentsPolicyGuard {
+    enabled: bool,
+    platform: HostPlatformKind,
+    completed_receipts: Mutex<HashMap<String, String>>,
+}
+
+impl PaymentsPolicyGuard {
+    pub fn new(enabled: bool, platform: HostPlatformKind) -> Self {
+        Self {
+            enabled,
+            platform,
+            completed_receipts: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn authorize_purchase(
+        &self,
+        gesture_token: u64,
+        product_id: &str,
+        amount_minor: i64,
+        kind: PaymentKind,
+        requested_provider: Option<PaymentProvider>,
+        idempotency_key: &str,
+        user_confirmed: bool,
+    ) -> Result<(PaymentProvider, String, bool), PolicyError> {
+        if !self.enabled {
+            return Err(PolicyError::Denied("payments disabled in manifest".into()));
+        }
+        if gesture_token == 0 {
+            return Err(PolicyError::GestureRequired(
+                "Payment request requires a user_gesture_token".into(),
+            ));
+        }
+        if product_id.is_empty() || amount_minor <= 0 || idempotency_key.is_empty() {
+            return Err(PolicyError::Denied("Invalid purchase parameters".into()));
+        }
+
+        let required = match self.platform {
+            HostPlatformKind::Ios => PaymentProvider::AppleIap,
+            HostPlatformKind::Android => PaymentProvider::GooglePlayBilling,
+            HostPlatformKind::Web | HostPlatformKind::Desktop => PaymentProvider::MezonWebCheckout,
+        };
+        let effective = requested_provider.unwrap_or(required);
+        if matches!(self.platform, HostPlatformKind::Ios | HostPlatformKind::Android)
+            && matches!(kind, PaymentKind::DigitalGood | PaymentKind::Subscription)
+            && effective != required
+        {
+            return Err(PolicyError::Denied(format!(
+                "Store compliance requires '{}' for digital goods/subscriptions",
+                required.as_str()
+            )));
+        }
+
+        if let Some(existing_tx) = self
+            .completed_receipts
+            .lock()
+            .unwrap()
+            .get(idempotency_key)
+            .cloned()
+        {
+            return Ok((effective, existing_tx, true));
+        }
+
+        if !user_confirmed {
+            return Err(PolicyError::Denied(
+                "User did not confirm host payment sheet".into(),
+            ));
+        }
+
+        let tx_id = format!(
+            "tx_{}_{}",
+            effective.as_str(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        self.completed_receipts
+            .lock()
+            .unwrap()
+            .insert(idempotency_key.to_owned(), tx_id.clone());
+        Ok((effective, tx_id, false))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebViewPlacement {
+    Inline,
+    Stage,
+    Modal,
+}
+
+#[derive(Default)]
+pub struct WebViewStageGuard {
+    active_instance_id: Mutex<Option<String>>,
+}
+
+impl WebViewStageGuard {
+    pub fn open_stage(
+        &self,
+        manifest: &CappManifest,
+        instance_id: &str,
+        placement: WebViewPlacement,
+    ) -> Result<(), PolicyError> {
+        if manifest.ui_mode != mezon_capp_bundle::UiMode::Webview {
+            return Err(PolicyError::Denied(
+                "WebView stage requires ui_mode == 'webview'".into(),
+            ));
+        }
+        if placement == WebViewPlacement::Inline {
+            return Err(PolicyError::Denied(
+                "WebView apps cannot be mounted inline in chat; use 'stage' or 'modal'".into(),
+            ));
+        }
+        let mut active = self.active_instance_id.lock().unwrap();
+        if let Some(existing) = active.as_ref() {
+            return Err(PolicyError::Denied(format!(
+                "Single active WebView stage limit reached ({existing})"
+            )));
+        }
+        *active = Some(instance_id.to_owned());
+        Ok(())
+    }
+
+    pub fn close_stage(&self, instance_id: &str) {
+        let mut active = self.active_instance_id.lock().unwrap();
+        if active.as_deref() == Some(instance_id) {
+            *active = None;
+        }
+    }
+}

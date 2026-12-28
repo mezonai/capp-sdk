@@ -11,9 +11,17 @@ import {
   SANDBOX_CSP,
   SANDBOX_IFRAME_ATTRS,
   SandboxWatchdog,
+  buildSandboxCsp,
   buildSandboxIframeHtml,
 } from "./sandbox-iframe.js";
 import { SHADOW_STYLESHEET } from "./tokens.js";
+import {
+  WebViewStageError,
+  WebViewStageManager,
+  type OpenWebViewStageOptions,
+  type WebViewStagePlacement,
+  type WebViewStageSession,
+} from "./webview-stage.js";
 
 export {
   ShadowDomRenderer,
@@ -21,9 +29,17 @@ export {
   SANDBOX_CSP,
   SANDBOX_IFRAME_ATTRS,
   SandboxWatchdog,
+  buildSandboxCsp,
   buildSandboxIframeHtml,
+  WebViewStageError,
+  WebViewStageManager,
 };
-export type { ShadowRendererOptions };
+export type {
+  ShadowRendererOptions,
+  OpenWebViewStageOptions,
+  WebViewStagePlacement,
+  WebViewStageSession,
+};
 
 export const MZA_MAGIC = 0x31415a4d; // "MZA1"
 export const MZA_TRAILER_MAGIC = 0x53415a4d; // "MZAS"

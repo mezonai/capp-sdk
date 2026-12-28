@@ -10,18 +10,24 @@ import {
   Opcode,
   PropId,
   SizeMode,
+  Surface2dOp,
   TokenId,
   TypeTag,
   decodeControlMessage,
   encodeCommit,
   encodeControlMessage,
+  encodeSurface2dFrame,
 } from "@mezon/capp-wire";
 import { generateEd25519KeyPair, type CappManifest } from "@mezon/capp-bundle";
 import {
   CapabilityBroker,
+  CoreWasmComputeRunner,
   SANDBOX_CSP,
   SANDBOX_IFRAME_ATTRS,
   ShadowDomRenderer,
+  WebViewStageError,
+  WebViewStageManager,
+  buildSandboxCsp,
   buildSandboxIframeHtml,
   isBlockedIpAddress,
   verifyJwtEd25519,
@@ -316,4 +322,229 @@ test("browser-pure host entry has zero node: imports, classifies capp URLs, and 
   assert.equal(outbound.length, 1);
   const res = decodeControlMessage(outbound[0]!);
   assert.equal(res.type, ControlMsgType.CAP_RESULT);
+});
+
+function buildTinyTestWasmModule(): Uint8Array {
+  const sec = (id: number, body: number[]): number[] => {
+    const out = [id];
+    let n = body.length;
+    do {
+      let b = n & 0x7f;
+      n >>>= 7;
+      if (n > 0) b |= 0x80;
+      out.push(b);
+    } while (n > 0);
+    out.push(...body);
+    return out;
+  };
+  const str = (s: string) => {
+    const b = Array.from(Buffer.from(s, "utf8"));
+    return [b.length, ...b];
+  };
+  const vec = (items: number[][]) => [items.length, ...items.flat()];
+
+  const types = sec(1, vec([[0x60, 0x01, 0x7f, 0x01, 0x7f], [0x60, 0x04, 0x7f, 0x7f, 0x7f, 0x7f, 0x01, 0x7f]]));
+  const funcs = sec(3, [0x02, 0x00, 0x01]);
+  const memory = sec(5, [0x01, 0x00, 0x01]);
+  const globals = sec(6, [0x01, 0x7f, 0x01, 0x41, 0x80, 0x08, 0x0b]);
+  const exports = sec(
+    7,
+    vec([
+      [...str("memory"), 0x02, 0x00],
+      [...str("alloc"), 0x00, 0x00],
+      [...str("transform_xor"), 0x00, 0x01],
+    ])
+  );
+  // func 0: alloc(len) -> bump pointer at global 0
+  const allocBody = [0x00, 0x23, 0x00, 0x23, 0x00, 0x20, 0x00, 0x6a, 0x24, 0x00, 0x0b];
+  // func 1: transform_xor(inPtr, inLen, outPtr, outCap) -> XOR 0x2A
+  const xorBody = [
+    0x01, 0x01, 0x7f,
+    0x02, 0x40,
+    0x03, 0x40,
+    0x20, 0x04, 0x20, 0x01, 0x4f, 0x0d, 0x01,
+    0x20, 0x02, 0x20, 0x04, 0x6a,
+    0x20, 0x00, 0x20, 0x04, 0x6a,
+    0x2d, 0x00, 0x00, 0x41, 0x2a, 0x73,
+    0x3a, 0x00, 0x00,
+    0x20, 0x04, 0x41, 0x01, 0x6a, 0x21, 0x04,
+    0x0c, 0x00,
+    0x0b, 0x0b,
+    0x20, 0x01, 0x0b,
+  ];
+  const code = sec(10, vec([[allocBody.length, ...allocBody], [xorBody.length, ...xorBody]]));
+  return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...types, ...funcs, ...memory, ...globals, ...exports, ...code]);
+}
+
+test("ShadowDomRenderer surface2d canvas, CoreWasmComputeRunner, media/payments policies, and WebViewStageManager", async () => {
+  // 1. surface2d DOM & frame tick gating
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+  const hostEl = doc.createElement("div");
+  const outbound: Uint8Array[] = [];
+  const renderer = new ShadowDomRenderer(hostEl, {
+    sendControlMessage: (b) => outbound.push(b),
+  });
+  renderer.applyCommit(
+    encodeCommit(1, 0, [{ op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.SURFACE_2D, parentId: 0, index: 0 }])
+  );
+  const canvasEl = renderer.getElement(1);
+  assert.equal(canvasEl?.tagName.toLowerCase(), "canvas");
+
+  const sPacket = encodeSurface2dFrame({
+    nodeId: 1,
+    frameSeq: 1,
+    commands: [{ op: Surface2dOp.FILL_RECT, x: 0, y: 0, w: 50, h: 50, radius: 0, colorRgba: 0xff0000ff }],
+  });
+  renderer.applySurface2dPacket(sPacket);
+  assert.equal(renderer.getLastSurface2dFrame(1)?.frameSeq, 1);
+
+  assert.equal(renderer.dispatchSurfaceFrameTick(1, 1000, 320, 200), true);
+  assert.equal(
+    outbound.some((b) => decodeControlMessage(b).type === ControlMsgType.SURFACE_FRAME_TICK),
+    true
+  );
+
+  // 2. CoreWasmComputeRunner lazy load & typed-array ABI + CapabilityBroker COMPUTE, MEDIA, PAYMENTS
+  let loadCalls = 0;
+  const runner = new CoreWasmComputeRunner({
+    loadBytes: () => {
+      loadCalls += 1;
+      return buildTinyTestWasmModule();
+    },
+  });
+  assert.equal(loadCalls, 0);
+  assert.equal(runner.isLoaded, false);
+
+  const authKeys = generateEd25519KeyPair();
+  const manifest: CappManifest = {
+    ...makeManifest(),
+    capabilities: {
+      ...makeManifest().capabilities,
+      sfu_audio_meter: true,
+      payments: true,
+    },
+    integrity: { hash_algorithm: "sha256", wasm_compute: "dist/sim.wasm" },
+  };
+  const broker = new CapabilityBroker({
+    manifest,
+    platform: "ios",
+    userId: "u-ios",
+    channelId: "c-1",
+    authPrivateKeyHex: authKeys.privateKeyHex,
+    authPublicKeyHex: authKeys.publicKeyHex,
+    wasmRunner: runner,
+    onConfirmPayment: (req) => ({ approved: true, transactionId: `tx-${req.provider}` }),
+  });
+
+  // Invoke COMPUTE through CapabilityBroker -> triggers lazy load once
+  const compMsg = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 1,
+        capId: CapId.COMPUTE,
+        methodId: 1,
+        userGestureToken: 0n,
+        payload: JSON.stringify({
+          fnName: "transform_xor",
+          inputBase64: Buffer.from([10, 20, 30]).toString("base64"),
+        }),
+      })
+    ))!
+  );
+  assert.equal(loadCalls, 1);
+  assert.equal(runner.isLoaded, true);
+  assert.ok(compMsg.type === ControlMsgType.CAP_RESULT && compMsg.status === CapStatus.OK);
+  if (compMsg.type === ControlMsgType.CAP_RESULT) {
+    const outBytes = Buffer.from(JSON.parse(compMsg.payload).outputBase64, "base64");
+    assert.deepEqual(Array.from(outBytes), [10 ^ 0x2a, 20 ^ 0x2a, 30 ^ 0x2a]);
+  }
+
+  // Subscribe & stream audio meter, then cancel
+  await broker.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 2,
+      capId: CapId.MEDIA,
+      methodId: 1,
+      userGestureToken: 0n,
+      payload: "{}",
+    })
+  );
+  const chunks = broker.pushAudioMeterSample({ levelRms: 0.4, peakDb: -6, timestampMs: 22, speaking: true });
+  assert.equal(chunks.length, 1);
+  await broker.handleCapCallBytes(encodeControlMessage({ type: ControlMsgType.CAP_CANCEL, reqId: 2 }));
+  assert.equal(
+    broker.pushAudioMeterSample({ levelRms: 0.5, peakDb: -5, timestampMs: 33, speaking: true }).length,
+    0
+  );
+
+  // Payments on iOS: digital_good with external provider rejected, apple_iap approved & idempotent
+  const badPay = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 3,
+        capId: CapId.PAYMENTS,
+        methodId: 2,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({
+          productId: "gems",
+          amountMinor: 500,
+          currency: "USD",
+          kind: "digital_good",
+          provider: "mezon_web_checkout",
+          idempotencyKey: "k-bad",
+        }),
+      })
+    ))!
+  );
+  assert.ok(badPay.type === ControlMsgType.CAP_RESULT && badPay.status === CapStatus.PERMISSION_DENIED);
+
+  const okPay = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 4,
+        capId: CapId.PAYMENTS,
+        methodId: 2,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({
+          productId: "gems",
+          amountMinor: 500,
+          currency: "USD",
+          kind: "digital_good",
+          idempotencyKey: "k-ok",
+        }),
+      })
+    ))!
+  );
+  assert.ok(okPay.type === ControlMsgType.CAP_RESULT && okPay.status === CapStatus.OK);
+  if (okPay.type === ControlMsgType.CAP_RESULT) {
+    assert.equal(JSON.parse(okPay.payload).provider, "apple_iap");
+  }
+
+  // 3. WebViewStageManager & CSP
+  assert.match(buildSandboxCsp({ enableWasm: true }), /wasm-unsafe-eval/);
+  const gameManifest: CappManifest = {
+    ...makeManifest(),
+    id: "ai.mezon.game3d",
+    ui_mode: "webview",
+    entry: "index.html",
+    webview: { presentation: "stage", webgl: true, webgpu: false },
+  };
+  const stageMgr = new WebViewStageManager();
+  assert.throws(
+    () => stageMgr.open({ instanceId: "g1", manifest: gameManifest, placement: "inline" }),
+    WebViewStageError
+  );
+  const s1 = stageMgr.open({ instanceId: "g1", manifest: gameManifest });
+  assert.equal(s1.placement, "stage");
+  assert.throws(
+    () => stageMgr.open({ instanceId: "g2", manifest: gameManifest }),
+    WebViewStageError
+  );
+  s1.close();
+  assert.equal(stageMgr.current, null);
 });

@@ -1,7 +1,12 @@
 pub const COMMIT_MAGIC: u32 = 0x4D5A_5549; // "MZUI"
 pub const CONTROL_MAGIC: u32 = 0x4D5A_4D53; // "MZMS"
+pub const SURFACE2D_MAGIC: u32 = 0x4D5A_3244; // "MZ2D"
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const COMMIT_HEADER_SIZE: usize = 24;
+pub const SURFACE2D_HEADER_SIZE: usize = 24;
+pub const MAX_SURFACE2D_STACK_DEPTH: usize = 32;
+pub const MAX_SURFACE2D_COMMANDS: usize = 4_096;
+pub const MAX_SURFACE2D_BYTES: usize = 256 * 1024;
 pub const FLAG_HAS_STRING_TABLE: u16 = 0x0001;
 
 pub mod opcode {
@@ -19,6 +24,7 @@ pub mod control_msg {
     pub const UI_EVENT: u8 = 0x10;
     pub const HOST_UPDATE: u8 = 0x11;
     pub const ACK_COMMIT: u8 = 0x12;
+    pub const SURFACE_FRAME_TICK: u8 = 0x13;
     pub const CAP_CALL: u8 = 0x20;
     pub const CAP_RESULT: u8 = 0x21;
     pub const CAP_STREAM_CHUNK: u8 = 0x22;
@@ -42,6 +48,27 @@ pub mod node_kind {
     pub const SWITCH: u16 = 13;
     pub const MODAL: u16 = 14;
     pub const POPOVER: u16 = 15;
+    pub const SURFACE_2D: u16 = 16;
+}
+
+pub mod surface2d_op {
+    pub const CLEAR: u8 = 1;
+    pub const SAVE: u8 = 2;
+    pub const RESTORE: u8 = 3;
+    pub const TRANSFORM: u8 = 4;
+    pub const CLIP_RECT: u8 = 5;
+    pub const FILL_RECT: u8 = 6;
+    pub const STROKE_PATH: u8 = 7;
+    pub const DRAW_TEXT: u8 = 8;
+    pub const BLIT_ASSET: u8 = 9;
+}
+
+pub mod path_verb {
+    pub const MOVE_TO: u8 = 0;
+    pub const LINE_TO: u8 = 1;
+    pub const QUAD_TO: u8 = 2;
+    pub const CUBIC_TO: u8 = 3;
+    pub const CLOSE: u8 = 4;
 }
 
 pub mod type_tag {
@@ -253,6 +280,7 @@ pub mod cap_id {
     pub const MEDIA: u16 = 5;
     pub const PAYMENTS: u16 = 6;
     pub const LOG: u16 = 7;
+    pub const COMPUTE: u16 = 8;
 }
 
 pub mod cap_status {

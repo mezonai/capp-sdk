@@ -227,7 +227,7 @@ export class HostTree {
             if (staged.has(op.nodeId)) {
               throw new HostValidationError(`Duplicate node_id: ${op.nodeId}`);
             }
-            if (op.kind < NodeKind.COLUMN || op.kind > NodeKind.POPOVER) {
+            if (op.kind < NodeKind.COLUMN || op.kind > NodeKind.SURFACE_2D) {
               throw new HostValidationError(`Unknown or forbidden node kind: ${op.kind}`);
             }
             const parent = staged.get(op.parentId);

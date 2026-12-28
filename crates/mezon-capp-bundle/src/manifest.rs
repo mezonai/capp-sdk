@@ -46,6 +46,24 @@ pub struct ManifestIntegrity {
     pub wasm_compute: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WebViewPresentation {
+    Stage,
+    Modal,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ManifestWebView {
+    pub presentation: WebViewPresentation,
+    #[serde(default)]
+    pub webgl: bool,
+    #[serde(default)]
+    pub webgpu: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preferred_aspect_ratio: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CappManifest {
     pub id: String,
@@ -61,6 +79,8 @@ pub struct CappManifest {
     pub assets: Option<ManifestAssets>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<ManifestIntegrity>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub webview: Option<ManifestWebView>,
 }
 
 #[derive(Debug, Clone, Copy)]

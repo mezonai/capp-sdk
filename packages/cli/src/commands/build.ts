@@ -36,51 +36,87 @@ export async function buildProject(projectDir: string, outFile?: string): Promis
   }
   const manifest = validateManifest(JSON.parse(fs.readFileSync(manifestPath, "utf8")));
 
-  const entrySourceCandidates = [
-    path.join(projectDir, "src/app.tsx"),
-    path.join(projectDir, "src/app.ts"),
-    path.join(projectDir, "src/index.tsx"),
-    path.join(projectDir, "src/index.ts"),
-  ];
-  const entrySrc = entrySourceCandidates.find((p) => fs.existsSync(p));
-  if (!entrySrc) {
-    throw new Error(`No src/app.tsx or src/index.tsx entry found in ${projectDir}`);
-  }
-
   const outJsPath = path.join(projectDir, manifest.entry);
   fs.mkdirSync(path.dirname(outJsPath), { recursive: true });
 
-  const here = path.dirname(fileURLToPath(import.meta.url));
-  const hoistedParent = path.resolve(here, "../../../../..");
-  const candidateNodeModules = [
-    path.join(projectDir, "node_modules"),
-    path.resolve(here, "../../../node_modules"),
-    ...(path.basename(hoistedParent) === "node_modules" ? [hoistedParent] : []),
-    path.resolve(here, "../../../../../node_modules"),
-  ];
-  const nodePaths = Array.from(new Set(candidateNodeModules.filter((p) => fs.existsSync(p))));
+  const isHtmlWebViewEntry = manifest.ui_mode === "webview" && manifest.entry.endsWith(".html");
+  const files: BundleInputFile[] = [];
 
-  await esbuild.build({
-    entryPoints: [entrySrc],
-    outfile: outJsPath,
-    absWorkingDir: projectDir,
-    nodePaths,
-    bundle: true,
-    format: "iife",
-    globalName: "__MEZON_CAPP__",
-    platform: "neutral",
-    mainFields: ["module", "main"],
-    target: "es2022",
-    jsx: "automatic",
-    jsxImportSource: "@mezon/capp-sdk",
-    minify: false,
-    sourcemap: false,
-    legalComments: "none",
-  });
+  if (isHtmlWebViewEntry) {
+    const htmlSrc = path.join(projectDir, manifest.entry);
+    if (!fs.existsSync(htmlSrc)) {
+      throw new Error(`Missing webview entry HTML file: ${manifest.entry}`);
+    }
+    files.push({
+      path: manifest.entry,
+      data: new Uint8Array(fs.readFileSync(htmlSrc)),
+      compress: true,
+    });
+  } else {
+    const entrySourceCandidates = [
+      path.join(projectDir, "src/app.tsx"),
+      path.join(projectDir, "src/app.ts"),
+      path.join(projectDir, "src/index.tsx"),
+      path.join(projectDir, "src/index.ts"),
+    ];
+    const entrySrc = entrySourceCandidates.find((p) => fs.existsSync(p));
+    if (!entrySrc) {
+      throw new Error(`No src/app.tsx or src/index.tsx entry found in ${projectDir}`);
+    }
 
-  const files: BundleInputFile[] = [
-    { path: manifest.entry, data: new Uint8Array(fs.readFileSync(outJsPath)), compress: true },
-  ];
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const hoistedParent = path.resolve(here, "../../../../..");
+    const candidateNodeModules = [
+      path.join(projectDir, "node_modules"),
+      path.resolve(here, "../../../node_modules"),
+      ...(path.basename(hoistedParent) === "node_modules" ? [hoistedParent] : []),
+      path.resolve(here, "../../../../../node_modules"),
+    ];
+    const nodePaths = Array.from(new Set(candidateNodeModules.filter((p) => fs.existsSync(p))));
+
+    await esbuild.build({
+      entryPoints: [entrySrc],
+      outfile: outJsPath,
+      absWorkingDir: projectDir,
+      nodePaths,
+      bundle: true,
+      format: "iife",
+      globalName: "__MEZON_CAPP__",
+      platform: "neutral",
+      mainFields: ["module", "main"],
+      target: "es2022",
+      jsx: "automatic",
+      jsxImportSource: "@mezon/capp-sdk",
+      minify: false,
+      sourcemap: false,
+      legalComments: "none",
+    });
+
+    files.push({
+      path: manifest.entry,
+      data: new Uint8Array(fs.readFileSync(outJsPath)),
+      compress: true,
+    });
+  }
+
+  if (manifest.integrity?.wasm_compute) {
+    const wasmPath = path.join(projectDir, manifest.integrity.wasm_compute);
+    if (!fs.existsSync(wasmPath)) {
+      throw new Error(`Missing declared wasm_compute module: ${manifest.integrity.wasm_compute}`);
+    }
+    const wasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
+    if (
+      wasmBytes.byteLength < 8 ||
+      wasmBytes[0] !== 0x00 ||
+      wasmBytes[1] !== 0x61 ||
+      wasmBytes[2] !== 0x73 ||
+      wasmBytes[3] !== 0x6d
+    ) {
+      throw new Error(`Invalid Core Wasm magic bytes in ${manifest.integrity.wasm_compute}`);
+    }
+    files.push({ path: manifest.integrity.wasm_compute, data: wasmBytes, compress: true });
+  }
+
   collectFiles(projectDir, path.join(projectDir, "assets"), files);
 
   const mzaBytes = packMza(manifest, files);

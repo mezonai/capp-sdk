@@ -49,7 +49,7 @@ Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `
 | Authoring Layer: @mezon/capp-sdk                                             |
 |  - Layer 1: Fine-grained reactive TSX + Signals (closure-bound handler IDs)  |
 |  - Layer 0: Retained tree & binary patch emitter (@mezon/capp-runtime)       |
-|  - Phase 2: Optional Core Wasm compute module (narrow typed-array ABI)       |
+|  - Compute: Optional Core Wasm compute module (narrow typed-array ABI)       |
 +------------------------------------------------------------------------------+
                                       |
               Signed Indexed .mza Bundle (Zstd Chunks + TOC)
@@ -61,7 +61,7 @@ Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `
 |  - Desktop / Android / iOS: QuickJS-ng / JSC Worker (Metered + Watchdog)     |
 +------------------------------------------------------------------------------+
           |                                                       |
-   Bi-Directional TLV Binary Wire Protocol            Phase 2 Side-Channel Ring
+   Bi-Directional TLV Binary Wire Protocol            Side-Channel Binary Ring
    (UI Patch Stream <-> Host Events / Cap RPC)        (surface2d Draw Commands)
    + Credit-Based Backpressure (No Idle Vsync)
           v                                                       v
@@ -72,6 +72,12 @@ Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `
 |  - Android: Native Views / Compose          |   |  - Android: Canvas / Skia  |
 |  - iOS: Native UIKit + Taffy                |   |  - iOS: CoreGraphics/Metal |
 +---------------------------------------------+   +----------------------------+
+
++------------------------------------------------------------------------------+
+| Stage / Modal Profile: "ui_mode": "webview"                                  |
+|  - Dedicated sandboxed HTML5/WebGL/WebGPU container for 3D game engines      |
+|  - Explicitly isolated from chat-inline retained UI and single-active capped |
++------------------------------------------------------------------------------+
 ```
 
 ---
@@ -85,7 +91,7 @@ Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `
 | [TypeScript SDK & UI Specification](docs/sdk-and-ui-spec.md) | Reactive TSX/Signals API, `ctx.caps` object-capability security, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
 | [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`), TLV props, atomic commits, credits, and DoS limits. |
 | [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, two-layer Ed25519 trust + kill-switch. |
-| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Phased roadmap, `mezon-sdk` CLI, cross-platform conformance suite, and telemetry. |
+| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Verification tooling, `mezon-sdk` CLI, cross-platform conformance suite, telemetry, and design traceability. |
 
 ---
 

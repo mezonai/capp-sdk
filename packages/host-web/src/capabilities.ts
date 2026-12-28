@@ -183,15 +183,31 @@ export interface NetProxyDeps {
   ) => Promise<{ status: number; headers: Record<string, string>; body: string }>;
 }
 
+export interface PaymentConfirmRequest {
+  provider: string;
+  productId: string;
+  amountMinor: number;
+  currency: string;
+  kind: string;
+  idempotencyKey: string;
+  description?: string;
+}
+
 export interface CapabilityBrokerOptions {
   manifest: CappManifest;
+  platform?: "web" | "desktop" | "android" | "ios";
   userId: string;
   channelId: string;
   authPrivateKeyHex: string;
   authPublicKeyHex: string;
   netDeps?: NetProxyDeps;
+  wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
   onPostCard?: (card: Record<string, unknown>) => void;
   onLog?: (entry: Record<string, unknown>) => void;
+  onPickMedia?: (req: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  onConfirmPayment?: (
+    req: PaymentConfirmRequest
+  ) => Promise<{ approved: boolean; transactionId?: string }> | { approved: boolean; transactionId?: string };
 }
 
 export class CapabilityBroker {
@@ -199,6 +215,8 @@ export class CapabilityBroker {
   public readonly kv: EncryptedKvStore;
   public readonly gestures = new GestureTokenRegistry();
   private readonly chatTimestamps: number[] = [];
+  private readonly audioMeterSubscriptions = new Map<number, number>();
+  private readonly paymentReceipts = new Map<string, Record<string, unknown>>();
 
   constructor(private readonly opts: CapabilityBrokerOptions) {
     this.budgets = clampHostBudgets(opts.manifest);
@@ -318,6 +336,10 @@ export class CapabilityBroker {
 
   async handleCapCallBytes(bytes: Uint8Array): Promise<Uint8Array | null> {
     const msg = decodeControlMessage(bytes);
+    if (msg.type === ControlMsgType.CAP_CANCEL) {
+      this.audioMeterSubscriptions.delete(msg.reqId);
+      return null;
+    }
     if (msg.type !== ControlMsgType.CAP_CALL) return null;
 
     let payload: Record<string, unknown> = {};
@@ -398,6 +420,143 @@ export class CapabilityBroker {
           this.opts.onLog?.(payload);
           return null;
         }
+        case CapId.MEDIA: {
+          if (msg.methodId === 1) {
+            if (!this.opts.manifest.capabilities.sfu_audio_meter) {
+              throw Object.assign(new Error("sfu_audio_meter disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            this.audioMeterSubscriptions.set(msg.reqId, 1);
+            result = { subscribed: true };
+            break;
+          }
+          if (msg.methodId === 2) {
+            if (!this.gestures.consume(msg.userGestureToken)) {
+              throw Object.assign(new Error("Valid user_gesture_token required for media picker"), {
+                statusCode: CapStatus.GESTURE_REQUIRED,
+              });
+            }
+            result = this.opts.onPickMedia
+              ? await this.opts.onPickMedia(payload)
+              : {
+                  assetToken: `media_${crypto.randomUUID()}`,
+                  mimeType: "image/png",
+                  width: 512,
+                  height: 512,
+                  byteSize: 1024,
+                };
+            break;
+          }
+          throw Object.assign(new Error(`Unsupported MEDIA method ${msg.methodId}`), {
+            statusCode: CapStatus.INVALID_ARGS,
+          });
+        }
+        case CapId.PAYMENTS: {
+          if (msg.methodId === 1) {
+            result = this.opts.manifest.capabilities.payments;
+            break;
+          }
+          if (!this.opts.manifest.capabilities.payments) {
+            throw Object.assign(new Error("payments disabled in manifest"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (msg.methodId !== 2) {
+            throw Object.assign(new Error(`Unsupported PAYMENTS method ${msg.methodId}`), {
+              statusCode: CapStatus.INVALID_ARGS,
+            });
+          }
+          if (!this.gestures.consume(msg.userGestureToken)) {
+            throw Object.assign(new Error("Valid user_gesture_token required for payment"), {
+              statusCode: CapStatus.GESTURE_REQUIRED,
+            });
+          }
+          const productId = String(payload.productId ?? "");
+          const amountMinor = Number(payload.amountMinor ?? 0);
+          const currency = String(payload.currency ?? "USD");
+          const kind = String(payload.kind ?? "digital_good");
+          const idempotencyKey = String(payload.idempotencyKey ?? "");
+          if (!productId || !Number.isInteger(amountMinor) || amountMinor <= 0 || !idempotencyKey) {
+            throw Object.assign(new Error("Invalid purchase request parameters"), {
+              statusCode: CapStatus.INVALID_ARGS,
+            });
+          }
+          const existing = this.paymentReceipts.get(idempotencyKey);
+          if (existing) {
+            result = existing;
+            break;
+          }
+
+          const platform = this.opts.platform ?? "web";
+          const requiredProvider =
+            platform === "ios"
+              ? "apple_iap"
+              : platform === "android"
+                ? "google_play_billing"
+                : "mezon_web_checkout";
+          const requestedProvider =
+            typeof payload.provider === "string" ? payload.provider : requiredProvider;
+          if (
+            (platform === "ios" || platform === "android") &&
+            (kind === "digital_good" || kind === "subscription") &&
+            requestedProvider !== requiredProvider
+          ) {
+            throw Object.assign(
+              new Error(`Platform '${platform}' requires '${requiredProvider}' for ${kind}`),
+              { statusCode: CapStatus.PERMISSION_DENIED }
+            );
+          }
+
+          if (!this.opts.onConfirmPayment) {
+            throw Object.assign(new Error("Host payment confirmation UI is required"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const confirm = await this.opts.onConfirmPayment({
+            provider: requestedProvider,
+            productId,
+            amountMinor,
+            currency,
+            kind,
+            idempotencyKey,
+            description: typeof payload.description === "string" ? payload.description : undefined,
+          });
+          if (!confirm.approved) {
+            throw Object.assign(new Error("User cancelled payment confirmation"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const receipt = {
+            transactionId: confirm.transactionId ?? `tx_${crypto.randomUUID()}`,
+            provider: requestedProvider,
+            productId,
+            amountMinor,
+            currency,
+            verified: true,
+          };
+          this.paymentReceipts.set(idempotencyKey, receipt);
+          result = receipt;
+          break;
+        }
+        case CapId.COMPUTE: {
+          if (!this.opts.manifest.integrity?.wasm_compute || !this.opts.wasmRunner) {
+            throw Object.assign(new Error("wasm_compute module not configured on host"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const fnName = String(payload.fnName ?? "");
+          const inputB64 = String(payload.inputBase64 ?? "");
+          if (!fnName) {
+            throw Object.assign(new Error("compute fnName required"), {
+              statusCode: CapStatus.INVALID_ARGS,
+            });
+          }
+          const inputBytes = Buffer.from(inputB64, "base64");
+          const outBytes = await this.opts.wasmRunner.invoke(fnName, inputBytes);
+          result = { outputBase64: Buffer.from(outBytes).toString("base64") };
+          break;
+        }
         default:
           throw Object.assign(new Error(`Unsupported capability ${msg.capId}`), {
             statusCode: CapStatus.PERMISSION_DENIED,
@@ -424,5 +583,27 @@ export class CapabilityBroker {
         payload: JSON.stringify({ error: String(err?.message ?? err) }),
       });
     }
+  }
+
+  pushAudioMeterSample(sample: {
+    levelRms: number;
+    peakDb: number;
+    timestampMs: number;
+    speaking: boolean;
+  }): Uint8Array[] {
+    const packets: Uint8Array[] = [];
+    for (const [reqId, seq] of this.audioMeterSubscriptions.entries()) {
+      packets.push(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_STREAM_CHUNK,
+          reqId,
+          seq,
+          isFinal: false,
+          payload: JSON.stringify(sample),
+        })
+      );
+      this.audioMeterSubscriptions.set(reqId, seq + 1);
+    }
+    return packets;
   }
 }

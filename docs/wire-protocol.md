@@ -101,10 +101,11 @@ Sent by the host after applying a commit on the next frame/vsync.
 
 ### 4. Capability RPC (`CAP_CALL` <-> `CAP_RESULT` / `CAP_STREAM_CHUNK` / `CAP_CANCEL`)
 - **`CAP_CALL` (Sandbox -> Host):** `req_id: u32, cap_id: u16, method_id: u16, user_gesture_token: u64, payload_tlv`
-  - `cap_id` maps to `kv`, `auth`, `net`, `chat`, `media` (Phase 2), `payments` (Phase 3).
+  - `cap_id` maps to `kv` (`1`), `auth` (`2`), `net` (`3`), `chat` (`4`), `media` (`5`), `payments` (`6`), `log` (`7`), and `compute` (`8`).
 - **`CAP_RESULT` (Host -> Sandbox):** `req_id: u32, status: u16, payload_tlv`
   - Status codes cleanly distinguish `OK`, `PERMISSION_DENIED`, `GESTURE_REQUIRED`, `QUOTA_EXCEEDED`, `RATE_LIMITED`, `SSRF_BLOCKED`, `INVALID_ARGS`, and `HOST_ERROR`.
-- **`CAP_STREAM_CHUNK` / `CAP_CANCEL`:** Used for WebSocket frames, chunked network streaming, and Phase 2 `sfu_audio_meter` subscriptions so apps can cancel in-flight requests on unmount.
+- **`CAP_STREAM_CHUNK` / `CAP_CANCEL`:** Used for WebSocket frames, chunked network streaming, and `sfu_audio_meter` subscriptions so apps can cancel in-flight requests on unmount.
+- **`SURFACE_FRAME_TICK` (`0x13`, Host -> Sandbox):** Delivered exclusively to mounted, visible `<surface2d>` nodes (`node_id: u32, frame_seq: u32, timestamp_ms: f64, width_dp: f32, height_dp: f32`).
 
 ---
 
@@ -120,7 +121,7 @@ Waking every mounted capp worker on every 60–120 Hz display vsync wastes batte
    - Sending a commit decrements `credits` by `1`.
    - If `credits == 0`, subsequent mutations continue coalescing inside the JS runtime instead of flooding the IPC channel.
    - When the host finishes applying `commit_seq` on the next vsync/render tick, it replies with `ACK_COMMIT(commit_seq, granted_credits=1, apply_duration_us)`, restoring a credit and allowing the next coalesced commit to flush immediately.
-4. **Opt-In Vsync for `surface2d` (Phase 2):** Only capps with a currently **visible** `surface2d` node subscribe to host vsync frame tokens on the side-channel ring; scrolling the surface off-screen pauses frame notifications automatically.
+4. **Opt-In Vsync for `surface2d`:** Only capps with a currently **visible** `surface2d` node subscribe to `SURFACE_FRAME_TICK` notifications on the side-channel ring; hiding or scrolling the surface off-screen pauses frame notifications automatically.
 
 ---
 
@@ -142,9 +143,9 @@ A compromised or buggy capp must never crash, OOM, or deadlock the host UI threa
 
 ---
 
-## 7. Phase 2 Side-Channel Binary Ring (`surface2d` and Streams)
+## 7. Side-Channel Binary Ring (`surface2d` and Streams)
 
-In Phase 2, `surface2d` graphics and high-frequency streams (`sfu_audio_meter`) run over a separate binary ring buffer (backed by `SharedArrayBuffer` / ring queue on native threads, or transferable `ArrayBuffer` on Web `MessageChannel`) so 60–120 Hz draw buffers never delay button presses or chat card commits.
+`surface2d` graphics (`0x4D5A3244` = `"MZ2D"`) and high-frequency streams (`sfu_audio_meter`) run over a separate side-channel path decoupled from the retained UI commit queue so 60–120 Hz draw buffers never delay button presses or chat card commits.
 
 ### `surface2d` Command Set (Versioned 2D Vector & Sprite Commands)
 Rather than raw RGBA pixel arrays or cross-platform GPU shaders, `surface2d` uses a minimal, deterministic 2D draw-command list:

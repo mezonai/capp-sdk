@@ -27,3 +27,4 @@ hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
 rquickjs = { version = "0.9", features = ["array-buffer"] }
 taffy = "0.7"
+wasmi = "0.40"

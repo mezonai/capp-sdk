@@ -114,6 +114,7 @@ export const SHADOW_STYLESHEET = `
 }
 .mz-input:focus { outline: 2px solid var(--mz-border-focus); outline-offset: 1px; }
 .mz-scroll-list { overflow-y: auto; display: flex; flex-direction: column; }
+.mz-surface2d { display: block; width: 100%; height: 200px; }
 `;
 
 export function tokenSurfaceColor(tokenId: number): string | undefined {

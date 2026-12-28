@@ -3,8 +3,10 @@ import {
   NodeKind,
   PropId,
   SizeMode,
+  Surface2dOp,
   TOKEN_NAME_TO_ID,
   TypeTag,
+  type Surface2dCommand,
   type TlvEntry,
   type TlvValue,
 } from "@mezon/capp-wire";
@@ -12,7 +14,7 @@ import { type DispatchedUiEvent, type CappRuntime } from "@mezon/capp-runtime";
 import { expandStaticVNodes } from "./components.js";
 import { createEffect } from "./signals.js";
 import type { VNode } from "./jsx-runtime.js";
-import type { InputHandle } from "./types.js";
+import type { InputHandle, Surface2dHandle, SurfaceFrameEvent } from "./types.js";
 
 const NODE_KIND_MAP: Record<string, number> = {
   column: NodeKind.COLUMN,
@@ -30,6 +32,7 @@ const NODE_KIND_MAP: Record<string, number> = {
   switch: NodeKind.SWITCH,
   modal: NodeKind.MODAL,
   popover: NodeKind.POPOVER,
+  surface2d: NodeKind.SURFACE_2D,
 };
 
 const PROP_NAME_MAP: Record<string, number> = {
@@ -303,9 +306,75 @@ export class RetainedReconciler {
   }
 
   private disposeSlot(slot: MountedSlot): void {
+    if (slot.kind === NodeKind.SURFACE_2D) {
+      this.runtime.unbindSurfaceFrameTick(slot.nodeId);
+    }
     for (const cleanup of slot.propCleanups) cleanup();
     slot.propCleanups.length = 0;
     for (const child of slot.children) this.disposeSlot(child);
+  }
+
+  private createSurface2dHandle(nodeId: number): Surface2dHandle {
+    const queue: Surface2dCommand[] = [];
+    const handle: Surface2dHandle = {
+      clear(colorRgba) {
+        queue.push({ op: Surface2dOp.CLEAR, colorRgba });
+        return handle;
+      },
+      save() {
+        queue.push({ op: Surface2dOp.SAVE });
+        return handle;
+      },
+      restore() {
+        queue.push({ op: Surface2dOp.RESTORE });
+        return handle;
+      },
+      transform(a, b, c, d, tx, ty) {
+        queue.push({ op: Surface2dOp.TRANSFORM, a, b, c, d, tx, ty });
+        return handle;
+      },
+      clipRect(x, y, w, h) {
+        queue.push({ op: Surface2dOp.CLIP_RECT, x, y, w, h });
+        return handle;
+      },
+      fillRect(x, y, w, h, radius, colorRgba) {
+        queue.push({ op: Surface2dOp.FILL_RECT, x, y, w, h, radius, colorRgba });
+        return handle;
+      },
+      strokePath(opts) {
+        queue.push({
+          op: Surface2dOp.STROKE_PATH,
+          strokeWidth: opts.strokeWidth,
+          capJoin: opts.capJoin ?? 0,
+          colorRgba: opts.colorRgba,
+          verbs: opts.verbs,
+          points: opts.points,
+        });
+        return handle;
+      },
+      drawText(opts) {
+        queue.push({ op: Surface2dOp.DRAW_TEXT, ...opts });
+        return handle;
+      },
+      blitAsset(opts) {
+        queue.push({
+          op: Surface2dOp.BLIT_ASSET,
+          assetId: opts.assetId,
+          sx: opts.sx,
+          sy: opts.sy,
+          sw: opts.sw,
+          sh: opts.sh,
+          dx: opts.dx,
+          dy: opts.dy,
+          dw: opts.dw,
+          dh: opts.dh,
+          alpha: opts.alpha ?? 1,
+        });
+        return handle;
+      },
+      flush: () => this.runtime.submitSurface2dFrame(nodeId, queue.splice(0, queue.length)),
+    };
+    return handle;
   }
 
   private applySlotPropsAndEvents(slot: MountedSlot, nextProps: Record<string, unknown>): void {
@@ -323,11 +392,26 @@ export class RetainedReconciler {
       (nextProps.inputRef as (h: InputHandle) => void)(handle);
     }
 
+    if (slot.kind === NodeKind.SURFACE_2D) {
+      const surfaceHandle = this.createSurface2dHandle(slot.nodeId);
+      if (typeof nextProps.surfaceRef === "function") {
+        (nextProps.surfaceRef as (h: Surface2dHandle) => void)(surfaceHandle);
+      }
+      if (typeof nextProps.onFrame === "function") {
+        const cb = nextProps.onFrame as (ev: SurfaceFrameEvent) => void;
+        this.runtime.bindSurfaceFrameTick(slot.nodeId, (tick) => {
+          cb({ ...tick, surface: surfaceHandle });
+        });
+      } else {
+        this.runtime.unbindSurfaceFrameTick(slot.nodeId);
+      }
+    }
+
     const tlvPatch: TlvEntry[] = [];
     const seenKeys = new Set<string>();
 
     for (const [k, rawVal] of Object.entries(nextProps)) {
-      if (k === "children" || k === "key" || k === "inputRef") continue;
+      if (k === "children" || k === "key" || k === "inputRef" || k === "surfaceRef" || k === "onFrame") continue;
       seenKeys.add(k);
 
       // Event handlers

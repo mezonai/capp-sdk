@@ -2,11 +2,13 @@ pub mod kv;
 pub mod policy;
 pub mod sandbox;
 pub mod host;
+pub mod wasm;
 
 pub use host::*;
 pub use kv::*;
 pub use policy::*;
 pub use sandbox::*;
+pub use wasm::*;
 
 #[cfg(test)]
 mod tests {
@@ -88,6 +90,7 @@ mod tests {
             },
             assets: None,
             integrity: None,
+            webview: None,
         };
         let auth = AuthTokenBroker::new(&manifest, "user-1".into(), "chan-1".into(), kp.private_key_hex);
         let jwt = auth.mint_jwt("https://api.example.com").unwrap();
@@ -100,5 +103,158 @@ mod tests {
         assert!(chat.consume_and_check(tok).is_ok());
         // Replay rejected
         assert!(chat.consume_and_check(tok).is_err());
+    }
+
+    fn tiny_wasm_module() -> Vec<u8> {
+        let mut out = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+        let push_leb = |buf: &mut Vec<u8>, mut n: usize| loop {
+            let mut b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n > 0 {
+                b |= 0x80;
+            }
+            buf.push(b);
+            if n == 0 {
+                break;
+            }
+        };
+        let sec = |buf: &mut Vec<u8>, id: u8, body: &[u8]| {
+            buf.push(id);
+            push_leb(buf, body.len());
+            buf.extend_from_slice(body);
+        };
+        let str_bytes = |s: &str| {
+            let mut v = vec![s.len() as u8];
+            v.extend_from_slice(s.as_bytes());
+            v
+        };
+
+        // Type 0: (i32)->(i32), Type 1: (i32,i32,i32,i32)->(i32)
+        sec(
+            &mut out,
+            1,
+            &[2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f],
+        );
+        // Functions: alloc(0), transform_xor(1), spin(1)
+        sec(&mut out, 3, &[3, 0, 1, 1]);
+        // Memory: 1 page
+        sec(&mut out, 5, &[1, 0, 1]);
+        // Global 0: mutable i32 = 1024
+        sec(&mut out, 6, &[1, 0x7f, 1, 0x41, 0x80, 0x08, 0x0b]);
+        // Exports
+        let mut exp = vec![4u8];
+        exp.extend(str_bytes("memory"));
+        exp.extend([0x02, 0]);
+        exp.extend(str_bytes("alloc"));
+        exp.extend([0x00, 0]);
+        exp.extend(str_bytes("transform_xor"));
+        exp.extend([0x00, 1]);
+        exp.extend(str_bytes("spin"));
+        exp.extend([0x00, 2]);
+        sec(&mut out, 7, &exp);
+
+        let alloc_body = [0x00, 0x23, 0x00, 0x23, 0x00, 0x20, 0x00, 0x6a, 0x24, 0x00, 0x0b];
+        let xor_body = [
+            0x01, 0x01, 0x7f, 0x02, 0x40, 0x03, 0x40, 0x20, 0x04, 0x20, 0x01, 0x4f, 0x0d, 0x01,
+            0x20, 0x02, 0x20, 0x04, 0x6a, 0x20, 0x00, 0x20, 0x04, 0x6a, 0x2d, 0x00, 0x00, 0x41,
+            0x2a, 0x73, 0x3a, 0x00, 0x00, 0x20, 0x04, 0x41, 0x01, 0x6a, 0x21, 0x04, 0x0c, 0x00,
+            0x0b, 0x0b, 0x20, 0x01, 0x0b,
+        ];
+        let spin_body = [0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0x00, 0x0b];
+        let mut code = vec![3u8];
+        for body in [&alloc_body[..], &xor_body[..], &spin_body[..]] {
+            push_leb(&mut code, body.len());
+            code.extend_from_slice(body);
+        }
+        sec(&mut out, 10, &code);
+        out
+    }
+
+    #[test]
+    fn wasmi_compute_fuel_and_policy_guards() {
+        let engine = WasmComputeEngine::new_lazy(tiny_wasm_module(), 1024 * 1024, 50_000);
+        assert!(!engine.is_loaded());
+        let out = engine.invoke("transform_xor", &[5, 6, 7]).unwrap();
+        assert!(engine.is_loaded());
+        assert_eq!(out, vec![5 ^ 0x2a, 6 ^ 0x2a, 7 ^ 0x2a]);
+
+        // Infinite Wasm loop halts cleanly with FuelExhausted
+        let err = engine.invoke("spin", &[]).unwrap_err();
+        assert!(matches!(err, WasmError::FuelExhausted));
+
+        // Payments store compliance (Android/iOS) + idempotency
+        let pay_guard = PaymentsPolicyGuard::new(true, HostPlatformKind::Android);
+        assert!(pay_guard
+            .authorize_purchase(
+                1,
+                "pro",
+                499,
+                PaymentKind::DigitalGood,
+                Some(PaymentProvider::MezonWebCheckout),
+                "k1",
+                true,
+            )
+            .is_err());
+        let (prov, tx1, cached1) = pay_guard
+            .authorize_purchase(
+                1,
+                "pro",
+                499,
+                PaymentKind::DigitalGood,
+                None,
+                "k1",
+                true,
+            )
+            .unwrap();
+        assert_eq!(prov, PaymentProvider::GooglePlayBilling);
+        assert!(!cached1);
+        let (_, tx2, cached2) = pay_guard
+            .authorize_purchase(1, "pro", 499, PaymentKind::DigitalGood, None, "k1", true)
+            .unwrap();
+        assert!(cached2);
+        assert_eq!(tx1, tx2);
+
+        // WebView stage inline ban & single-active limit
+        let game_manifest = CappManifest {
+            id: "ai.mezon.stage-game".into(),
+            version: "1.0.0".into(),
+            version_code: 1,
+            sdk_api_version: 1,
+            min_host_version: "2.4.0".into(),
+            ui_mode: UiMode::Webview,
+            entry: "index.html".into(),
+            requested_tier: ResourceTier::Standard,
+            capabilities: ManifestCapabilities {
+                kv_local_quota_mb: 1.0,
+                auth_audiences: vec![],
+                network_allowlist: vec![],
+                image_proxy_allowlist: vec![],
+                chat_card_post: false,
+                sfu_audio_meter: true,
+                payments: true,
+            },
+            assets: None,
+            integrity: None,
+            webview: Some(mezon_capp_bundle::ManifestWebView {
+                presentation: mezon_capp_bundle::WebViewPresentation::Stage,
+                webgl: true,
+                webgpu: false,
+                preferred_aspect_ratio: None,
+            }),
+        };
+        let stage_guard = WebViewStageGuard::default();
+        assert!(stage_guard
+            .open_stage(&game_manifest, "i1", WebViewPlacement::Inline)
+            .is_err());
+        assert!(stage_guard
+            .open_stage(&game_manifest, "i1", WebViewPlacement::Stage)
+            .is_ok());
+        assert!(stage_guard
+            .open_stage(&game_manifest, "i2", WebViewPlacement::Modal)
+            .is_err());
+        stage_guard.close_stage("i1");
+        assert!(stage_guard
+            .open_stage(&game_manifest, "i2", WebViewPlacement::Modal)
+            .is_ok());
     }
 }

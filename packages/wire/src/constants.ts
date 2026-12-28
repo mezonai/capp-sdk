@@ -1,7 +1,12 @@
 export const COMMIT_MAGIC = 0x4d5a5549; // "MZUI"
 export const CONTROL_MAGIC = 0x4d5a4d53; // "MZMS"
+export const SURFACE2D_MAGIC = 0x4d5a3244; // "MZ2D"
 export const PROTOCOL_VERSION = 1;
 export const COMMIT_HEADER_SIZE = 24;
+export const SURFACE2D_HEADER_SIZE = 24;
+export const MAX_SURFACE2D_STACK_DEPTH = 32;
+export const MAX_SURFACE2D_COMMANDS = 4_096;
+export const MAX_SURFACE2D_BYTES = 256 * 1024;
 
 export const FLAG_HAS_STRING_TABLE = 0x0001;
 
@@ -21,6 +26,7 @@ export const ControlMsgType = {
   UI_EVENT: 0x10,
   HOST_UPDATE: 0x11,
   ACK_COMMIT: 0x12,
+  SURFACE_FRAME_TICK: 0x13,
   CAP_CALL: 0x20,
   CAP_RESULT: 0x21,
   CAP_STREAM_CHUNK: 0x22,
@@ -45,8 +51,31 @@ export const NodeKind = {
   SWITCH: 13,
   MODAL: 14,
   POPOVER: 15,
+  SURFACE_2D: 16,
 } as const;
 export type NodeKind = (typeof NodeKind)[keyof typeof NodeKind];
+
+export const Surface2dOp = {
+  CLEAR: 1,
+  SAVE: 2,
+  RESTORE: 3,
+  TRANSFORM: 4,
+  CLIP_RECT: 5,
+  FILL_RECT: 6,
+  STROKE_PATH: 7,
+  DRAW_TEXT: 8,
+  BLIT_ASSET: 9,
+} as const;
+export type Surface2dOp = (typeof Surface2dOp)[keyof typeof Surface2dOp];
+
+export const PathVerb = {
+  MOVE_TO: 0,
+  LINE_TO: 1,
+  QUAD_TO: 2,
+  CUBIC_TO: 3,
+  CLOSE: 4,
+} as const;
+export type PathVerb = (typeof PathVerb)[keyof typeof PathVerb];
 
 export const TypeTag = {
   UNSET: 0x00,
@@ -266,6 +295,7 @@ export const CapId = {
   MEDIA: 5,
   PAYMENTS: 6,
   LOG: 7,
+  COMPUTE: 8,
 } as const;
 export type CapId = (typeof CapId)[keyof typeof CapId];
 

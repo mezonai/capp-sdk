@@ -82,3 +82,94 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("CLI build and doctor support wasm_compute and WebView stage apps", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-cli-p23-"));
+  const wasmDir = path.join(tmpDir, "wasm-app");
+  const webviewDir = path.join(tmpDir, "webview-stage-app");
+
+  try {
+    // 1. Core Wasm compute app
+    initProject(wasmDir, "ai.mezon.wasm-demo");
+    const manifestPath = path.join(wasmDir, "mezon.app.json");
+    const manifestJson = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    manifestJson.integrity = { hash_algorithm: "sha256", wasm_compute: "dist/sim.wasm" };
+    fs.writeFileSync(manifestPath, JSON.stringify(manifestJson, null, 2));
+
+    const wasmOutPath = path.join(wasmDir, "dist/sim.wasm");
+    fs.mkdirSync(path.dirname(wasmOutPath), { recursive: true });
+    fs.writeFileSync(wasmOutPath, new Uint8Array([1, 2, 3, 4]));
+
+    const badDoctor = runDoctor(wasmDir);
+    assert.equal(badDoctor.ok, false);
+    assert.ok(badDoctor.findings.some((f) => f.code === "INVALID_WASM_MAGIC"));
+
+    const validWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    fs.writeFileSync(wasmOutPath, validWasm);
+    const okDoctor = runDoctor(wasmDir);
+    assert.equal(okDoctor.ok, true, JSON.stringify(okDoctor.findings));
+
+    const builtWasm = await buildProject(wasmDir);
+    const wasmReader = openMza(builtWasm.mzaBytes, {
+      requireDeveloperSig: false,
+      requireRegistrySig: false,
+    });
+    assert.deepEqual(Array.from(wasmReader.readFile("dist/sim.wasm")), Array.from(validWasm));
+
+    // 2. WebView Stage app
+    fs.mkdirSync(path.join(webviewDir, "dist"), { recursive: true });
+    fs.mkdirSync(path.join(webviewDir, "src"), { recursive: true });
+    fs.writeFileSync(
+      path.join(webviewDir, "mezon.app.json"),
+      JSON.stringify(
+        {
+          id: "ai.mezon.webview-stage-demo",
+          version: "1.0.0",
+          version_code: 1,
+          sdk_api_version: 1,
+          min_host_version: "2.4.0",
+          ui_mode: "webview",
+          entry: "dist/index.html",
+          requested_tier: "standard",
+          capabilities: {
+            kv_local_quota_mb: 4,
+            auth_audiences: [],
+            network_allowlist: [],
+            image_proxy_allowlist: [],
+            chat_card_post: false,
+            sfu_audio_meter: false,
+            payments: false,
+          },
+          webview: {
+            presentation: "stage",
+            webgl: true,
+            webgpu: false,
+            preferred_aspect_ratio: "16:9",
+          },
+        },
+        null,
+        2
+      )
+    );
+    fs.writeFileSync(
+      path.join(webviewDir, "dist/index.html"),
+      '<!doctype html><html><body><canvas id="game"></canvas></body></html>'
+    );
+    fs.writeFileSync(
+      path.join(webviewDir, "src/game.ts"),
+      "const c = document.getElementById('game'); window.requestAnimationFrame(() => void c);\n"
+    );
+
+    const webviewDoctor = runDoctor(webviewDir);
+    assert.equal(webviewDoctor.ok, true, JSON.stringify(webviewDoctor.findings));
+
+    const builtWebview = await buildProject(webviewDir);
+    const webviewReader = openMza(builtWebview.mzaBytes, {
+      requireDeveloperSig: false,
+      requireRegistrySig: false,
+    });
+    assert.match(webviewReader.readText("dist/index.html"), /<canvas id="game">/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

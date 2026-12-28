@@ -1,20 +1,25 @@
 use std::collections::HashMap;
+use base64::Engine as _;
 use mezon_capp_bundle::{
     generate_keypair, open_mza, CappManifest, OpenMzaOptions, RevocationEntry, VersionCodeStore,
 };
 use mezon_capp_layout::gpui_adapter::GpuiCappViewModel;
 use mezon_capp_layout::{LayoutDir, LayoutRect, TaffyLayoutEngine};
 use mezon_capp_wire::{
-    cap_id, cap_status, decode_control_message, encode_control_message, event_field_id,
-    event_kind, type_tag, ControlMessage, DecodedTlv, HostValidationError, TlvValue, ELEVATED_LIMITS,
-    STANDARD_LIMITS,
+    cap_id, cap_status, decode_control_message, decode_surface2d_frame, encode_control_message,
+    event_field_id, event_kind, type_tag, ControlMessage, DecodedTlv, HostValidationError,
+    Surface2dFrame, TlvValue, ELEVATED_LIMITS, STANDARD_LIMITS,
 };
 use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::kv::{EncryptedKvStore, InMemoryKeyring, KeyringProvider};
-use crate::policy::{AuthTokenBroker, ChatGestureGuard, NetPolicyChecker};
+use crate::policy::{
+    AuthTokenBroker, ChatGestureGuard, HostPlatformKind, MediaPolicyGuard, NetPolicyChecker,
+    PaymentKind, PaymentProvider, PaymentsPolicyGuard,
+};
 use crate::sandbox::{QuickJsSandbox, SandboxError};
+use crate::wasm::{WasmComputeEngine, DEFAULT_WASM_FUEL};
 
 #[derive(Debug, Error)]
 pub enum HostError {
@@ -52,9 +57,13 @@ pub struct CappHost {
     pub auth: AuthTokenBroker,
     pub net: NetPolicyChecker,
     pub chat: ChatGestureGuard,
+    pub media: MediaPolicyGuard,
+    pub payments: PaymentsPolicyGuard,
+    pub wasm_engine: Option<WasmComputeEngine>,
     pub auth_public_key_hex: String,
     pub posted_cards: Vec<Value>,
     pub applied_commits: Vec<Vec<u8>>,
+    pub surface2d_frames: Vec<Surface2dFrame>,
     mza_bytes: Vec<u8>,
     event_seq: u32,
 }
@@ -107,6 +116,22 @@ impl CappHost {
         );
         let net = NetPolicyChecker::new(manifest.capabilities.network_allowlist.clone());
         let chat = ChatGestureGuard::new(manifest.capabilities.chat_card_post);
+        let media = MediaPolicyGuard::new(manifest.capabilities.sfu_audio_meter);
+        let payments = PaymentsPolicyGuard::new(manifest.capabilities.payments, HostPlatformKind::Desktop);
+        let wasm_engine = if let Some(wasm_path) = manifest
+            .integrity
+            .as_ref()
+            .and_then(|i| i.wasm_compute.as_deref())
+        {
+            let bytes = reader.read_file(wasm_path)?;
+            Some(WasmComputeEngine::new_lazy(
+                bytes,
+                budgets.ceilings.max_asset_bytes,
+                DEFAULT_WASM_FUEL,
+            ))
+        } else {
+            None
+        };
 
         let limits = match manifest.requested_tier {
             mezon_capp_bundle::ResourceTier::Standard => STANDARD_LIMITS,
@@ -130,9 +155,13 @@ impl CappHost {
             auth,
             net,
             chat,
+            media,
+            payments,
+            wasm_engine,
             auth_public_key_hex: auth_pub,
             posted_cards: Vec::new(),
             applied_commits: Vec::new(),
+            surface2d_frames: Vec::new(),
             mza_bytes: mza_bytes.to_vec(),
             event_seq: 1,
         };
@@ -144,7 +173,8 @@ impl CappHost {
         loop {
             let commits = self.sandbox.drain_commits();
             let cap_calls = self.sandbox.drain_cap_calls();
-            if commits.is_empty() && cap_calls.is_empty() {
+            let surface_frames = self.sandbox.drain_surface_frames();
+            if commits.is_empty() && cap_calls.is_empty() && surface_frames.is_empty() {
                 break;
             }
 
@@ -158,6 +188,12 @@ impl CappHost {
                     apply_duration_us: 50,
                 });
                 self.sandbox.receive_host_message(&ack)?;
+            }
+
+            for frame_bytes in surface_frames {
+                let frame = decode_surface2d_frame(&frame_bytes)
+                    .map_err(HostValidationError::from)?;
+                self.surface2d_frames.push(frame);
             }
 
             for call_bytes in cap_calls {
@@ -248,6 +284,100 @@ impl CappHost {
                         }
                         Err(e) => (cap_status::PERMISSION_DENIED, json!({"error": e.to_string()}).to_string()),
                     }
+                }
+            }
+            cap_id::MEDIA => {
+                if method_id == 1 {
+                    match self.media.check_audio_meter_subscribe() {
+                        Ok(()) => (cap_status::OK, json!({"subscribed": true}).to_string()),
+                        Err(e) => (cap_status::PERMISSION_DENIED, json!({"error": e.to_string()}).to_string()),
+                    }
+                } else if method_id == 2 {
+                    match self.media.check_media_picker(&self.chat, user_gesture_token) {
+                        Ok(()) => (
+                            cap_status::OK,
+                            json!({"assetToken": "media_stub", "mimeType": "image/png", "byteSize": 0}).to_string(),
+                        ),
+                        Err(crate::policy::PolicyError::GestureRequired(m)) => {
+                            (cap_status::GESTURE_REQUIRED, json!({"error": m}).to_string())
+                        }
+                        Err(e) => (cap_status::PERMISSION_DENIED, json!({"error": e.to_string()}).to_string()),
+                    }
+                } else {
+                    (cap_status::INVALID_ARGS, json!({"error": "Unknown MEDIA method"}).to_string())
+                }
+            }
+            cap_id::PAYMENTS => {
+                if method_id == 1 {
+                    (
+                        cap_status::OK,
+                        serde_json::to_string(&self.manifest.capabilities.payments).unwrap(),
+                    )
+                } else if method_id == 2 {
+                    let product_id = args.get("productId").and_then(|v| v.as_str()).unwrap_or("");
+                    let amount = args.get("amountMinor").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let currency = args.get("currency").and_then(|v| v.as_str()).unwrap_or("USD");
+                    let idem = args.get("idempotencyKey").and_then(|v| v.as_str()).unwrap_or("");
+                    let kind = match args.get("kind").and_then(|v| v.as_str()) {
+                        Some("subscription") => PaymentKind::Subscription,
+                        Some("physical_good") => PaymentKind::PhysicalGood,
+                        _ => PaymentKind::DigitalGood,
+                    };
+                    let req_provider = match args.get("provider").and_then(|v| v.as_str()) {
+                        Some("apple_iap") => Some(PaymentProvider::AppleIap),
+                        Some("google_play_billing") => Some(PaymentProvider::GooglePlayBilling),
+                        Some("mezon_web_checkout") => Some(PaymentProvider::MezonWebCheckout),
+                        _ => None,
+                    };
+                    match self.payments.authorize_purchase(
+                        user_gesture_token,
+                        product_id,
+                        amount,
+                        kind,
+                        req_provider,
+                        idem,
+                        true,
+                    ) {
+                        Ok((provider, tx_id, _)) => (
+                            cap_status::OK,
+                            json!({
+                                "transactionId": tx_id,
+                                "provider": provider.as_str(),
+                                "productId": product_id,
+                                "amountMinor": amount,
+                                "currency": currency,
+                                "verified": true
+                            })
+                            .to_string(),
+                        ),
+                        Err(crate::policy::PolicyError::GestureRequired(m)) => {
+                            (cap_status::GESTURE_REQUIRED, json!({"error": m}).to_string())
+                        }
+                        Err(e) => (cap_status::PERMISSION_DENIED, json!({"error": e.to_string()}).to_string()),
+                    }
+                } else {
+                    (cap_status::INVALID_ARGS, json!({"error": "Unknown PAYMENTS method"}).to_string())
+                }
+            }
+            cap_id::COMPUTE => {
+                let fn_name = args.get("fnName").and_then(|v| v.as_str()).unwrap_or("");
+                let in_b64 = args.get("inputBase64").and_then(|v| v.as_str()).unwrap_or("");
+                let Ok(input_bytes) = base64::engine::general_purpose::STANDARD.decode(in_b64) else {
+                    return Some(encode_control_message(&ControlMessage::CapResult {
+                        req_id,
+                        status: cap_status::INVALID_ARGS,
+                        payload: json!({"error": "Invalid base64 input"}).to_string(),
+                    }));
+                };
+                match self.invoke_wasm_compute(fn_name, &input_bytes) {
+                    Ok(out) => (
+                        cap_status::OK,
+                        json!({
+                            "outputBase64": base64::engine::general_purpose::STANDARD.encode(out)
+                        })
+                        .to_string(),
+                    ),
+                    Err(e) => (cap_status::HOST_ERROR, json!({"error": e.to_string()}).to_string()),
                 }
             }
             cap_id::LOG => return None,
@@ -471,6 +601,46 @@ impl CappHost {
 
     pub fn take_posted_cards(&mut self) -> Vec<Value> {
         std::mem::take(&mut self.posted_cards)
+    }
+
+    pub fn submit_surface2d_packet(&mut self, packet_bytes: &[u8]) -> Result<Surface2dFrame, HostError> {
+        let frame = decode_surface2d_frame(packet_bytes)
+            .map_err(HostValidationError::from)?;
+        self.surface2d_frames.push(frame.clone());
+        Ok(frame)
+    }
+
+    pub fn take_surface2d_frames(&mut self) -> Vec<Surface2dFrame> {
+        std::mem::take(&mut self.surface2d_frames)
+    }
+
+    pub fn dispatch_surface_frame_tick(
+        &mut self,
+        node_id: u32,
+        frame_seq: u32,
+        timestamp_ms: f64,
+        width_dp: f32,
+        height_dp: f32,
+    ) -> Result<(), HostError> {
+        let msg = encode_control_message(&ControlMessage::SurfaceFrameTick {
+            node_id,
+            frame_seq,
+            timestamp_ms,
+            width_dp,
+            height_dp,
+        });
+        self.sandbox.receive_host_message(&msg)?;
+        self.pump_outbound()?;
+        Ok(())
+    }
+
+    pub fn invoke_wasm_compute(&self, fn_name: &str, input: &[u8]) -> Result<Vec<u8>, HostError> {
+        let engine = self.wasm_engine.as_ref().ok_or_else(|| {
+            HostValidationError::Validation("wasm_compute module not configured".into())
+        })?;
+        engine
+            .invoke(fn_name, input)
+            .map_err(|e| HostValidationError::Validation(e.to_string()).into())
     }
 
     pub fn update_env(

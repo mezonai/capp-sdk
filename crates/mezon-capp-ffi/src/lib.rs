@@ -277,6 +277,85 @@ pub unsafe extern "C" fn mza_host_bytes_free(ptr: *mut u8, len: usize) {
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn mza_host_submit_surface2d(
+    handle: *mut MzaHostHandle,
+    packet_ptr: *const u8,
+    packet_len: usize,
+) -> i32 {
+    if handle.is_null() || packet_ptr.is_null() || packet_len == 0 {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    let slice = std::slice::from_raw_parts(packet_ptr, packet_len);
+    match host.submit_surface2d_packet(slice) {
+        Ok(_) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_take_surface2d_json(handle: *mut MzaHostHandle) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        return std::ptr::null_mut();
+    };
+    let frames = host.take_surface2d_frames();
+    let json_str = serde_json::to_string(&frames).unwrap_or_else(|_| "[]".into());
+    CString::new(json_str).map_or(std::ptr::null_mut(), |c| c.into_raw())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_invoke_wasm(
+    handle: *mut MzaHostHandle,
+    fn_name: *const c_char,
+    input_ptr: *const u8,
+    input_len: usize,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    *out_len = 0;
+    let h = &mut *handle;
+    let Ok(name) = cstr_to_str(fn_name) else {
+        h.set_error("Invalid wasm fn_name".into());
+        return std::ptr::null_mut();
+    };
+    let Some(host) = &h.host else {
+        h.set_error("Host not initialized".into());
+        return std::ptr::null_mut();
+    };
+    let input = if input_ptr.is_null() || input_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(input_ptr, input_len)
+    };
+    match host.invoke_wasm_compute(name, input) {
+        Ok(bytes) => {
+            *out_len = bytes.len();
+            let mut boxed = bytes.into_boxed_slice();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            ptr
+        }
+        Err(e) => {
+            h.set_error(e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn mza_host_commit_input(
     handle: *mut MzaHostHandle,
     node_id: u32,

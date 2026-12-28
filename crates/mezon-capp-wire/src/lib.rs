@@ -2,11 +2,13 @@ pub mod constants;
 pub mod codec;
 pub mod host_tree;
 pub mod credits;
+pub mod surface2d;
 
 pub use codec::*;
 pub use constants::*;
 pub use credits::*;
 pub use host_tree::*;
+pub use surface2d::*;
 
 #[cfg(test)]
 mod tests {
@@ -120,5 +122,93 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(tree.get_node(5).unwrap().text, "done");
+    }
+
+    #[test]
+    fn surface2d_round_trip_validation_and_frame_tick() {
+        let frame = Surface2dFrame {
+            node_id: 9,
+            frame_seq: 3,
+            commands: vec![
+                Surface2dCommand::Clear { color_rgba: 0x0f172aff },
+                Surface2dCommand::Save,
+                Surface2dCommand::Transform {
+                    a: 1.0,
+                    b: 0.0,
+                    c: 0.0,
+                    d: 1.0,
+                    tx: 8.0,
+                    ty: 8.0,
+                },
+                Surface2dCommand::ClipRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 200.0,
+                    h: 100.0,
+                },
+                Surface2dCommand::FillRect {
+                    x: 4.0,
+                    y: 4.0,
+                    w: 80.0,
+                    h: 32.0,
+                    radius: 6.0,
+                    color_rgba: 0x5865f2ff,
+                },
+                Surface2dCommand::StrokePath {
+                    stroke_width: 2.0,
+                    cap_join: 1,
+                    color_rgba: 0xffffffff,
+                    verbs: vec![path_verb::MOVE_TO, path_verb::LINE_TO, path_verb::CLOSE],
+                    points: vec![0.0, 0.0, 40.0, 20.0],
+                },
+                Surface2dCommand::DrawText {
+                    x: 10.0,
+                    y: 22.0,
+                    size_dp: 14.0,
+                    color_rgba: 0xffffffff,
+                    text: "Score: 99".into(),
+                },
+                Surface2dCommand::BlitAsset {
+                    asset_id: 1,
+                    sx: 0.0,
+                    sy: 0.0,
+                    sw: 16.0,
+                    sh: 16.0,
+                    dx: 4.0,
+                    dy: 4.0,
+                    dw: 16.0,
+                    dh: 16.0,
+                    alpha: 1.0,
+                },
+                Surface2dCommand::Restore,
+            ],
+        };
+        let encoded = encode_surface2d_frame(&frame).unwrap();
+        let decoded = decode_surface2d_frame(&encoded).unwrap();
+        assert_eq!(decoded, frame);
+
+        // Stack underflow / NaN rejected
+        let bad = Surface2dFrame {
+            node_id: 9,
+            frame_seq: 4,
+            commands: vec![Surface2dCommand::Restore],
+        };
+        assert!(encode_surface2d_frame(&bad).is_err());
+
+        let tick_bytes = encode_control_message(&ControlMessage::SurfaceFrameTick {
+            node_id: 9,
+            frame_seq: 5,
+            timestamp_ms: 33.25,
+            width_dp: 320.0,
+            height_dp: 200.0,
+        });
+        assert!(matches!(
+            decode_control_message(&tick_bytes).unwrap(),
+            ControlMessage::SurfaceFrameTick {
+                node_id: 9,
+                frame_seq: 5,
+                ..
+            }
+        ));
     }
 }

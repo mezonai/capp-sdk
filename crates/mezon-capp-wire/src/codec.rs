@@ -132,6 +132,13 @@ pub enum ControlMessage {
     CapCancel {
         req_id: u32,
     },
+    SurfaceFrameTick {
+        node_id: u32,
+        frame_seq: u32,
+        timestamp_ms: f64,
+        width_dp: f32,
+        height_dp: f32,
+    },
 }
 
 struct Reader<'a> {
@@ -182,6 +189,13 @@ impl<'a> Reader<'a> {
     fn read_f32(&mut self) -> Result<f32, WireError> {
         let s = self.read_slice(4)?;
         Ok(f32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    }
+
+    fn read_f64(&mut self) -> Result<f64, WireError> {
+        let s = self.read_slice(8)?;
+        Ok(f64::from_le_bytes([
+            s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+        ]))
     }
 
     fn read_u64(&mut self) -> Result<u64, WireError> {
@@ -738,6 +752,20 @@ pub fn encode_control_message(msg: &ControlMessage) -> Vec<u8> {
             out.push(control_msg::CAP_CANCEL);
             out.extend_from_slice(&req_id.to_le_bytes());
         }
+        ControlMessage::SurfaceFrameTick {
+            node_id,
+            frame_seq,
+            timestamp_ms,
+            width_dp,
+            height_dp,
+        } => {
+            out.push(control_msg::SURFACE_FRAME_TICK);
+            out.extend_from_slice(&node_id.to_le_bytes());
+            out.extend_from_slice(&frame_seq.to_le_bytes());
+            out.extend_from_slice(&timestamp_ms.to_le_bytes());
+            out.extend_from_slice(&width_dp.to_le_bytes());
+            out.extend_from_slice(&height_dp.to_le_bytes());
+        }
     }
 
     out
@@ -832,6 +860,13 @@ pub fn decode_control_message(bytes: &[u8]) -> Result<ControlMessage, WireError>
             ControlMessage::CapStreamChunk { req_id, seq, is_final, payload }
         }
         control_msg::CAP_CANCEL => ControlMessage::CapCancel { req_id: r.read_u32()? },
+        control_msg::SURFACE_FRAME_TICK => ControlMessage::SurfaceFrameTick {
+            node_id: r.read_u32()?,
+            frame_seq: r.read_u32()?,
+            timestamp_ms: r.read_f64()?,
+            width_dp: r.read_f32()?,
+            height_dp: r.read_f32()?,
+        },
         _ => return Err(WireError::Decode(format!("Unknown control msg: 0x{msg_type:02x}"))),
     };
 

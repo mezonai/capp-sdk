@@ -56,6 +56,15 @@ int32_t mza_host_update_env(
 char *mza_host_compute_layout_json(MzaHostHandle *handle);
 char *mza_host_tree_snapshot_json(MzaHostHandle *handle);
 char *mza_host_take_posted_cards_json(MzaHostHandle *handle);
+int32_t mza_host_submit_surface2d(MzaHostHandle *handle, const uint8_t *packet_ptr, size_t packet_len);
+char *mza_host_take_surface2d_json(MzaHostHandle *handle);
+uint8_t *mza_host_invoke_wasm(
+    MzaHostHandle *handle,
+    const char *fn_name,
+    const uint8_t *input_ptr,
+    size_t input_len,
+    size_t *out_len
+);
 uint8_t *mza_host_read_asset(MzaHostHandle *handle, const char *asset_path, size_t *out_len);
 void mza_host_bytes_free(uint8_t *ptr, size_t len);
 const char *mza_host_last_error(const MzaHostHandle *handle);

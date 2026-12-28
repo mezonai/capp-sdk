@@ -32,6 +32,7 @@ mod tests {
             },
             assets: None,
             integrity: None,
+            webview: None,
         }
     }
 

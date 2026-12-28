@@ -14,13 +14,24 @@ import {
   decodeControlMessage,
   encodeCommit,
   encodeControlMessage,
+  encodeSurface2dFrame,
   type PatchOpInput,
+  type Surface2dCommand,
   type TlvEntry,
 } from "@mezon/capp-wire";
 
 export interface HostBridge {
   sendCommit(packet: Uint8Array): void;
   sendCapCall(packet: Uint8Array): void;
+  sendSurfaceFrame?(packet: Uint8Array): void;
+}
+
+export interface SurfaceFrameTickPayload {
+  nodeId: number;
+  frameSeq: number;
+  timestampMs: number;
+  widthDp: number;
+  heightDp: number;
 }
 
 export interface HostSnapshot {
@@ -102,6 +113,11 @@ export class CappRuntime {
     { resolve: (val: unknown) => void; reject: (err: Error) => void }
   >();
   private readonly streamListeners = new Map<number, (chunk: string, isFinal: boolean) => void>();
+  private readonly surfaceFrameSeq = new Map<number, number>();
+  private readonly surfaceFrameListeners = new Map<
+    number,
+    (tick: SurfaceFrameTickPayload) => void
+  >();
 
   private mountHooks: Array<() => void | Promise<void>> = [];
   private hostUpdateHooks: Array<(host: HostSnapshot) => void> = [];
@@ -284,6 +300,26 @@ export class CappRuntime {
     return this.inputRevisions.get(nodeId) ?? 0;
   }
 
+  submitSurface2dFrame(nodeId: number, commands: Surface2dCommand[]): Uint8Array {
+    const nextSeq = (this.surfaceFrameSeq.get(nodeId) ?? 0) + 1;
+    this.surfaceFrameSeq.set(nodeId, nextSeq);
+    const packet = encodeSurface2dFrame({ nodeId, frameSeq: nextSeq, commands });
+    this.bridge.sendSurfaceFrame?.(packet);
+    return packet;
+  }
+
+  bindSurfaceFrameTick(
+    nodeId: number,
+    fn: (tick: SurfaceFrameTickPayload) => void
+  ): void {
+    this.surfaceFrameListeners.set(nodeId, fn);
+  }
+
+  unbindSurfaceFrameTick(nodeId: number): void {
+    this.surfaceFrameListeners.delete(nodeId);
+    this.surfaceFrameSeq.delete(nodeId);
+  }
+
   private enqueue(op: PatchOpInput): void {
     this.pendingOps.push(op);
     if (!this.flushScheduled) {
@@ -461,6 +497,20 @@ export class CappRuntime {
       case ControlMsgType.CAP_CANCEL:
         this.streamListeners.delete(msg.reqId);
         break;
+
+      case ControlMsgType.SURFACE_FRAME_TICK: {
+        const listener = this.surfaceFrameListeners.get(msg.nodeId);
+        if (listener) {
+          listener({
+            nodeId: msg.nodeId,
+            frameSeq: msg.frameSeq,
+            timestampMs: msg.timestampMs,
+            widthDp: msg.widthDp,
+            heightDp: msg.heightDp,
+          });
+        }
+        break;
+      }
     }
   }
 

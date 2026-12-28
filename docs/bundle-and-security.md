@@ -32,7 +32,7 @@ Instead, `.mza` uses a **random-access indexed Zstd container** with per-file co
 | 4. Individually Compressed Data Chunks                            |
 |    - dist/logic.bundle.js (Zstd frame)                            |
 |    - assets/icon.png (stored raw or Zstd)                         |
-|    - dist/sim.wasm (Phase 2, loaded lazily only when invoked)     |
+|    - dist/sim.wasm (Core Wasm compute, loaded lazily on first invoke)|
 +-------------------------------------------------------------------+
 | 5. Signature Trailer                                              |
 |    - developer_key_id: [u8; 16] | developer_sig: Ed25519 (64B)    |
@@ -88,7 +88,7 @@ The manifest declares app identity, version constraints, UI mode, capabilities, 
 - **`id`**: Reverse-DNS unique app identifier bound to the developer's signing key in the Mezon Registry.
 - **`version` / `version_code`**: Human-readable SemVer plus a strictly monotonic integer `version_code`. Hosts refuse downgrades to lower `version_code`s for an installed/cached `id`.
 - **`sdk_api_version` / `min_host_version`**: Ensures older Mezon clients prompt users to upgrade cleanly instead of failing mid-session on unsupported primitives or capabilities.
-- **`ui_mode`**: `"retained"` (Phase 1/2) or `"webview"` (Phase 3 stage/modal games).
+- **`ui_mode`**: `"retained"` (native retained UI + `surface2d`) or `"webview"` (dedicated stage/modal game shell with optional `"webview": { "presentation": "stage" | "modal", "webgl": true, "webgpu": false }`).
 - **`requested_tier`**: `"standard"` (default for all third-party apps) or `"elevated"` (requires explicit Mezon Registry review).
 - **`capabilities`**: Declarative least-privilege permissions:
   - `kv_local_quota_mb`: Requested local encrypted KV quota (clamped to tier ceiling).
@@ -96,8 +96,8 @@ The manifest declares app identity, version constraints, UI mode, capabilities, 
   - `network_allowlist`: Exact HTTPS/WSS origins permitted via `ctx.caps.net`.
   - `image_proxy_allowlist`: External image origins allowed through the host media proxy (empty `[]` restricts images to `asset://` bundled assets).
   - `chat_card_post`: Enables user-gesture-gated `ctx.caps.chat.postCard`.
-  - `sfu_audio_meter`: Phase 2 opt-in RMS voice level feed.
-  - `payments`: Phase 3 opt-in native commerce capability.
+  - `sfu_audio_meter`: Opt-in RMS voice level feed via `ctx.caps.media`.
+  - `payments`: Opt-in native commerce capability via `ctx.caps.payments`.
 
 ---
 
@@ -140,4 +140,4 @@ Capps **cannot raise their own sandbox limits** via manifest configuration. The 
 | **Identity Spoofing to External Backends** | App sends `ctx.user.scopedId` directly in JSON to its backend, letting attackers forge another user's ID. | Apps fetch short-lived Mezon-signed JWTs via **`ctx.caps.auth.getToken({ audience })`** and verify the JWT signature server-side. |
 | **Host UI Thread OOM / Stack Overflow** | App emits 100,000 nodes, depth 5,000 nesting, `MOVE_NODE` cycles, or `NaN` sizes to crash GPUI/Compose/iOS. | Host validates every commit atomically against strict structural limits (`max_nodes`, `max_tree_depth`, DAG cycle check, finite floats) before touching UI widgets. |
 | **Infinite JS Loop / CPU Starvation** | App executes `while (true) {}` to freeze client UI or drain battery. | Worker runs off main UI thread; `QuickJS-ng` fires `JS_SetInterruptHandler` at `tick_timeout_ms`; Web host terminates unresponsive `<iframe>` via heartbeat watchdog. |
-| **Mobile App Store Rejection** | Apple rejects iOS app for dynamic native code execution (2.5.2), unapproved capp runtime (4.7), or bypassing IAP for digital goods. | Early **Spike A** App Store review gate for `QuickJS-ng` + signed `.mza`; zero JIT/downloaded AOT Wasm on iOS; all Phase 3 digital payments routed through StoreKit IAP / Google Play Billing. |
+| **Mobile App Store Rejection** | Apple rejects iOS app for dynamic native code execution (2.5.2), unapproved capp runtime (4.7), or bypassing IAP for digital goods. | Early App Store review gate for embedded JS engine + signed `.mza`; zero JIT/downloaded AOT Wasm on iOS (`wasmi` interpreter); all digital payments routed through StoreKit IAP / Google Play Billing. |

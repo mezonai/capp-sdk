@@ -73,6 +73,8 @@ export function runDoctor(projectDir: string): DoctorReport {
     }
   }
 
+  const allowDomForWebView = manifest?.ui_mode === "webview";
+
   const srcFiles: string[] = [];
   scanFiles(path.join(projectDir, "src"), [".ts", ".tsx"], srcFiles);
 
@@ -89,14 +91,16 @@ export function runDoctor(projectDir: string): DoctorReport {
       });
     }
 
-    for (const bg of BANNED_GLOBALS) {
-      if (bg.re.test(code)) {
-        findings.push({
-          severity: "error",
-          code: `BANNED_GLOBAL_${bg.name.toUpperCase()}`,
-          message: `Banned global '${bg.name}' referenced in sandbox source`,
-          file: rel,
-        });
+    if (!allowDomForWebView) {
+      for (const bg of BANNED_GLOBALS) {
+        if (bg.re.test(code)) {
+          findings.push({
+            severity: "error",
+            code: `BANNED_GLOBAL_${bg.name.toUpperCase()}`,
+            message: `Banned global '${bg.name}' referenced in sandbox source`,
+            file: rel,
+          });
+        }
       }
     }
 
@@ -120,6 +124,28 @@ export function runDoctor(projectDir: string): DoctorReport {
   }
 
   if (manifest) {
+    if (manifest.integrity?.wasm_compute) {
+      const wasmPath = path.join(projectDir, manifest.integrity.wasm_compute);
+      if (!fs.existsSync(wasmPath)) {
+        findings.push({
+          severity: "error",
+          code: "MISSING_WASM_COMPUTE",
+          message: `Declared wasm_compute file not found: ${manifest.integrity.wasm_compute}`,
+          file: manifest.integrity.wasm_compute,
+        });
+      } else {
+        const bytes = new Uint8Array(fs.readFileSync(wasmPath));
+        if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+          findings.push({
+            severity: "error",
+            code: "INVALID_WASM_MAGIC",
+            message: `Invalid Core Wasm magic bytes in ${manifest.integrity.wasm_compute}`,
+            file: manifest.integrity.wasm_compute,
+          });
+        }
+      }
+    }
+
     const mzaPath = path.join(projectDir, "dist", `${manifest.id}.mza`);
     if (fs.existsSync(mzaPath)) {
       try {

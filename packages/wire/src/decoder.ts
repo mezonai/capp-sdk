@@ -90,6 +90,13 @@ class ByteReader {
     return v;
   }
 
+  readF64(): number {
+    this.need(8);
+    const v = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
+    return v;
+  }
+
   readU64(): bigint {
     this.need(8);
     const v = this.view.getBigUint64(this.pos, true);
@@ -458,6 +465,22 @@ export function decodeControlMessage(bytes: Uint8Array): ControlMessage {
       const reqId = r.readU32();
       if (r.remaining !== 0) throw new WireDecodeError("Trailing bytes in CAP_CANCEL");
       return { type: ControlMsgType.CAP_CANCEL, reqId };
+    }
+    case ControlMsgType.SURFACE_FRAME_TICK: {
+      const nodeId = r.readU32();
+      const frameSeq = r.readU32();
+      const timestampMs = r.readF64();
+      const widthDp = r.readF32();
+      const heightDp = r.readF32();
+      if (r.remaining !== 0) throw new WireDecodeError("Trailing bytes in SURFACE_FRAME_TICK");
+      return {
+        type: ControlMsgType.SURFACE_FRAME_TICK,
+        nodeId,
+        frameSeq,
+        timestampMs,
+        widthDp,
+        heightDp,
+      };
     }
     default:
       throw new WireDecodeError(`Unknown control message type: 0x${msgType.toString(16)}`);

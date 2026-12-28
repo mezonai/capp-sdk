@@ -133,10 +133,20 @@ export interface CapCancelMessage {
   reqId: number;
 }
 
+export interface SurfaceFrameTickMessage {
+  type: typeof ControlMsgType.SURFACE_FRAME_TICK;
+  nodeId: number;
+  frameSeq: number;
+  timestampMs: number;
+  widthDp: number;
+  heightDp: number;
+}
+
 export type ControlMessage =
   | UiEventMessage
   | HostUpdateMessage
   | AckCommitMessage
+  | SurfaceFrameTickMessage
   | CapCallMessage
   | CapResultMessage
   | CapStreamChunkMessage
@@ -193,6 +203,12 @@ export class ByteWriter {
     this.ensure(4);
     this.view.setFloat32(this.len, v, true);
     this.len += 4;
+  }
+
+  writeF64(v: number): void {
+    this.ensure(8);
+    this.view.setFloat64(this.len, v, true);
+    this.len += 8;
   }
 
   writeU64(v: bigint): void {
@@ -397,7 +413,7 @@ export function encodeControlMessage(msg: {
   eventSeq: number;
   userGestureToken: bigint;
   fields: TlvEntry[];
-} | HostUpdateMessage | AckCommitMessage | CapCallMessage | CapResultMessage | CapStreamChunkMessage | CapCancelMessage): Uint8Array {
+} | HostUpdateMessage | AckCommitMessage | SurfaceFrameTickMessage | CapCallMessage | CapResultMessage | CapStreamChunkMessage | CapCancelMessage): Uint8Array {
   const w = new ByteWriter(128);
   w.writeU32(CONTROL_MAGIC);
   w.writeU8(msg.type);
@@ -464,6 +480,13 @@ export function encodeControlMessage(msg: {
     }
     case ControlMsgType.CAP_CANCEL:
       w.writeU32(msg.reqId);
+      break;
+    case ControlMsgType.SURFACE_FRAME_TICK:
+      w.writeU32(msg.nodeId);
+      w.writeU32(msg.frameSeq);
+      w.writeF64(msg.timestampMs);
+      w.writeF32(msg.widthDp);
+      w.writeF32(msg.heightDp);
       break;
   }
 

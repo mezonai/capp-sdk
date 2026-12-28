@@ -21,6 +21,15 @@ export interface ManifestIntegrity {
   wasm_compute: string | null;
 }
 
+export type WebViewPresentation = "stage" | "modal";
+
+export interface ManifestWebView {
+  presentation: WebViewPresentation;
+  webgl?: boolean;
+  webgpu?: boolean;
+  preferred_aspect_ratio?: string;
+}
+
 export interface CappManifest {
   id: string;
   version: string;
@@ -33,6 +42,7 @@ export interface CappManifest {
   capabilities: ManifestCapabilities;
   assets?: ManifestAssets;
   integrity?: ManifestIntegrity;
+  webview?: ManifestWebView;
 }
 
 export interface TierCeilings {
@@ -216,6 +226,34 @@ export function validateManifest(input: unknown): CappManifest {
     };
   }
 
+  let webview: ManifestWebView | undefined;
+  if (m.webview !== undefined) {
+    if (!m.webview || typeof m.webview !== "object") {
+      throw new ManifestValidationError("webview must be an object");
+    }
+    const w = m.webview as Record<string, unknown>;
+    if (w.presentation !== "stage" && w.presentation !== "modal") {
+      throw new ManifestValidationError(
+        `webview.presentation must be 'stage' or 'modal' (inline placement is forbidden): ${String(w.presentation)}`
+      );
+    }
+    if (w.webgl !== undefined && typeof w.webgl !== "boolean") {
+      throw new ManifestValidationError("webview.webgl must be boolean");
+    }
+    if (w.webgpu !== undefined && typeof w.webgpu !== "boolean") {
+      throw new ManifestValidationError("webview.webgpu must be boolean");
+    }
+    if (w.preferred_aspect_ratio !== undefined && typeof w.preferred_aspect_ratio !== "string") {
+      throw new ManifestValidationError("webview.preferred_aspect_ratio must be string");
+    }
+    webview = {
+      presentation: w.presentation,
+      webgl: w.webgl,
+      webgpu: w.webgpu,
+      preferred_aspect_ratio: w.preferred_aspect_ratio,
+    };
+  }
+
   return {
     id: m.id,
     version: m.version,
@@ -236,6 +274,7 @@ export function validateManifest(input: unknown): CappManifest {
     },
     assets,
     integrity,
+    webview,
   };
 }
 

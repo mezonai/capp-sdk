@@ -4,11 +4,15 @@ import { RetainedReconciler } from "./reconciler.js";
 import type { VNode } from "./jsx-runtime.js";
 import type {
   AppContext,
+  AudioMeterSample,
   Capabilities,
+  ComputeCapability,
   HostInfo,
   HostPlatform,
+  MediaPickResult,
   NetRequestInit,
   NetResponse,
+  PurchaseReceipt,
   ScopedChannel,
   ScopedUser,
 } from "./types.js";
@@ -33,7 +37,43 @@ export interface MountedCapp {
   dispose: () => void;
 }
 
-function createCapabilities(runtime: CappRuntime): Capabilities {
+const B64_ALPHA = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function encodeBase64(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i]!;
+    const has1 = i + 1 < bytes.length;
+    const has2 = i + 2 < bytes.length;
+    const b1 = has1 ? bytes[i + 1]! : 0;
+    const b2 = has2 ? bytes[i + 2]! : 0;
+    const trip = (b0 << 16) | (b1 << 8) | b2;
+    out += B64_ALPHA[(trip >> 18) & 63]!;
+    out += B64_ALPHA[(trip >> 12) & 63]!;
+    out += has1 ? B64_ALPHA[(trip >> 6) & 63]! : "=";
+    out += has2 ? B64_ALPHA[trip & 63]! : "=";
+  }
+  return out;
+}
+
+function decodeBase64(b64: string): Uint8Array {
+  const clean = b64.replace(/=+$/, "");
+  const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
+  let j = 0;
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = B64_ALPHA.indexOf(clean[i]!);
+    const c1 = B64_ALPHA.indexOf(clean[i + 1]!);
+    const c2 = i + 2 < clean.length ? B64_ALPHA.indexOf(clean[i + 2]!) : 0;
+    const c3 = i + 3 < clean.length ? B64_ALPHA.indexOf(clean[i + 3]!) : 0;
+    const trip = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
+    out[j++] = (trip >> 16) & 0xff;
+    if (i + 2 < clean.length) out[j++] = (trip >> 8) & 0xff;
+    if (i + 3 < clean.length) out[j++] = trip & 0xff;
+  }
+  return out.subarray(0, j);
+}
+
+function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>): Capabilities {
   return {
     kv: {
       get: (key) => runtime.callCapability<string | null>(CapId.KV, 1, { key }),
@@ -56,6 +96,39 @@ function createCapabilities(runtime: CappRuntime): Capabilities {
       replyInteraction: (payload, options) =>
         runtime.callCapability<void>(CapId.CHAT, 3, { payload }, options.gestureToken),
       openDeepLink: (target) => runtime.callCapability<void>(CapId.CHAT, 4, { target }),
+    },
+    media: {
+      isAudioMeterEnabled: () => features.has("sfu_audio_meter"),
+      subscribeAudioMeter: (onSample) => {
+        const sub = runtime.subscribeStream(CapId.MEDIA, 1, {}, (chunk) => {
+          try {
+            onSample(JSON.parse(chunk) as AudioMeterSample);
+          } catch {
+            // Ignore malformed stream sample
+          }
+        });
+        return () => sub.cancel();
+      },
+      pickMedia: (options, opts) =>
+        runtime.callCapability<MediaPickResult>(CapId.MEDIA, 2, options, opts.gestureToken),
+    },
+    payments: {
+      isAvailable: () => features.has("payments"),
+      requestPurchase: (req, opts) =>
+        runtime.callCapability<PurchaseReceipt>(CapId.PAYMENTS, 2, req, opts.gestureToken),
+    },
+  };
+}
+
+function createComputeCapability(runtime: CappRuntime, features: ReadonlySet<string>): ComputeCapability {
+  return {
+    isAvailable: () => features.has("wasm_compute"),
+    invoke: async (fnName: string, input: Uint8Array): Promise<Uint8Array> => {
+      const res = await runtime.callCapability<{ outputBase64: string }>(CapId.COMPUTE, 1, {
+        fnName,
+        inputBase64: encodeBase64(input),
+      });
+      return decodeBase64(res.outputBase64);
     },
   };
 }
@@ -83,7 +156,8 @@ function toHostInfo(
 export function mountApp(app: AppDefinition, config: HostMountConfig): MountedCapp {
   const runtime = new CappRuntime(config.bridge, config.initialHost);
   const features = new Set(config.supportedFeatures ?? []);
-  const caps = createCapabilities(runtime);
+  const caps = createCapabilities(runtime, features);
+  const compute = createComputeCapability(runtime, features);
 
   let hostInfo = toHostInfo(runtime.host, config.platform, config.hostVersion, features);
 
@@ -95,6 +169,7 @@ export function mountApp(app: AppDefinition, config: HostMountConfig): MountedCa
       return hostInfo;
     },
     caps,
+    compute,
     log: {
       debug: (m, meta) => runtime.log("debug", m, meta),
       info: (m, meta) => runtime.log("info", m, meta),

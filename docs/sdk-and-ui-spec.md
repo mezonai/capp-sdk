@@ -120,7 +120,7 @@ export default defineApp({
 
         {ctx.host.supports("surface2d") && (
           <text
-            value="2D analytics surface available (Phase 2)"
+            value="2D analytics surface available"
             variant="caption"
             tone="muted"
           />
@@ -156,8 +156,8 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 ### Capability Modules (`ctx.caps`)
 
 #### `ctx.caps.kv` (Namespaced Local Storage)
-- **Phase 1 Scope (`local`):** Device-local, encrypted SQLite/LMDB storage (backed by Keychain/Keystore/OS keyring wrapping key) scoped strictly to `(app_id, user_id)`.
-- **Explicit Clarification:** `ctx.caps.kv` in Phase 1 is **device-local**, not cloud-synced across devices or shared across channel members. Apps requiring multi-user shared channel state or cross-device sync use their own backend authenticated via `ctx.caps.auth` + `ctx.caps.net`.
+- **Device-Local Encrypted Storage:** Persistent, encrypted SQLite/IndexedDB storage (backed by Keychain/Keystore/OS keyring wrapping key) scoped strictly to `(app_id, user_id)`.
+- **Scope Clarification:** `ctx.caps.kv` is **device-local**, not cloud-synced across devices or shared across channel members. Apps requiring multi-user shared channel state or cross-device sync use their own backend authenticated via `ctx.caps.auth` + `ctx.caps.net`.
 - **API:** `get(key)`, `set(key, value)`, `delete(key)`, `listKeys(prefix?)`, `usageBytes()`. Enforces `kv_local_quota_mb` capped by the host tier ceiling.
 
 #### `ctx.caps.auth` (Signed Identity Tokens)
@@ -178,15 +178,16 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 - Exposes `canPostCard()`, `postCard(card, { gestureToken })`, `replyInteraction(payload)`, and `openDeepLink(target)` (restricted to Mezon-internal allowlisted routes).
 - **User-Gesture Gating:** `postCard` requires a fresh, single-use `user_gesture_token` issued by the host inside `UI_EVENT` from a genuine user tap/click (`< 5 seconds` TTL). Calls from `onMount`, timers, or background events are rejected by the host, preventing unsolicited channel spam.
 
-#### `ctx.caps.media` & `ctx.caps.payments` (Phase 2 / Phase 3)
-- **`ctx.caps.media` (Phase 2):** Read-only opt-in signals such as `sfu_audio_meter` (normalized RMS levels for voice channels) and host-mediated media picker with explicit user consent sheet.
-- **`ctx.caps.payments` (Phase 3):** Must always render a native host confirmation sheet. **App Store / Play Store Compliance:** Digital goods and in-app unlocks on iOS and Android **must** route through Apple StoreKit In-App Purchase and Google Play Billing respectively; external checkout flows are forbidden for digital goods on mobile platforms.
+#### `ctx.caps.media`, `ctx.caps.payments` & `ctx.compute`
+- **`ctx.caps.media`:** Exposes `subscribeAudioMeter(onSample)` for opt-in voice RMS levels (`sfu_audio_meter` manifest capability) over `CAP_STREAM_CHUNK` / `CAP_CANCEL`, plus user-gesture-gated `pickMedia(options, { gestureToken })`.
+- **`ctx.caps.payments`:** Enforces `capabilities.payments`, valid single-use `user_gesture_token`, idempotency keys, and an explicit host confirmation sheet. **App Store / Play Store Compliance:** Digital goods and subscriptions on **iOS** and **Android** must route through `apple_iap` (StoreKit) and `google_play_billing` respectively; external checkout flows are rejected for digital goods on mobile platforms.
+- **`ctx.compute`:** Invokes exported functions from `integrity.wasm_compute` (`invoke(fnName, Uint8Array)`) via the narrow typed-array ABI with zero ambient imports and bounded fuel/timeout limits.
 
 ---
 
 ## 4. UI Primitives, Input, Scrolling & Assets
 
-### v1 Retained Primitives (15 Core + Phase 2 `surface2d`)
+### Retained UI Primitives (16 Core Primitives)
 
 | Category | Primitives | Key Capabilities |
 | :--- | :--- | :--- |
@@ -195,7 +196,7 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 | **Content** | `text`, `richText`, `image`, `icon` | Semantic typography, inline spans/links, `asset://` or proxied images, host vector icons. |
 | **Controls** | `button`, `input`, `switch` | Accessible buttons, host-owned IME-safe `input`, boolean toggle. |
 | **Overlays** | `modal`, `popover` | Host-managed portal overlays with Esc/back-button handling and focus trapping. |
-| **Phase 2** | `surface2d` | Fixed/fill viewport bound to the side-channel 2D draw-command binary ring. |
+| **2D Graphics** | `surface2d` | Retained/immediate 2D vector & sprite canvas bound to the `MZ2D` binary ring (`surfaceRef`, `onFrame`). |
 
 ### Host-Owned `input` Specification (Fixing IME and Bridge Lag)
 Driving a controlled text input across an asynchronous worker bridge causes dropped characters, cursor jumps, and broken IME composition—especially critical for **Vietnamese Telex/VNI** (`aa -> â`, `ow -> ơ`) and **CJK** composition.
