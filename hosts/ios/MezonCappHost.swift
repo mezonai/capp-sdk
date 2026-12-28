@@ -28,6 +28,17 @@ public struct MezonNodeSnapshot: Decodable {
     public let rect: MezonLayoutRect
     public let text: String
     public let children: [UInt32]
+    public let label: String?
+    public let placeholder: String?
+    public let disabled: Bool
+    public let checked: Bool
+    public let open: Bool
+    public let surface_token: UInt16?
+    public let tone_token: UInt16?
+    public let radius_dp: CGFloat?
+    public let variant: String?
+    public let src: String?
+    public let icon_name: String?
 }
 
 public struct MezonLayoutRect: Decodable {
@@ -159,7 +170,7 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         case .toggleSwitch:
             let sw = UISwitch()
             sw.tag = Int(node.node_id)
-            sw.addTarget(self, action: #selector(handleButtonTap(_:)), for: .valueChanged)
+            sw.addTarget(self, action: #selector(handleSwitchChanged(_:)), for: .valueChanged)
             return sw
         case .modal, .popover:
             let card = UIView()
@@ -172,7 +183,15 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
     private func updateNativeView(_ v: UIView, snapshot: MezonNodeSnapshot) {
         if let lbl = v as? UILabel {
             lbl.text = snapshot.text
+        } else if let btn = v as? UIButton {
+            btn.setTitle(snapshot.label ?? snapshot.text, for: .normal)
+            btn.isEnabled = !snapshot.disabled
+        } else if let sw = v as? UISwitch {
+            sw.isOn = snapshot.checked
+            sw.isEnabled = !snapshot.disabled
         } else if let tf = v as? UITextField {
+            tf.placeholder = snapshot.placeholder
+            tf.isEnabled = !snapshot.disabled
             // Host-owned input: never overwrite while IME markedTextRange is active.
             if tf.markedTextRange == nil && tf.text != snapshot.text && !tf.isFirstResponder {
                 tf.text = snapshot.text
@@ -183,6 +202,12 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
     @objc private func handleButtonTap(_ sender: UIControl) {
         guard let h = hostHandle else { return }
         _ = mza_host_dispatch_press(h, UInt32(sender.tag))
+        syncFromSnapshot()
+    }
+
+    @objc private func handleSwitchChanged(_ sender: UISwitch) {
+        guard let h = hostHandle else { return }
+        _ = mza_host_dispatch_switch(h, UInt32(sender.tag), sender.isOn ? 1 : 0)
         syncFromSnapshot()
     }
 

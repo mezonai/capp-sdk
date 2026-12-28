@@ -55,6 +55,7 @@ pub struct CappHost {
     pub auth_public_key_hex: String,
     pub posted_cards: Vec<Value>,
     pub applied_commits: Vec<Vec<u8>>,
+    mza_bytes: Vec<u8>,
     event_seq: u32,
 }
 
@@ -132,6 +133,7 @@ impl CappHost {
             auth_public_key_hex: auth_pub,
             posted_cards: Vec::new(),
             applied_commits: Vec::new(),
+            mza_bytes: mza_bytes.to_vec(),
             event_seq: 1,
         };
         host.pump_outbound()?;
@@ -339,6 +341,136 @@ impl CappHost {
             }
         }
         Ok(next_rev)
+    }
+
+    pub fn read_asset(&self, asset_path: &str) -> Result<Vec<u8>, HostError> {
+        let reader = open_mza(&self.mza_bytes, OpenMzaOptions::default())?;
+        Ok(reader.read_file(asset_path)?)
+    }
+
+    pub fn dispatch_switch_change(&mut self, node_id: u32, checked: bool) -> Result<(), HostError> {
+        let handler_id = self
+            .view_model
+            .tree
+            .get_node(node_id)
+            .and_then(|n| n.handlers.get(&event_kind::CHANGE).copied())
+            .ok_or_else(|| {
+                HostValidationError::Validation(format!("No CHANGE handler on node {node_id}"))
+            })?;
+        let token = self.chat.mint_token();
+        let seq = self.event_seq;
+        self.event_seq += 1;
+        let msg = encode_control_message(&ControlMessage::UiEvent {
+            handler_id,
+            node_id,
+            event_kind: event_kind::CHANGE,
+            event_seq: seq,
+            user_gesture_token: token,
+            fields: vec![DecodedTlv {
+                prop_id: event_field_id::CHECKED,
+                type_tag: type_tag::BOOL,
+                raw_bytes: vec![],
+                value: TlvValue::Bool(checked),
+            }],
+        });
+        self.sandbox.receive_host_message(&msg)?;
+        self.pump_outbound()?;
+        Ok(())
+    }
+
+    pub fn dispatch_submit(&mut self, node_id: u32) -> Result<(), HostError> {
+        let handler_id = self
+            .view_model
+            .tree
+            .get_node(node_id)
+            .and_then(|n| n.handlers.get(&event_kind::SUBMIT).copied())
+            .ok_or_else(|| {
+                HostValidationError::Validation(format!("No SUBMIT handler on node {node_id}"))
+            })?;
+        let token = self.chat.mint_token();
+        let seq = self.event_seq;
+        self.event_seq += 1;
+        let msg = encode_control_message(&ControlMessage::UiEvent {
+            handler_id,
+            node_id,
+            event_kind: event_kind::SUBMIT,
+            event_seq: seq,
+            user_gesture_token: token,
+            fields: vec![],
+        });
+        self.sandbox.receive_host_message(&msg)?;
+        self.pump_outbound()?;
+        Ok(())
+    }
+
+    pub fn dispatch_visible_range(
+        &mut self,
+        node_id: u32,
+        start_index: i32,
+        end_index: i32,
+    ) -> Result<(), HostError> {
+        let Some(handler_id) = self
+            .view_model
+            .tree
+            .get_node(node_id)
+            .and_then(|n| n.handlers.get(&event_kind::VISIBLE_RANGE_CHANGE).copied())
+        else {
+            return Ok(());
+        };
+        let seq = self.event_seq;
+        self.event_seq += 1;
+        let msg = encode_control_message(&ControlMessage::UiEvent {
+            handler_id,
+            node_id,
+            event_kind: event_kind::VISIBLE_RANGE_CHANGE,
+            event_seq: seq,
+            user_gesture_token: 0,
+            fields: vec![
+                DecodedTlv {
+                    prop_id: event_field_id::START_INDEX,
+                    type_tag: type_tag::I32,
+                    raw_bytes: vec![],
+                    value: TlvValue::I32(start_index),
+                },
+                DecodedTlv {
+                    prop_id: event_field_id::END_INDEX,
+                    type_tag: type_tag::I32,
+                    raw_bytes: vec![],
+                    value: TlvValue::I32(end_index),
+                },
+            ],
+        });
+        self.sandbox.receive_host_message(&msg)?;
+        self.pump_outbound()?;
+        Ok(())
+    }
+
+    pub fn dispatch_dismiss(&mut self, node_id: u32) -> Result<(), HostError> {
+        let handler_id = self
+            .view_model
+            .tree
+            .get_node(node_id)
+            .and_then(|n| n.handlers.get(&event_kind::DISMISS).copied())
+            .ok_or_else(|| {
+                HostValidationError::Validation(format!("No DISMISS handler on node {node_id}"))
+            })?;
+        let seq = self.event_seq;
+        self.event_seq += 1;
+        let msg = encode_control_message(&ControlMessage::UiEvent {
+            handler_id,
+            node_id,
+            event_kind: event_kind::DISMISS,
+            event_seq: seq,
+            user_gesture_token: 0,
+            fields: vec![],
+        });
+        self.sandbox.receive_host_message(&msg)?;
+        self.pump_outbound()?;
+        Ok(())
+    }
+
+    pub fn take_posted_cards(&mut self) -> Vec<Value> {
+        std::mem::take(&mut self.posted_cards)
     }
 
     pub fn update_env(

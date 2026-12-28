@@ -1,0 +1,380 @@
+import {
+  CapId,
+  CapStatus,
+  ControlMsgType,
+  decodeControlMessage,
+  encodeControlMessage,
+} from "@mezon/capp-wire";
+import type { CappManifest, MzaReader } from "@mezon/capp-bundle";
+import { ShadowDomRenderer, type ShadowRendererOptions } from "./shadow-renderer.js";
+import {
+  SANDBOX_CSP,
+  SANDBOX_IFRAME_ATTRS,
+  SandboxWatchdog,
+  buildSandboxIframeHtml,
+} from "./sandbox-iframe.js";
+import { SHADOW_STYLESHEET } from "./tokens.js";
+
+export {
+  ShadowDomRenderer,
+  SHADOW_STYLESHEET,
+  SANDBOX_CSP,
+  SANDBOX_IFRAME_ATTRS,
+  SandboxWatchdog,
+  buildSandboxIframeHtml,
+};
+export type { ShadowRendererOptions };
+
+export const MZA_MAGIC = 0x31415a4d; // "MZA1"
+export const MZA_TRAILER_MAGIC = 0x53415a4d; // "MZAS"
+export const MZA_HEADER_SIZE = 24;
+export const MZA_TRAILER_SIZE = 196;
+
+export interface BrowserMzaEntry {
+  path: string;
+  chunkOffset: number;
+  compressedSize: number;
+  uncompressedSize: number;
+  codec: number;
+  sha256Hex: string;
+}
+
+export interface BrowserMzaBundle {
+  manifest: CappManifest;
+  entries: BrowserMzaEntry[];
+  tocEndOffset: number;
+  signedDigestHex: string;
+  hasFile(path: string): boolean;
+  readFile(path: string): Uint8Array;
+  readText(path: string): string;
+}
+
+export function isCappBundleUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  if (/^capp:\/\//i.test(trimmed)) return true;
+  try {
+    const normalized = trimmed.replace(/^capp:\/\//i, "https://");
+    const u = new URL(normalized, "https://placeholder.local");
+    if (u.pathname.toLowerCase().endsWith(".mza")) return true;
+    const uiMode = u.searchParams.get("ui_mode")?.toLowerCase();
+    const format = u.searchParams.get("format")?.toLowerCase();
+    return uiMode === "retained" || format === "mza";
+  } catch {
+    return trimmed.toLowerCase().endsWith(".mza");
+  }
+}
+
+export function resolveCappFetchUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  return /^capp:\/\//i.test(trimmed) ? `https://${trimmed.slice("capp://".length)}` : trimmed;
+}
+
+export function canonicalizeBrowserPath(rawPath: string): string {
+  if (!rawPath || rawPath.includes("\0") || rawPath.startsWith("/") || rawPath.includes("\\") || rawPath.includes("//")) {
+    throw new Error(`Illegal bundle path: ${rawPath}`);
+  }
+  const parts = rawPath.split("/");
+  for (const p of parts) {
+    if (!p || p === "." || p === "..") {
+      throw new Error(`Illegal path segment '${p}' in ${rawPath}`);
+    }
+  }
+  return parts.join("/");
+}
+
+function toHex(bytes: Uint8Array): string {
+  let out = "";
+  for (let i = 0; i < bytes.byteLength; i++) {
+    out += bytes[i]!.toString(16).padStart(2, "0");
+  }
+  return out;
+}
+
+export async function verifyMzaDigestBrowser(bytes: Uint8Array): Promise<boolean> {
+  if (bytes.byteLength < MZA_HEADER_SIZE + MZA_TRAILER_SIZE) return false;
+  const parsed = parseMzaStructureBrowser(bytes);
+  const hashBuf = await globalThis.crypto.subtle.digest(
+    "SHA-256",
+    new Uint8Array(bytes.subarray(0, parsed.tocEndOffset))
+  );
+  const actualHex = toHex(new Uint8Array(hashBuf));
+  return actualHex === parsed.signedDigestHex;
+}
+
+function parseMzaStructureBrowser(bytes: Uint8Array) {
+  if (bytes.byteLength < MZA_HEADER_SIZE + MZA_TRAILER_SIZE) {
+    throw new Error("MZA archive too short");
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(0, true) !== MZA_MAGIC) {
+    throw new Error("Invalid MZA1 magic");
+  }
+  if (view.getUint16(4, true) !== 1) {
+    throw new Error("Unsupported MZA version");
+  }
+  const manifestOffset = Number(view.getBigUint64(8, true));
+  const tocOffset = Number(view.getBigUint64(16, true));
+  const trailerOffset = bytes.byteLength - MZA_TRAILER_SIZE;
+  if (manifestOffset !== MZA_HEADER_SIZE || tocOffset <= manifestOffset + 4 || tocOffset > trailerOffset) {
+    throw new Error("Corrupt MZA header offsets");
+  }
+  const manifestLen = view.getUint32(manifestOffset, true);
+  if (manifestOffset + 4 + manifestLen !== tocOffset) {
+    throw new Error("Manifest length mismatch");
+  }
+  if (view.getUint32(trailerOffset, true) !== MZA_TRAILER_MAGIC) {
+    throw new Error("Missing MZAS signature trailer");
+  }
+
+  let pos = tocOffset;
+  const entryCount = view.getUint32(pos, true);
+  pos += 4;
+  const dec = new TextDecoder("utf-8", { fatal: true });
+  const entries: BrowserMzaEntry[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < entryCount; i++) {
+    const plen = view.getUint16(pos, true);
+    pos += 2;
+    const rawPath = dec.decode(bytes.subarray(pos, pos + plen));
+    pos += plen;
+    const path = canonicalizeBrowserPath(rawPath);
+    if (seen.has(path)) throw new Error(`Duplicate TOC path: ${path}`);
+    seen.add(path);
+    const chunkOffset = Number(view.getBigUint64(pos, true));
+    pos += 8;
+    const compressedSize = view.getUint32(pos, true);
+    pos += 4;
+    const uncompressedSize = view.getUint32(pos, true);
+    pos += 4;
+    const codec = bytes[pos]!;
+    pos += 1;
+    const sha256Hex = toHex(bytes.subarray(pos, pos + 32));
+    pos += 32;
+    entries.push({ path, chunkOffset, compressedSize, uncompressedSize, codec, sha256Hex });
+  }
+  const tocEndOffset = pos;
+  for (const e of entries) {
+    if (e.chunkOffset < tocEndOffset || e.chunkOffset + e.compressedSize > trailerOffset) {
+      throw new Error(`Chunk out of bounds for '${e.path}'`);
+    }
+    if (e.uncompressedSize > 4 * 1024 * 1024) {
+      throw new Error(`Asset '${e.path}' exceeds 4 MB limit`);
+    }
+  }
+  const manifest = JSON.parse(dec.decode(bytes.subarray(manifestOffset + 4, tocOffset))) as CappManifest;
+  const signedDigestHex = toHex(bytes.subarray(trailerOffset + 164, trailerOffset + 196));
+  return { manifest, entries, tocEndOffset, signedDigestHex };
+}
+
+export function parseMzaBrowser(
+  bytes: Uint8Array,
+  zstdDecompress?: (compressed: Uint8Array, maxBytes: number) => Uint8Array
+): BrowserMzaBundle {
+  const parsed = parseMzaStructureBrowser(bytes);
+  const byPath = new Map(parsed.entries.map((e) => [e.path, e]));
+
+  const readFile = (rawPath: string): Uint8Array => {
+    const path = canonicalizeBrowserPath(rawPath);
+    const entry = byPath.get(path);
+    if (!entry) throw new Error(`Missing bundle entry: ${path}`);
+    const slice = bytes.subarray(entry.chunkOffset, entry.chunkOffset + entry.compressedSize);
+    if (entry.codec === 0) {
+      if (slice.byteLength !== entry.uncompressedSize) {
+        throw new Error(`Size mismatch for ${path}`);
+      }
+      return new Uint8Array(slice);
+    }
+    if (!zstdDecompress) {
+      throw new Error(`Compressed entry '${path}' requires a Zstd decompressor in browser runtime`);
+    }
+    const out = zstdDecompress(slice, entry.uncompressedSize);
+    if (out.byteLength !== entry.uncompressedSize) {
+      throw new Error(`Zip-bomb / size mismatch for ${path}`);
+    }
+    return out;
+  };
+
+  return {
+    manifest: parsed.manifest,
+    entries: parsed.entries,
+    tocEndOffset: parsed.tocEndOffset,
+    signedDigestHex: parsed.signedDigestHex,
+    hasFile: (p: string) => byPath.has(canonicalizeBrowserPath(p)),
+    readFile,
+    readText: (p: string) => new TextDecoder("utf-8", { fatal: true }).decode(readFile(p)),
+  };
+}
+
+export interface BrowserCapabilityDelegates {
+  getAuthToken?: (audience: string) => Promise<string>;
+  netFetch?: (url: string, init: Record<string, unknown>) => Promise<{ status: number; headers: Record<string, string>; body: string }>;
+  postChatCard?: (card: Record<string, unknown>, gestureToken: string) => Promise<void>;
+  onLog?: (entry: Record<string, unknown>) => void;
+}
+
+export class BrowserCappHost {
+  public readonly renderer: ShadowDomRenderer;
+  private readonly kvMap = new Map<string, string>();
+  private kvBytes = 0;
+  private readonly kvQuotaBytes: number;
+  private readonly gestures = new Map<bigint, number>();
+
+  constructor(
+    container: HTMLElement,
+    private readonly manifest: CappManifest,
+    private readonly sendToSandbox: (bytes: Uint8Array) => void,
+    private readonly delegates: BrowserCapabilityDelegates = {},
+    bundleReader?: MzaReader
+  ) {
+    const tierMaxMb = manifest.requested_tier === "elevated" ? 32 : 16;
+    const clampedMb = Math.min(manifest.capabilities.kv_local_quota_mb, tierMaxMb);
+    this.kvQuotaBytes = Math.max(0, Math.floor(clampedMb * 1024 * 1024));
+
+    this.renderer = new ShadowDomRenderer(container, {
+      sendControlMessage: (b) => this.sendToSandbox(b),
+      mintGestureToken: () => {
+        const tok = BigInt(Math.floor(Math.random() * 0x7fffffff) + 1);
+        this.gestures.set(tok, Date.now());
+        return tok;
+      },
+      bundleReader,
+      imageProxyAllowlist: manifest.capabilities.image_proxy_allowlist,
+    });
+  }
+
+  applyCommit(bytes: Uint8Array): void {
+    this.renderer.applyCommit(bytes);
+  }
+
+  async handleCapCallBytes(bytes: Uint8Array): Promise<void> {
+    const msg = decodeControlMessage(bytes);
+    if (msg.type !== ControlMsgType.CAP_CALL) return;
+
+    let payload: Record<string, unknown> = {};
+    try {
+      payload = msg.payload ? (JSON.parse(msg.payload) as Record<string, unknown>) : {};
+    } catch {
+      this.sendToSandbox(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_RESULT,
+          reqId: msg.reqId,
+          status: CapStatus.INVALID_ARGS,
+          payload: JSON.stringify({ error: "Invalid JSON payload" }),
+        })
+      );
+      return;
+    }
+
+    try {
+      let result: unknown = null;
+      switch (msg.capId) {
+        case CapId.KV: {
+          const key = String(payload.key ?? "");
+          if (msg.methodId === 1) result = this.kvMap.get(key) ?? null;
+          else if (msg.methodId === 2) {
+            const val = String(payload.value ?? "");
+            const prevLen = this.kvMap.get(key)?.length ?? 0;
+            const nextBytes = this.kvBytes - prevLen + val.length;
+            if (nextBytes > this.kvQuotaBytes) {
+              throw Object.assign(new Error("KV quota exceeded"), { statusCode: CapStatus.QUOTA_EXCEEDED });
+            }
+            this.kvMap.set(key, val);
+            this.kvBytes = nextBytes;
+            result = true;
+          } else if (msg.methodId === 3) {
+            const prevLen = this.kvMap.get(key)?.length ?? 0;
+            if (this.kvMap.delete(key)) this.kvBytes -= prevLen;
+            result = true;
+          } else if (msg.methodId === 4) {
+            const prefix = typeof payload.prefix === "string" ? payload.prefix : undefined;
+            result = Array.from(this.kvMap.keys()).filter((k) => !prefix || k.startsWith(prefix));
+          } else if (msg.methodId === 5) {
+            result = this.kvBytes;
+          }
+          break;
+        }
+        case CapId.AUTH: {
+          const aud = String(payload.audience ?? "");
+          if (!this.manifest.capabilities.auth_audiences.includes(aud)) {
+            throw Object.assign(new Error(`Audience not allowlisted: ${aud}`), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (!this.delegates.getAuthToken) {
+            throw Object.assign(new Error("Auth delegate unavailable"), {
+              statusCode: CapStatus.HOST_ERROR,
+            });
+          }
+          result = await this.delegates.getAuthToken(aud);
+          break;
+        }
+        case CapId.NET: {
+          const rawUrl = String(payload.url ?? "");
+          const u = new URL(rawUrl);
+          if (u.protocol !== "https:" || !this.manifest.capabilities.network_allowlist.includes(u.origin)) {
+            throw Object.assign(new Error(`Origin not allowlisted: ${u.origin}`), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (!this.delegates.netFetch) {
+            throw Object.assign(new Error("Network proxy delegate unavailable"), {
+              statusCode: CapStatus.HOST_ERROR,
+            });
+          }
+          result = await this.delegates.netFetch(rawUrl, (payload.init as Record<string, unknown>) ?? {});
+          break;
+        }
+        case CapId.CHAT: {
+          if (msg.methodId === 1) {
+            result = this.manifest.capabilities.chat_card_post;
+            break;
+          }
+          if (!this.manifest.capabilities.chat_card_post) {
+            throw Object.assign(new Error("chat_card_post disabled"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const issuedAt = this.gestures.get(msg.userGestureToken);
+          this.gestures.delete(msg.userGestureToken);
+          if (msg.userGestureToken === 0n || issuedAt === undefined || Date.now() - issuedAt > 5_000) {
+            throw Object.assign(new Error("Valid user_gesture_token required"), {
+              statusCode: CapStatus.GESTURE_REQUIRED,
+            });
+          }
+          await this.delegates.postChatCard?.(
+            (payload.card as Record<string, unknown>) ?? payload,
+            `0x${msg.userGestureToken.toString(16)}`
+          );
+          result = { ok: true };
+          break;
+        }
+        case CapId.LOG:
+          this.delegates.onLog?.(payload);
+          return;
+        default:
+          throw Object.assign(new Error(`Unsupported capability ${msg.capId}`), {
+            statusCode: CapStatus.PERMISSION_DENIED,
+          });
+      }
+
+      this.sendToSandbox(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_RESULT,
+          reqId: msg.reqId,
+          status: CapStatus.OK,
+          payload: JSON.stringify(result ?? null),
+        })
+      );
+    } catch (err: any) {
+      this.sendToSandbox(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_RESULT,
+          reqId: msg.reqId,
+          status: typeof err?.statusCode === "number" ? err.statusCode : CapStatus.HOST_ERROR,
+          payload: JSON.stringify({ error: String(err?.message ?? err) }),
+        })
+      );
+    }
+  }
+}

@@ -137,6 +137,146 @@ pub unsafe extern "C" fn mza_host_dispatch_press(handle: *mut MzaHostHandle, nod
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn mza_host_dispatch_switch(
+    handle: *mut MzaHostHandle,
+    node_id: u32,
+    checked: u8,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.dispatch_switch_change(node_id, checked != 0) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_dispatch_submit(handle: *mut MzaHostHandle, node_id: u32) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.dispatch_submit(node_id) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_dispatch_visible_range(
+    handle: *mut MzaHostHandle,
+    node_id: u32,
+    start_index: i32,
+    end_index: i32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.dispatch_visible_range(node_id, start_index, end_index) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_dispatch_dismiss(handle: *mut MzaHostHandle, node_id: u32) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.dispatch_dismiss(node_id) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_take_posted_cards_json(handle: *mut MzaHostHandle) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &mut *handle;
+    let Some(host) = &mut h.host else {
+        return std::ptr::null_mut();
+    };
+    let cards = host.take_posted_cards();
+    let json_str = serde_json::to_string(&cards).unwrap_or_else(|_| "[]".into());
+    CString::new(json_str).map_or(std::ptr::null_mut(), |c| c.into_raw())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_read_asset(
+    handle: *mut MzaHostHandle,
+    asset_path: *const c_char,
+    out_len: *mut usize,
+) -> *mut u8 {
+    if handle.is_null() || out_len.is_null() {
+        return std::ptr::null_mut();
+    }
+    *out_len = 0;
+    let h = &mut *handle;
+    let Ok(path_str) = cstr_to_str(asset_path) else {
+        h.set_error("Invalid asset path".into());
+        return std::ptr::null_mut();
+    };
+    let Some(host) = &h.host else {
+        h.set_error("Host not initialized".into());
+        return std::ptr::null_mut();
+    };
+    match host.read_asset(path_str) {
+        Ok(bytes) => {
+            *out_len = bytes.len();
+            let mut boxed = bytes.into_boxed_slice();
+            let ptr = boxed.as_mut_ptr();
+            std::mem::forget(boxed);
+            ptr
+        }
+        Err(e) => {
+            h.set_error(e.to_string());
+            std::ptr::null_mut()
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_bytes_free(ptr: *mut u8, len: usize) {
+    if !ptr.is_null() && len > 0 {
+        drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(ptr, len)));
+    }
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn mza_host_commit_input(
     handle: *mut MzaHostHandle,
     node_id: u32,

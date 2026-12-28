@@ -43,6 +43,10 @@ object MezonCappNativeBridge {
         trustedKeysJson: String
     ): Int
     external fun hostDispatchPress(handle: Long, nodeId: Int): Int
+    external fun hostDispatchSwitch(handle: Long, nodeId: Int, checked: Boolean): Int
+    external fun hostDispatchSubmit(handle: Long, nodeId: Int): Int
+    external fun hostDispatchVisibleRange(handle: Long, nodeId: Int, startIndex: Int, endIndex: Int): Int
+    external fun hostDispatchDismiss(handle: Long, nodeId: Int): Int
     external fun hostCommitInput(handle: Long, nodeId: Int, text: String, imeComposing: Boolean): Int
     external fun hostUpdateEnv(
         handle: Long,
@@ -53,6 +57,8 @@ object MezonCappNativeBridge {
         locale: String
     ): Int
     external fun hostTreeSnapshotJson(handle: Long): String
+    external fun hostTakePostedCardsJson(handle: Long): String
+    external fun hostReadAsset(handle: Long, assetPath: String): ByteArray?
 }
 
 object NodeKind {
@@ -249,7 +255,9 @@ private fun RenderNode(
         NodeKind.SWITCH -> {
             Switch(
                 checked = node.checked,
-                onCheckedChange = { MezonCappNativeBridge.hostDispatchPress(hostHandle, node.id) },
+                onCheckedChange = { checked ->
+                    MezonCappNativeBridge.hostDispatchSwitch(hostHandle, node.id, checked)
+                },
                 enabled = !node.disabled,
                 modifier = mod
             )

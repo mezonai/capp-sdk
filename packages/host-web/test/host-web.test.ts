@@ -272,3 +272,48 @@ test("CapabilityBroker enforces auth JWT, SSRF/3xx redirect blocking, KV encrypt
   assert.equal(SANDBOX_IFRAME_ATTRS.sandbox, "allow-scripts");
   assert.match(buildSandboxIframeHtml("/sandbox.js"), /sandbox\.js/);
 });
+
+test("browser-pure host entry has zero node: imports, classifies capp URLs, and parses MZA1", async () => {
+  const fs = await import("node:fs");
+  const url = await import("node:url");
+  const zlib = await import("node:zlib");
+  const browserMod = await import("../src/browser.js");
+  const { packMza } = await import("@mezon/capp-bundle");
+
+  const browserDistPath = url.fileURLToPath(new URL("../src/browser.js", import.meta.url));
+  const browserDist = fs.readFileSync(browserDistPath, "utf8");
+  assert.equal(browserDist.includes("node:"), false);
+
+  assert.equal(browserMod.isCappBundleUrl("https://cdn.mezon.ai/apps/poll.mza"), true);
+  assert.equal(browserMod.isCappBundleUrl("capp://apps.mezon.ai/standup"), true);
+  assert.equal(browserMod.isCappBundleUrl("https://app.mezon.ai/run?ui_mode=retained"), true);
+  assert.equal(browserMod.isCappBundleUrl("https://games.example.com/index.html"), false);
+  assert.equal(browserMod.resolveCappFetchUrl("capp://apps.mezon.ai/standup"), "https://apps.mezon.ai/standup");
+
+  const mza = packMza(makeManifest(), [
+    { path: "dist/logic.bundle.js", data: new TextEncoder().encode("console.log('browser');") },
+  ]);
+  assert.equal(await browserMod.verifyMzaDigestBrowser(mza), true);
+  const parsed = browserMod.parseMzaBrowser(mza, (slice, max) => new Uint8Array(zlib.zstdDecompressSync(slice, { maxOutputLength: max })));
+  assert.equal(parsed.manifest.id, "ai.mezon.web-test");
+  assert.equal(parsed.readText("dist/logic.bundle.js"), "console.log('browser');");
+
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+  const hostEl = doc.createElement("div");
+  const outbound: Uint8Array[] = [];
+  const host = new browserMod.BrowserCappHost(hostEl, makeManifest(), (b) => outbound.push(b));
+  await host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 9,
+      capId: CapId.KV,
+      methodId: 2,
+      userGestureToken: 0n,
+      payload: JSON.stringify({ key: "k", value: "v" }),
+    })
+  );
+  assert.equal(outbound.length, 1);
+  const res = decodeControlMessage(outbound[0]!);
+  assert.equal(res.type, ControlMsgType.CAP_RESULT);
+});

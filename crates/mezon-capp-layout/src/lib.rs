@@ -331,7 +331,7 @@ impl TaffyLayoutEngine {
 
 pub mod gpui_adapter {
     use super::*;
-    use mezon_capp_wire::{CommitDiff, HostValidationError, WireLimits};
+    use mezon_capp_wire::{event_kind, CommitDiff, HostValidationError, WireLimits};
 
     #[derive(Debug, Clone, Serialize)]
     pub struct GpuiElementDescriptor {
@@ -340,6 +340,25 @@ pub mod gpui_adapter {
         pub rect: LayoutRect,
         pub text: String,
         pub children: Vec<u32>,
+        pub label: Option<String>,
+        pub placeholder: Option<String>,
+        pub disabled: bool,
+        pub checked: bool,
+        pub open: bool,
+        pub surface_token: Option<u16>,
+        pub tone_token: Option<u16>,
+        pub border_token: Option<u16>,
+        pub radius_dp: Option<f32>,
+        pub variant: Option<String>,
+        pub src: Option<String>,
+        pub icon_name: Option<String>,
+        pub item_count: Option<i32>,
+        pub estimated_item_size: Option<f32>,
+        pub accessibility_label: Option<String>,
+        pub has_press_handler: bool,
+        pub has_change_handler: bool,
+        pub has_submit_handler: bool,
+        pub has_dismiss_handler: bool,
     }
 
     pub struct FocusScopeGuard {
@@ -422,12 +441,81 @@ pub mod gpui_adapter {
                 .filter_map(|id| {
                     let node = self.tree.get_node(id)?;
                     let rect = *self.rects.get(&id)?;
+                    let get_str = |pid: u16| -> Option<String> {
+                        match &node.props.get(&pid)?.value {
+                            TlvValue::StringRef { text, .. } => Some(text.clone()),
+                            _ => None,
+                        }
+                    };
+                    let get_tok = |pid: u16| -> Option<u16> {
+                        match node.props.get(&pid)?.value {
+                            TlvValue::TokenId(t) => Some(t),
+                            _ => None,
+                        }
+                    };
+                    let get_bool = |pid: u16| -> bool {
+                        matches!(
+                            node.props.get(&pid).map(|t| &t.value),
+                            Some(TlvValue::Bool(true))
+                        )
+                    };
+                    let radius_dp = node.props.get(&prop_id::RADIUS).and_then(|t| match t.value {
+                        TlvValue::F32(v) => Some(v),
+                        TlvValue::TokenId(id) => match id {
+                            token_id::RADIUS_XS | token_id::SPACE_XS => Some(2.0),
+                            token_id::RADIUS_SM | token_id::SPACE_SM => Some(4.0),
+                            token_id::RADIUS_MD | token_id::SPACE_MD => Some(8.0),
+                            token_id::RADIUS_LG | token_id::SPACE_LG => Some(12.0),
+                            token_id::RADIUS_XL | token_id::SPACE_XL => Some(16.0),
+                            _ => None,
+                        },
+                        _ => None,
+                    });
+                    let variant = node.props.get(&prop_id::VARIANT).and_then(|t| match &t.value {
+                        TlvValue::StringRef { text, .. } => Some(text.clone()),
+                        TlvValue::TokenId(id) => Some(match *id {
+                            token_id::TYPE_TITLE => "title".to_owned(),
+                            token_id::TYPE_SUBTITLE => "subtitle".to_owned(),
+                            token_id::TYPE_CAPTION => "caption".to_owned(),
+                            token_id::TYPE_MONO => "mono".to_owned(),
+                            _ => "body".to_owned(),
+                        }),
+                        _ => None,
+                    });
+                    let item_count = node.props.get(&prop_id::ITEM_COUNT).and_then(|t| match t.value {
+                        TlvValue::I32(v) => Some(v),
+                        _ => None,
+                    });
+                    let estimated_item_size = node.props.get(&prop_id::ESTIMATED_ITEM_SIZE).and_then(|t| match t.value {
+                        TlvValue::F32(v) => Some(v),
+                        _ => None,
+                    });
+
                     Some(GpuiElementDescriptor {
                         node_id: id,
                         kind: node.kind,
                         rect,
                         text: node.text.clone(),
                         children: node.children.clone(),
+                        label: get_str(prop_id::LABEL),
+                        placeholder: get_str(prop_id::PLACEHOLDER),
+                        disabled: get_bool(prop_id::DISABLED),
+                        checked: get_bool(prop_id::CHECKED),
+                        open: get_bool(prop_id::OPEN),
+                        surface_token: get_tok(prop_id::SURFACE),
+                        tone_token: get_tok(prop_id::TONE),
+                        border_token: get_tok(prop_id::BORDER),
+                        radius_dp,
+                        variant,
+                        src: get_str(prop_id::SRC),
+                        icon_name: get_str(prop_id::ICON_NAME),
+                        item_count,
+                        estimated_item_size,
+                        accessibility_label: get_str(prop_id::ACCESSIBILITY_LABEL),
+                        has_press_handler: node.handlers.contains_key(&event_kind::PRESS),
+                        has_change_handler: node.handlers.contains_key(&event_kind::CHANGE),
+                        has_submit_handler: node.handlers.contains_key(&event_kind::SUBMIT),
+                        has_dismiss_handler: node.handlers.contains_key(&event_kind::DISMISS),
                     })
                 })
                 .collect()
