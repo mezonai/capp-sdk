@@ -20,6 +20,8 @@ public enum MezonNodeKind: UInt16 {
     case toggleSwitch = 13
     case modal = 14
     case popover = 15
+    case surface2d = 16
+    case videoTile = 17
 }
 
 public struct MezonNodeSnapshot: Decodable {
@@ -39,6 +41,19 @@ public struct MezonNodeSnapshot: Decodable {
     public let variant: String?
     public let src: String?
     public let icon_name: String?
+    public let track_id: String?
+    public let video_fit: String?
+    public let video_mirror: Bool?
+    public let video_quality: String?
+}
+
+public struct MezonVideoTileBinding: Decodable {
+    public let nodeId: UInt32
+    public let trackId: String?
+    public let authorized: Bool
+    public let fit: String
+    public let mirror: Bool
+    public let quality: String
 }
 
 public struct MezonLayoutRect: Decodable {
@@ -51,8 +66,13 @@ public struct MezonLayoutRect: Decodable {
 public final class MezonCappHostViewController: UIViewController, UITextFieldDelegate {
     private var hostHandle: OpaquePointer?
     private var viewsById: [UInt32: UIView] = [:]
+    private var videoTileNodeIds: Set<UInt32> = []
     private var inputRevisions: [UInt32: UInt32] = [:]
     private let rootContainer = UIView()
+
+    /// Host callback invoked whenever a `<videoTile>` mounts, updates, or detaches.
+    /// `trackId` is non-nil only when `sfu_remote_video` is enabled and the host authorizes the track.
+    public var onBindRemoteVideoTile: ((_ container: UIView, _ trackId: String?, _ fit: String, _ mirror: Bool, _ quality: String) -> Void)?
 
     public override func viewDidLoad() {
         super.viewDidLoad()
@@ -74,13 +94,18 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         userId: String,
         displayName: String,
         channelId: String,
-        trustedKeysJson: String
+        trustedKeysJson: String?,
+        requireSignatures: Bool = true
     ) -> Bool {
+        if let existing = hostHandle {
+            mza_host_destroy(existing)
+            hostHandle = nil
+        }
         let handle = mza_host_create()
         self.hostHandle = handle
 
         let rc: Int32 = mzaData.withUnsafeBytes { rawBuf in
-            guard let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress else { return -1 }
+            let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
             return mza_host_load_bundle(
                 handle,
                 ptr,
@@ -91,10 +116,103 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
                 channelId,
                 Float(view.bounds.width),
                 Float(view.bounds.height),
-                1,
+                requireSignatures ? 1 : 0,
                 trustedKeysJson
             )
         }
+        guard rc == 0 else { return false }
+        syncFromSnapshot()
+        return true
+    }
+
+    public func lastError() -> String? {
+        guard let h = hostHandle, let errPtr = mza_host_last_error(h) else { return nil }
+        return String(cString: errPtr)
+    }
+
+    public func updateEnv(isRtl: Bool, themeTokenSet: UInt8, locale: String) -> Bool {
+        guard let h = hostHandle else { return false }
+        let rc = mza_host_update_env(
+            h,
+            Float(view.bounds.width),
+            Float(view.bounds.height),
+            isRtl ? 1 : 0,
+            themeTokenSet,
+            locale
+        )
+        guard rc == 0 else { return false }
+        syncFromSnapshot()
+        return true
+    }
+
+    public func dispatchVisibleRange(nodeId: UInt32, startIndex: Int32, endIndex: Int32) -> Bool {
+        guard let h = hostHandle else { return false }
+        let rc = mza_host_dispatch_visible_range(h, nodeId, startIndex, endIndex)
+        guard rc == 0 else { return false }
+        syncFromSnapshot()
+        return true
+    }
+
+    public func dispatchDismiss(nodeId: UInt32) -> Bool {
+        guard let h = hostHandle else { return false }
+        let rc = mza_host_dispatch_dismiss(h, nodeId)
+        guard rc == 0 else { return false }
+        syncFromSnapshot()
+        return true
+    }
+
+    public func takePostedCardsJson() -> String {
+        guard let h = hostHandle, let ptr = mza_host_take_posted_cards_json(h) else { return "[]" }
+        defer { mza_host_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func submitSurface2d(_ packet: Data) -> Bool {
+        guard let h = hostHandle else { return false }
+        let rc: Int32 = packet.withUnsafeBytes { rawBuf in
+            let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
+            return mza_host_submit_surface2d(h, ptr, packet.count)
+        }
+        return rc == 0
+    }
+
+    public func takeSurface2dJson() -> String {
+        guard let h = hostHandle, let ptr = mza_host_take_surface2d_json(h) else { return "[]" }
+        defer { mza_host_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func invokeWasm(fnName: String, input: Data) -> Data? {
+        guard let h = hostHandle else { return nil }
+        var outLen: Int = 0
+        let resPtr: UnsafeMutablePointer<UInt8>? = input.withUnsafeBytes { rawBuf in
+            let ptr = input.isEmpty ? nil : rawBuf.bindMemory(to: UInt8.self).baseAddress
+            return mza_host_invoke_wasm(h, fnName, ptr, input.count, &outLen)
+        }
+        guard let bytesPtr = resPtr else { return nil }
+        defer {
+            if outLen > 0 {
+                mza_host_bytes_free(bytesPtr, outLen)
+            }
+        }
+        return outLen > 0 ? Data(bytes: bytesPtr, count: outLen) : Data()
+    }
+
+    public func readAsset(path: String) -> Data? {
+        guard let h = hostHandle else { return nil }
+        var outLen: Int = 0
+        guard let bytesPtr = mza_host_read_asset(h, path, &outLen) else { return nil }
+        defer {
+            if outLen > 0 {
+                mza_host_bytes_free(bytesPtr, outLen)
+            }
+        }
+        return outLen > 0 ? Data(bytes: bytesPtr, count: outLen) : Data()
+    }
+
+    public func updateRemoteVideoTracks(snapshotJson: String) -> Bool {
+        guard let h = hostHandle else { return false }
+        let rc = mza_host_set_remote_video_tracks_json(h, snapshotJson)
         guard rc == 0 else { return false }
         syncFromSnapshot()
         return true
@@ -110,6 +228,18 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
             return
         }
 
+        var videoBindingsById: [UInt32: MezonVideoTileBinding] = [:]
+        if let bindPtr = mza_host_video_tile_bindings_json(h) {
+            let bindStr = String(cString: bindPtr)
+            mza_host_string_free(bindPtr)
+            if let bindData = bindStr.data(using: .utf8),
+               let bindings = try? JSONDecoder().decode([MezonVideoTileBinding].self, from: bindData) {
+                for b in bindings {
+                    videoBindingsById[b.nodeId] = b
+                }
+            }
+        }
+
         var activeIds = Set<UInt32>()
         for node in nodes {
             activeIds.insert(node.node_id)
@@ -117,14 +247,20 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
 
             let v = viewsById[node.node_id] ?? createNativeView(for: node)
             viewsById[node.node_id] = v
+            if MezonNodeKind(rawValue: node.kind) == .videoTile {
+                videoTileNodeIds.insert(node.node_id)
+            }
             v.frame = CGRect(x: node.rect.x, y: node.rect.y, width: node.rect.width, height: node.rect.height)
-            updateNativeView(v, snapshot: node)
+            updateNativeView(v, snapshot: node, videoBinding: videoBindingsById[node.node_id])
             if v.superview !== rootContainer {
                 rootContainer.addSubview(v)
             }
         }
 
         for (id, v) in viewsById where !activeIds.contains(id) {
+            if videoTileNodeIds.remove(id) != nil {
+                onBindRemoteVideoTile?(v, nil, "cover", false, "auto")
+            }
             v.removeFromSuperview()
             viewsById.removeValue(forKey: id)
             inputRevisions.removeValue(forKey: id)
@@ -177,10 +313,32 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
             card.backgroundColor = .secondarySystemBackground
             card.layer.cornerRadius = 12
             return card
+        case .surface2d:
+            let surface = UIView()
+            surface.backgroundColor = .secondarySystemBackground
+            return surface
+        case .videoTile:
+            let videoContainer = UIView()
+            videoContainer.backgroundColor = .black
+            videoContainer.clipsToBounds = true
+            return videoContainer
         }
     }
 
-    private func updateNativeView(_ v: UIView, snapshot: MezonNodeSnapshot) {
+    private func updateNativeView(
+        _ v: UIView,
+        snapshot: MezonNodeSnapshot,
+        videoBinding: MezonVideoTileBinding?
+    ) {
+        if MezonNodeKind(rawValue: snapshot.kind) == .videoTile {
+            let effectiveTrackId = (videoBinding?.authorized == true) ? videoBinding?.trackId : nil
+            let fit = videoBinding?.fit ?? snapshot.video_fit ?? "cover"
+            let mirror = videoBinding?.mirror ?? snapshot.video_mirror ?? false
+            let quality = videoBinding?.quality ?? snapshot.video_quality ?? "auto"
+            v.transform = mirror ? CGAffineTransform(scaleX: -1, y: 1) : .identity
+            onBindRemoteVideoTile?(v, effectiveTrackId, fit, mirror, quality)
+            return
+        }
         if let lbl = v as? UILabel {
             lbl.text = snapshot.text
         } else if let btn = v as? UIButton {
@@ -223,5 +381,13 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         } else {
             _ = mza_host_commit_input(h, nodeId, sender.text ?? "", 1)
         }
+    }
+
+    public func textFieldShouldReturn(_ textField: UITextField) -> Bool {
+        guard let h = hostHandle else { return true }
+        if mza_host_dispatch_submit(h, UInt32(textField.tag)) == 0 {
+            syncFromSnapshot()
+        }
+        return true
     }
 }

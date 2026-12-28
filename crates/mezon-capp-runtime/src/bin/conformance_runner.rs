@@ -4,7 +4,10 @@ use std::fs;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use mezon_capp_layout::LayoutDir;
-use mezon_capp_runtime::{HostLaunchConfig, CappHost};
+use mezon_capp_runtime::{
+    CappHost, HostLaunchConfig, RemoteVideoTrack, RemoteVideoTrackSource,
+    RemoteVideoTracksSnapshot,
+};
 use mezon_capp_wire::{node_kind, prop_id, TlvValue};
 use serde_json::{json, Value};
 
@@ -25,6 +28,84 @@ fn main() {
                 "frame_seq": frame.frame_seq,
                 "command_count": frame.commands.len(),
                 "reencoded_b64": STANDARD.encode(&reencoded),
+            })
+        );
+        return;
+    }
+
+    if args.len() == 3 && args[1] == "--verify-remote-video" {
+        let mza_bytes = fs::read(&args[2]).expect("Failed to read remote video .mza bundle");
+        let mut host = CappHost::from_mza_bytes(
+            &mza_bytes,
+            HostLaunchConfig {
+                instance_id: "conf-video-1",
+                user_id: "user-nguyen",
+                display_name: "Nguyen",
+                channel_id: "chan-call",
+                viewport_width: 480.0,
+                viewport_height: 700.0,
+                require_developer_sig: false,
+                require_registry_sig: false,
+                trusted_developer_keys: None,
+                trusted_registry_keys: None,
+                revocations: None,
+                auth_private_key_hex: None,
+                auth_public_key_hex: None,
+            },
+            None,
+            None,
+        )
+        .expect("CappHost failed to load remote video .mza");
+
+        host.set_remote_video_tracks(RemoteVideoTracksSnapshot {
+            call_active: true,
+            tracks: vec![RemoteVideoTrack {
+                track_id: "track-cam-1".into(),
+                participant_scoped_id: "peer-1".into(),
+                display_name: "Opponent".into(),
+                source: RemoteVideoTrackSource::Camera,
+                enabled: true,
+                muted: false,
+                width: Some(1280),
+                height: Some(720),
+                is_speaking: Some(false),
+            }],
+        })
+        .expect("set_remote_video_tracks active failed");
+        let bindings_active = host.active_video_tile_bindings();
+
+        host.set_remote_video_tracks(RemoteVideoTracksSnapshot {
+            call_active: true,
+            tracks: vec![RemoteVideoTrack {
+                track_id: "track-cam-1".into(),
+                participant_scoped_id: "peer-1".into(),
+                display_name: "Opponent".into(),
+                source: RemoteVideoTrackSource::Camera,
+                enabled: false,
+                muted: false,
+                width: None,
+                height: None,
+                is_speaking: None,
+            }],
+        })
+        .expect("set_remote_video_tracks disabled failed");
+        let bindings_disabled = host.active_video_tile_bindings();
+
+        let commits_b64: Vec<String> = host
+            .applied_commits
+            .iter()
+            .map(|c| STANDARD.encode(c))
+            .collect();
+
+        println!(
+            "{}",
+            json!({
+                "manifest_id": host.manifest.id,
+                "commit_seq": host.view_model.tree.commit_seq(),
+                "node_count": host.view_model.tree.node_count(),
+                "bindings_active": bindings_active,
+                "bindings_disabled": bindings_disabled,
+                "commits_b64": commits_b64,
             })
         );
         return;

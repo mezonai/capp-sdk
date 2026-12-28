@@ -169,6 +169,40 @@ test("CLI build and doctor support wasm_compute and WebView stage apps", async (
       requireRegistrySig: false,
     });
     assert.match(webviewReader.readText("dist/index.html"), /<canvas id="game">/);
+
+    // 3. Remote video doctor checks: missing sfu_remote_video capability + banned WebRTC/camera globals
+    const videoDir = path.join(tmpDir, "video-app");
+    initProject(videoDir, "ai.mezon.video-demo");
+    const initManifest = JSON.parse(fs.readFileSync(path.join(videoDir, "mezon.app.json"), "utf8"));
+    assert.equal(initManifest.capabilities.sfu_remote_video, false);
+
+    fs.writeFileSync(
+      path.join(videoDir, "src/app.tsx"),
+      `import { defineApp } from "@mezon/capp-sdk";
+export default defineApp({
+  setup() {
+    return () => <videoTile trackId="cam-1" />;
+  },
+});\n`,
+      "utf8"
+    );
+    const missingCapReport = runDoctor(videoDir);
+    assert.equal(missingCapReport.ok, false);
+    assert.ok(missingCapReport.findings.some((f) => f.code === "MISSING_SFU_REMOTE_VIDEO_CAP"));
+
+    initManifest.capabilities.sfu_remote_video = true;
+    fs.writeFileSync(path.join(videoDir, "mezon.app.json"), JSON.stringify(initManifest, null, 2));
+    assert.equal(runDoctor(videoDir).ok, true);
+
+    fs.writeFileSync(
+      path.join(videoDir, "src/webrtc-leak.ts"),
+      `export function leak() { return [new RTCPeerConnection(), navigator.mediaDevices.getUserMedia()]; }\n`,
+      "utf8"
+    );
+    const leakReport = runDoctor(videoDir);
+    assert.equal(leakReport.ok, false);
+    assert.ok(leakReport.findings.some((f) => f.code === "BANNED_GLOBAL_RTCPEERCONNECTION"));
+    assert.ok(leakReport.findings.some((f) => f.code === "BANNED_GLOBAL_GETUSERMEDIA"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

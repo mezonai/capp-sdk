@@ -13,6 +13,7 @@ import type {
   NetRequestInit,
   NetResponse,
   PurchaseReceipt,
+  RemoteVideoTracksSnapshot,
   ScopedChannel,
   ScopedUser,
 } from "./types.js";
@@ -111,6 +112,19 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
       },
       pickMedia: (options, opts) =>
         runtime.callCapability<MediaPickResult>(CapId.MEDIA, 2, options, opts.gestureToken),
+      isRemoteVideoEnabled: () => features.has("sfu_remote_video"),
+      getRemoteVideoTracks: () =>
+        runtime.callCapability<RemoteVideoTracksSnapshot>(CapId.MEDIA, 3, {}),
+      subscribeRemoteVideoTracks: (onUpdate) => {
+        const sub = runtime.subscribeStream(CapId.MEDIA, 4, {}, (chunk) => {
+          try {
+            onUpdate(JSON.parse(chunk) as RemoteVideoTracksSnapshot);
+          } catch {
+            // Ignore malformed video track snapshot
+          }
+        });
+        return () => sub.cancel();
+      },
     },
     payments: {
       isAvailable: () => features.has("payments"),

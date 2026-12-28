@@ -20,6 +20,8 @@ import {
   ThemeTokenSet,
   TokenId,
   TypeTag,
+  VideoFit,
+  VideoQuality,
   VisibilityState,
   ViewportClass,
   decodeCommit,
@@ -308,4 +310,60 @@ test("surface2d MZ2D round-trip, validation guards, and SURFACE_FRAME_TICK", () 
     assert.equal(decTick.frameSeq, 12);
     assert.equal(decTick.timestampMs, 1234.5);
   }
+});
+
+test("videoTile encode/decode, maxVideoTiles limit, atomic rollback, and slot reclamation", () => {
+  const tree = new HostTree({ ...STANDARD_LIMITS, maxVideoTiles: 2 });
+  tree.applyCommitBytes(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.COLUMN, parentId: 0, index: 0 },
+      { op: Opcode.CREATE_NODE, nodeId: 2, kind: NodeKind.VIDEO_TILE, parentId: 1, index: 0 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 2,
+        props: [
+          { propId: PropId.TRACK_ID, value: { tag: TypeTag.STRING_REF, value: "track-p1" } },
+          { propId: PropId.VIDEO_FIT, value: { tag: TypeTag.I32, value: VideoFit.CONTAIN } },
+          { propId: PropId.MIRROR, value: { tag: TypeTag.BOOL, value: true } },
+          { propId: PropId.VIDEO_QUALITY, value: { tag: TypeTag.I32, value: VideoQuality.HIGH } },
+        ],
+      },
+      { op: Opcode.CREATE_NODE, nodeId: 3, kind: NodeKind.VIDEO_TILE, parentId: 1, index: 1 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 3,
+        props: [{ propId: PropId.TRACK_ID, value: { tag: TypeTag.STRING_REF, value: "track-p2" } }],
+      },
+    ])
+  );
+
+  assert.equal(tree.getNode(2)?.kind, NodeKind.VIDEO_TILE);
+  const trackProp = tree.getNode(2)?.props.get(PropId.TRACK_ID)?.value;
+  assert.equal(trackProp?.tag, TypeTag.STRING_REF);
+  if (trackProp?.tag === TypeTag.STRING_REF) {
+    assert.equal(trackProp.text, "track-p1");
+  }
+
+  // Exceeding maxVideoTiles atomically rolls back the entire commit (node 4 text must not persist)
+  assert.throws(
+    () =>
+      tree.applyCommitBytes(
+        encodeCommit(2, 0, [
+          { op: Opcode.CREATE_NODE, nodeId: 4, kind: NodeKind.TEXT, parentId: 1, index: 2 },
+          { op: Opcode.CREATE_NODE, nodeId: 5, kind: NodeKind.VIDEO_TILE, parentId: 1, index: 3 },
+        ])
+      ),
+    HostValidationError
+  );
+  assert.equal(tree.getNode(4), undefined);
+  assert.equal(tree.getNode(5), undefined);
+
+  // Destroying an existing videoTile reclaims the slot
+  tree.applyCommitBytes(encodeCommit(2, 0, [{ op: Opcode.DESTROY_SUBTREE, nodeId: 3 }]));
+  tree.applyCommitBytes(
+    encodeCommit(3, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 6, kind: NodeKind.VIDEO_TILE, parentId: 1, index: 1 },
+    ])
+  );
+  assert.equal(tree.getNode(6)?.kind, NodeKind.VIDEO_TILE);
 });

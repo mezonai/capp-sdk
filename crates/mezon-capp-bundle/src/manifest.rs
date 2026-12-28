@@ -29,6 +29,8 @@ pub struct ManifestCapabilities {
     pub image_proxy_allowlist: Vec<String>,
     pub chat_card_post: bool,
     pub sfu_audio_meter: bool,
+    #[serde(default)]
+    pub sfu_remote_video: bool,
     pub payments: bool,
 }
 
@@ -93,6 +95,7 @@ pub struct TierCeilings {
     pub max_kv_mb: usize,
     pub max_bundle_uncompressed_mb: usize,
     pub max_asset_bytes: usize,
+    pub max_video_tiles: usize,
 }
 
 pub const STANDARD_CEILINGS: TierCeilings = TierCeilings {
@@ -104,6 +107,7 @@ pub const STANDARD_CEILINGS: TierCeilings = TierCeilings {
     max_kv_mb: 16,
     max_bundle_uncompressed_mb: 20,
     max_asset_bytes: 4 * 1024 * 1024,
+    max_video_tiles: 4,
 };
 
 pub const ELEVATED_CEILINGS: TierCeilings = TierCeilings {
@@ -115,6 +119,7 @@ pub const ELEVATED_CEILINGS: TierCeilings = TierCeilings {
     max_kv_mb: 32,
     max_bundle_uncompressed_mb: 40,
     max_asset_bytes: 4 * 1024 * 1024,
+    max_video_tiles: 9,
 };
 
 #[derive(Debug, Clone, Copy)]

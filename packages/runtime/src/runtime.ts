@@ -465,7 +465,12 @@ export class CappRuntime {
 
       case ControlMsgType.CAP_RESULT: {
         const pending = this.pendingCapCalls.get(msg.reqId);
-        if (!pending) break;
+        if (!pending) {
+          if (msg.status !== CapStatus.OK) {
+            this.streamListeners.delete(msg.reqId);
+          }
+          break;
+        }
         this.pendingCapCalls.delete(msg.reqId);
         let parsed: unknown = null;
         try {

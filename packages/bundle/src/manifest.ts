@@ -8,6 +8,7 @@ export interface ManifestCapabilities {
   image_proxy_allowlist: string[];
   chat_card_post: boolean;
   sfu_audio_meter: boolean;
+  sfu_remote_video?: boolean;
   payments: boolean;
 }
 
@@ -54,6 +55,7 @@ export interface TierCeilings {
   maxKvMb: number;
   maxBundleUncompressedMb: number;
   maxAssetBytes: number;
+  maxVideoTiles: number;
 }
 
 export const TIER_CEILINGS: Record<ResourceTier, TierCeilings> = {
@@ -66,6 +68,7 @@ export const TIER_CEILINGS: Record<ResourceTier, TierCeilings> = {
     maxKvMb: 16,
     maxBundleUncompressedMb: 20,
     maxAssetBytes: 4 * 1024 * 1024,
+    maxVideoTiles: 4,
   },
   elevated: {
     maxHeapMb: 64,
@@ -76,6 +79,7 @@ export const TIER_CEILINGS: Record<ResourceTier, TierCeilings> = {
     maxKvMb: 32,
     maxBundleUncompressedMb: 40,
     maxAssetBytes: 4 * 1024 * 1024,
+    maxVideoTiles: 9,
   },
 };
 
@@ -188,6 +192,9 @@ export function validateManifest(input: unknown): CappManifest {
       throw new ManifestValidationError(`capabilities.${boolField} must be a boolean`);
     }
   }
+  if (caps.sfu_remote_video !== undefined && typeof caps.sfu_remote_video !== "boolean") {
+    throw new ManifestValidationError("capabilities.sfu_remote_video must be a boolean");
+  }
 
   let assets: ManifestAssets | undefined;
   if (m.assets !== undefined) {
@@ -270,6 +277,7 @@ export function validateManifest(input: unknown): CappManifest {
       image_proxy_allowlist: [...(caps.image_proxy_allowlist as string[])],
       chat_card_post: caps.chat_card_post as boolean,
       sfu_audio_meter: caps.sfu_audio_meter as boolean,
+      sfu_remote_video: (caps.sfu_remote_video as boolean | undefined) ?? false,
       payments: caps.payments as boolean,
     },
     assets,

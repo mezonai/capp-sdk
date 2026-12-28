@@ -8,7 +8,10 @@ import {
   HostTree,
   NodeKind,
   Opcode,
+  PropId,
   Surface2dOp,
+  VideoFit,
+  VideoQuality,
   decodeCommit,
   decodeControlMessage,
   decodeSurface2dFrame,
@@ -289,4 +292,174 @@ test("SDK supports surface2d, media audio meter/picker, payments, and Core Wasm 
   assert.equal(capCalls.length, 4);
   const cancelMsg = decodeControlMessage(capCalls[3]!);
   assert.equal(cancelMsg.type, ControlMsgType.CAP_CANCEL);
+});
+
+test("SDK supports <videoTile> reactive props and ctx.caps.media remote video discovery/subscription", async () => {
+  const commits: Uint8Array[] = [];
+  const capCalls: Uint8Array[] = [];
+  const receivedSnapshots: sdk.RemoteVideoTracksSnapshot[] = [];
+  let fetchedSnapshot: sdk.RemoteVideoTracksSnapshot | null = null;
+  let pressedTrack = "";
+  const unsubRef: { fn: (() => void) | null } = { fn: null };
+
+  const [activeTrack, setActiveTrack] = createSignal("cam-alice");
+  const [mirror, setMirror] = createSignal(false);
+
+  const app = defineApp({
+    setup(ctx) {
+      return () => (
+        <column width="fill">
+          <videoTile
+            key="remote-cam"
+            trackId={activeTrack()}
+            fit="contain"
+            mirror={mirror()}
+            quality="high"
+            onPress={() => {
+              pressedTrack = activeTrack();
+            }}
+          />
+          <button
+            key="sync-video"
+            label="Sync Video"
+            onPress={async () => {
+              assert.equal(ctx.caps.media.isRemoteVideoEnabled(), true);
+              fetchedSnapshot = await ctx.caps.media.getRemoteVideoTracks();
+              unsubRef.fn = ctx.caps.media.subscribeRemoteVideoTracks((snap) => {
+                receivedSnapshots.push(snap);
+              });
+            }}
+          />
+        </column>
+      );
+    },
+  });
+
+  const mounted = mountApp(app, {
+    instanceId: "inst-video",
+    platform: "web",
+    hostVersion: "2.5.0",
+    supportedFeatures: ["surface2d", "sfu_remote_video"],
+    user: { scopedId: "u-1", displayName: "Alice" },
+    channel: { scopedId: "c-1", type: "channel" },
+    bridge: {
+      sendCommit: (p) => commits.push(p),
+      sendCapCall: (p) => capCalls.push(p),
+    },
+  });
+  mounted.runtime.flushNow();
+
+  const tree = new HostTree();
+  tree.applyCommitBytes(commits[0]!);
+  const videoId = mounted.runtime.getNodeIdByKey("remote-cam")!;
+  const videoNode = tree.getNode(videoId)!;
+  assert.equal(videoNode.kind, NodeKind.VIDEO_TILE);
+  const fitProp = videoNode.props.get(PropId.VIDEO_FIT)?.value;
+  assert.equal(fitProp?.tag, 2);
+  if (fitProp?.tag === 2) {
+    assert.equal(fitProp.value, VideoFit.CONTAIN);
+  }
+  const qualityProp = videoNode.props.get(PropId.VIDEO_QUALITY)?.value;
+  assert.equal(qualityProp?.tag, 2);
+  if (qualityProp?.tag === 2) {
+    assert.equal(qualityProp.value, VideoQuality.HIGH);
+  }
+
+  // Reactive prop update emits PATCH_PROPS with new trackId and mirror
+  setActiveTrack("cam-bob");
+  setMirror(true);
+  await Promise.resolve();
+  assert.equal(commits.length, 2);
+  const patchCommit = decodeCommit(commits[1]!);
+  assert.equal(
+    patchCommit.ops.some((op) => op.op === Opcode.PATCH_PROPS && op.nodeId === videoId),
+    true
+  );
+  tree.applyCommitBytes(commits[1]!);
+  const updatedTrack = tree.getNode(videoId)?.props.get(PropId.TRACK_ID)?.value;
+  if (updatedTrack?.tag === 4) {
+    assert.equal(updatedTrack.text, "cam-bob");
+  }
+
+  // Press video tile
+  const videoPressHid = tree.getNode(videoId)?.handlers.get(EventKind.PRESS)!;
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.UI_EVENT,
+      handlerId: videoPressHid,
+      nodeId: videoId,
+      eventKind: EventKind.PRESS,
+      eventSeq: 1,
+      userGestureToken: 0x333n,
+      fields: [],
+    })
+  );
+  assert.equal(pressedTrack, "cam-bob");
+
+  // Trigger button to call getRemoteVideoTracks (method 3) + subscribeRemoteVideoTracks (method 4)
+  const btnId = mounted.runtime.getNodeIdByKey("sync-video")!;
+  const btnHid = tree.getNode(btnId)?.handlers.get(EventKind.PRESS)!;
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.UI_EVENT,
+      handlerId: btnHid,
+      nodeId: btnId,
+      eventKind: EventKind.PRESS,
+      eventSeq: 2,
+      userGestureToken: 0x444n,
+      fields: [],
+    })
+  );
+
+  assert.equal(capCalls.length, 1);
+  const getCall = decodeControlMessage(capCalls[0]!);
+  assert.ok(getCall.type === ControlMsgType.CAP_CALL && getCall.capId === CapId.MEDIA && getCall.methodId === 3);
+
+  const sampleSnap: sdk.RemoteVideoTracksSnapshot = {
+    callActive: true,
+    tracks: [
+      {
+        trackId: "cam-bob",
+        participantScopedId: "p-bob",
+        displayName: "Bob",
+        source: "camera",
+        enabled: true,
+        muted: false,
+        width: 1280,
+        height: 720,
+      },
+    ],
+  };
+
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: getCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify(sampleSnap),
+    })
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.deepEqual(fetchedSnapshot, sampleSnap);
+
+  assert.equal(capCalls.length, 2);
+  const subCall = decodeControlMessage(capCalls[1]!);
+  assert.ok(subCall.type === ControlMsgType.CAP_CALL && subCall.capId === CapId.MEDIA && subCall.methodId === 4);
+
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_STREAM_CHUNK,
+      reqId: subCall.reqId,
+      seq: 1,
+      isFinal: false,
+      payload: JSON.stringify(sampleSnap),
+    })
+  );
+  assert.equal(receivedSnapshots.length, 1);
+  assert.equal(receivedSnapshots[0]?.tracks[0]?.trackId, "cam-bob");
+
+  unsubRef.fn?.();
+  assert.equal(capCalls.length, 3);
+  const cancel = decodeControlMessage(capCalls[2]!);
+  assert.equal(cancel.type, ControlMsgType.CAP_CANCEL);
 });

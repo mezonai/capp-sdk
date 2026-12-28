@@ -28,6 +28,7 @@ mod tests {
                 image_proxy_allowlist: vec![],
                 chat_card_post: true,
                 sfu_audio_meter: false,
+                sfu_remote_video: false,
                 payments: false,
             },
             assets: None,

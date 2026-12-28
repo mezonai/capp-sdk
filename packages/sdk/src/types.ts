@@ -92,6 +92,27 @@ export interface MediaPickResult {
   byteSize: number;
 }
 
+export type VideoFitMode = "cover" | "contain";
+export type VideoQualityHint = "auto" | "low" | "medium" | "high";
+export type RemoteVideoTrackSource = "camera" | "screen";
+
+export interface RemoteVideoTrack {
+  trackId: string;
+  participantScopedId: string;
+  displayName: string;
+  source: RemoteVideoTrackSource;
+  enabled: boolean;
+  muted: boolean;
+  width?: number;
+  height?: number;
+  isSpeaking?: boolean;
+}
+
+export interface RemoteVideoTracksSnapshot {
+  callActive: boolean;
+  tracks: RemoteVideoTrack[];
+}
+
 export interface MediaCapability {
   isAudioMeterEnabled(): boolean;
   subscribeAudioMeter(onSample: (sample: AudioMeterSample) => void): () => void;
@@ -99,6 +120,9 @@ export interface MediaCapability {
     options: { accept: Array<"image" | "audio" | "video">; maxBytes?: number },
     opts: { gestureToken: string }
   ): Promise<MediaPickResult>;
+  isRemoteVideoEnabled(): boolean;
+  getRemoteVideoTracks(): Promise<RemoteVideoTracksSnapshot>;
+  subscribeRemoteVideoTracks(onUpdate: (snapshot: RemoteVideoTracksSnapshot) => void): () => void;
 }
 
 export type PaymentProvider = "apple_iap" | "google_play_billing" | "mezon_web_checkout";
@@ -336,6 +360,14 @@ export interface Surface2dProps extends CommonProps {
   onFrame?: (ev: SurfaceFrameEvent) => void;
 }
 
+export interface VideoTileProps extends CommonProps {
+  trackId: MaybeGetter<string>;
+  fit?: MaybeGetter<VideoFitMode>;
+  mirror?: MaybeGetter<boolean>;
+  quality?: MaybeGetter<VideoQualityHint>;
+  onPress?: (ev: PressEvent) => void;
+}
+
 export interface IntrinsicElements {
   column: LayoutContainerProps;
   row: LayoutContainerProps;
@@ -353,4 +385,5 @@ export interface IntrinsicElements {
   modal: OverlayProps;
   popover: OverlayProps;
   surface2d: Surface2dProps;
+  videoTile: VideoTileProps;
 }

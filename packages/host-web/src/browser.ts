@@ -2,10 +2,23 @@ import {
   CapId,
   CapStatus,
   ControlMsgType,
+  ELEVATED_LIMITS,
+  STANDARD_LIMITS,
   decodeControlMessage,
   encodeControlMessage,
+  type WireLimits,
 } from "@mezon/capp-wire";
 import type { CappManifest, MzaReader } from "@mezon/capp-bundle";
+import {
+  isRemoteVideoTrackAuthorized,
+  type BoundVideoTileInfo,
+  type RemoteVideoAttachBinding,
+  type RemoteVideoTrackDescriptor,
+  type RemoteVideoTrackSource,
+  type RemoteVideoTracksSnapshot,
+  type VideoFitName,
+  type VideoQualityName,
+} from "./remote-video.js";
 import { ShadowDomRenderer, type ShadowRendererOptions } from "./shadow-renderer.js";
 import {
   SANDBOX_CSP,
@@ -33,12 +46,20 @@ export {
   buildSandboxIframeHtml,
   WebViewStageError,
   WebViewStageManager,
+  isRemoteVideoTrackAuthorized,
 };
 export type {
   ShadowRendererOptions,
   OpenWebViewStageOptions,
   WebViewStagePlacement,
   WebViewStageSession,
+  BoundVideoTileInfo,
+  RemoteVideoAttachBinding,
+  RemoteVideoTrackDescriptor,
+  RemoteVideoTrackSource,
+  RemoteVideoTracksSnapshot,
+  VideoFitName,
+  VideoQualityName,
 };
 
 export const MZA_MAGIC = 0x31415a4d; // "MZA1"
@@ -226,6 +247,9 @@ export interface BrowserCapabilityDelegates {
   getAuthToken?: (audience: string) => Promise<string>;
   netFetch?: (url: string, init: Record<string, unknown>) => Promise<{ status: number; headers: Record<string, string>; body: string }>;
   postChatCard?: (card: Record<string, unknown>, gestureToken: string) => Promise<void>;
+  onPickMedia?: (req: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  resolveRemoteVideoStream?: (trackId: string, quality: VideoQualityName) => unknown | null;
+  onAttachRemoteVideo?: (videoEl: HTMLVideoElement, binding: RemoteVideoAttachBinding) => void;
   onLog?: (entry: Record<string, unknown>) => void;
 }
 
@@ -235,6 +259,9 @@ export class BrowserCappHost {
   private kvBytes = 0;
   private readonly kvQuotaBytes: number;
   private readonly gestures = new Map<bigint, number>();
+  private readonly audioMeterSubscriptions = new Map<number, number>();
+  private readonly remoteVideoSubscriptions = new Map<number, number>();
+  private remoteVideoSnapshot: RemoteVideoTracksSnapshot = { callActive: false, tracks: [] };
 
   constructor(
     container: HTMLElement,
@@ -247,6 +274,12 @@ export class BrowserCappHost {
     const clampedMb = Math.min(manifest.capabilities.kv_local_quota_mb, tierMaxMb);
     this.kvQuotaBytes = Math.max(0, Math.floor(clampedMb * 1024 * 1024));
 
+    const tierLimits = manifest.requested_tier === "elevated" ? ELEVATED_LIMITS : STANDARD_LIMITS;
+    const limits: WireLimits = {
+      ...tierLimits,
+      maxVideoTiles: manifest.capabilities.sfu_remote_video ? tierLimits.maxVideoTiles : 0,
+    };
+
     this.renderer = new ShadowDomRenderer(container, {
       sendControlMessage: (b) => this.sendToSandbox(b),
       mintGestureToken: () => {
@@ -256,15 +289,60 @@ export class BrowserCappHost {
       },
       bundleReader,
       imageProxyAllowlist: manifest.capabilities.image_proxy_allowlist,
+      limits,
+      sfuRemoteVideoEnabled: Boolean(manifest.capabilities.sfu_remote_video),
+      resolveRemoteVideoStream: delegates.resolveRemoteVideoStream,
+      onAttachRemoteVideo: delegates.onAttachRemoteVideo,
     });
+    if (manifest.capabilities.sfu_remote_video) {
+      this.renderer.setAuthorizedRemoteVideoTracks([]);
+    }
   }
 
   applyCommit(bytes: Uint8Array): void {
     this.renderer.applyCommit(bytes);
   }
 
+  getRemoteVideoTracks(): RemoteVideoTracksSnapshot {
+    return {
+      callActive: this.remoteVideoSnapshot.callActive,
+      tracks: this.remoteVideoSnapshot.tracks.map((t) => ({ ...t })),
+    };
+  }
+
+  setRemoteVideoTracks(snapshot: RemoteVideoTracksSnapshot): void {
+    this.remoteVideoSnapshot = {
+      callActive: snapshot.callActive,
+      tracks: snapshot.tracks.map((t) => ({ ...t })),
+    };
+    const enabled = Boolean(this.manifest.capabilities.sfu_remote_video);
+    const authorizedIds = this.remoteVideoSnapshot.tracks
+      .filter((t) => isRemoteVideoTrackAuthorized(this.remoteVideoSnapshot, t.trackId, enabled))
+      .map((t) => t.trackId);
+    this.renderer.setAuthorizedRemoteVideoTracks(authorizedIds);
+
+    const payload = JSON.stringify(this.remoteVideoSnapshot);
+    for (const [reqId, seq] of this.remoteVideoSubscriptions.entries()) {
+      this.sendToSandbox(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_STREAM_CHUNK,
+          reqId,
+          seq,
+          isFinal: false,
+          payload,
+        })
+      );
+      this.remoteVideoSubscriptions.set(reqId, seq + 1);
+    }
+  }
+
   async handleCapCallBytes(bytes: Uint8Array): Promise<void> {
     const msg = decodeControlMessage(bytes);
+    if (msg.type === ControlMsgType.CAP_CANCEL) {
+      this.audioMeterSubscriptions.delete(msg.reqId);
+      this.remoteVideoSubscriptions.delete(msg.reqId);
+      return;
+    }
     if (msg.type !== ControlMsgType.CAP_CALL) return;
 
     let payload: Record<string, unknown> = {};
@@ -365,6 +443,59 @@ export class BrowserCappHost {
           result = { ok: true };
           break;
         }
+        case CapId.MEDIA: {
+          if (msg.methodId === 1) {
+            if (!this.manifest.capabilities.sfu_audio_meter) {
+              throw Object.assign(new Error("sfu_audio_meter disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            this.audioMeterSubscriptions.set(msg.reqId, 1);
+            result = { subscribed: true };
+            break;
+          }
+          if (msg.methodId === 2) {
+            const issuedAt = this.gestures.get(msg.userGestureToken);
+            this.gestures.delete(msg.userGestureToken);
+            if (msg.userGestureToken === 0n || issuedAt === undefined || Date.now() - issuedAt > 5_000) {
+              throw Object.assign(new Error("Valid user_gesture_token required for media picker"), {
+                statusCode: CapStatus.GESTURE_REQUIRED,
+              });
+            }
+            result = this.delegates.onPickMedia
+              ? await this.delegates.onPickMedia(payload)
+              : {
+                  assetToken: `media_${Date.now()}`,
+                  mimeType: "image/png",
+                  width: 512,
+                  height: 512,
+                  byteSize: 1024,
+                };
+            break;
+          }
+          if (msg.methodId === 3) {
+            if (!this.manifest.capabilities.sfu_remote_video) {
+              throw Object.assign(new Error("sfu_remote_video disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            result = this.remoteVideoSnapshot;
+            break;
+          }
+          if (msg.methodId === 4) {
+            if (!this.manifest.capabilities.sfu_remote_video) {
+              throw Object.assign(new Error("sfu_remote_video disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            this.remoteVideoSubscriptions.set(msg.reqId, 2);
+            result = { subscribed: true, snapshot: this.remoteVideoSnapshot };
+            break;
+          }
+          throw Object.assign(new Error(`Unsupported MEDIA method ${msg.methodId}`), {
+            statusCode: CapStatus.INVALID_ARGS,
+          });
+        }
         case CapId.LOG:
           this.delegates.onLog?.(payload);
           return;
@@ -382,6 +513,17 @@ export class BrowserCappHost {
           payload: JSON.stringify(result ?? null),
         })
       );
+      if (msg.capId === CapId.MEDIA && msg.methodId === 4) {
+        this.sendToSandbox(
+          encodeControlMessage({
+            type: ControlMsgType.CAP_STREAM_CHUNK,
+            reqId: msg.reqId,
+            seq: 1,
+            isFinal: false,
+            payload: JSON.stringify(this.remoteVideoSnapshot),
+          })
+        );
+      }
     } catch (err: any) {
       this.sendToSandbox(
         encodeControlMessage({

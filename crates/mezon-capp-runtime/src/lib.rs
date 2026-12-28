@@ -86,6 +86,7 @@ mod tests {
                 image_proxy_allowlist: vec![],
                 chat_card_post: true,
                 sfu_audio_meter: false,
+                sfu_remote_video: false,
                 payments: false,
             },
             assets: None,
@@ -231,6 +232,7 @@ mod tests {
                 image_proxy_allowlist: vec![],
                 chat_card_post: false,
                 sfu_audio_meter: true,
+                sfu_remote_video: false,
                 payments: true,
             },
             assets: None,
@@ -256,5 +258,311 @@ mod tests {
         assert!(stage_guard
             .open_stage(&game_manifest, "i2", WebViewPlacement::Modal)
             .is_ok());
+    }
+
+    #[test]
+    fn host_remote_video_policy_streaming_and_bindings() {
+        use mezon_capp_bundle::{pack_mza, BundleInputFile};
+        use mezon_capp_wire::{
+            cap_id, encode_commit, encode_control_message, node_kind, prop_id, type_tag,
+            video_fit, video_quality, ControlMessage, DecodedTlv, PatchOp, TlvValue,
+        };
+
+        let commit_video = encode_commit(
+            1,
+            0,
+            &[
+                PatchOp::CreateNode {
+                    node_id: 1,
+                    kind: node_kind::COLUMN,
+                    parent_id: 0,
+                    index: 0,
+                },
+                PatchOp::CreateNode {
+                    node_id: 2,
+                    kind: node_kind::VIDEO_TILE,
+                    parent_id: 1,
+                    index: 0,
+                },
+                PatchOp::PatchProps {
+                    node_id: 2,
+                    props: vec![
+                        DecodedTlv {
+                            prop_id: prop_id::TRACK_ID,
+                            type_tag: type_tag::STRING_REF,
+                            raw_bytes: vec![],
+                            value: TlvValue::StringRef {
+                                index: 0,
+                                text: "cam-opponent".into(),
+                            },
+                        },
+                        DecodedTlv {
+                            prop_id: prop_id::VIDEO_FIT,
+                            type_tag: type_tag::I32,
+                            raw_bytes: vec![],
+                            value: TlvValue::I32(video_fit::CONTAIN),
+                        },
+                        DecodedTlv {
+                            prop_id: prop_id::MIRROR,
+                            type_tag: type_tag::BOOL,
+                            raw_bytes: vec![],
+                            value: TlvValue::Bool(true),
+                        },
+                        DecodedTlv {
+                            prop_id: prop_id::VIDEO_QUALITY,
+                            type_tag: type_tag::I32,
+                            raw_bytes: vec![],
+                            value: TlvValue::I32(video_quality::HIGH),
+                        },
+                    ],
+                },
+            ],
+        );
+        let cap_sub = encode_control_message(&ControlMessage::CapCall {
+            req_id: 1,
+            cap_id: cap_id::MEDIA,
+            method_id: 4,
+            user_gesture_token: 0,
+            payload: "{}".into(),
+        });
+
+        let js = format!(
+            r#"
+globalThis.__MEZON_MOUNT__ = (cfg) => {{
+  const hasFeature = cfg.supportedFeatures.includes("sfu_remote_video");
+  console.log("FEATURE:" + hasFeature);
+  return {{
+    runtime: {{
+      triggerMount() {{
+        cfg.bridge.sendCommit(new Uint8Array({commit:?}));
+        cfg.bridge.sendCapCall(new Uint8Array({sub:?}));
+      }},
+      flushNow() {{}},
+      receiveHostMessage(u8) {{
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const msgType = dv.getUint8(4);
+        if (msgType === 0x21) {{
+          const status = dv.getUint16(9, true);
+          const len = dv.getUint32(11, true);
+          const payload = new TextDecoder().decode(u8.subarray(15, 15 + len));
+          console.log("CAP_RESULT:" + status + ":" + payload);
+        }} else if (msgType === 0x22) {{
+          const len = dv.getUint32(14, true);
+          const payload = new TextDecoder().decode(u8.subarray(18, 18 + len));
+          console.log("VIDEO_CHUNK:" + payload);
+        }}
+      }},
+    }},
+    dispose() {{}},
+  }};
+}};
+"#,
+            commit = commit_video,
+            sub = cap_sub,
+        );
+
+        let enabled_manifest = CappManifest {
+            id: "ai.mezon.chess-video".into(),
+            version: "1.0.0".into(),
+            version_code: 1,
+            sdk_api_version: 1,
+            min_host_version: "2.4.0".into(),
+            ui_mode: UiMode::Retained,
+            entry: "dist/logic.bundle.js".into(),
+            requested_tier: ResourceTier::Standard,
+            capabilities: ManifestCapabilities {
+                kv_local_quota_mb: 1.0,
+                auth_audiences: vec![],
+                network_allowlist: vec![],
+                image_proxy_allowlist: vec![],
+                chat_card_post: false,
+                sfu_audio_meter: false,
+                sfu_remote_video: true,
+                payments: false,
+            },
+            assets: None,
+            integrity: None,
+            webview: None,
+        };
+        let mza_ok = pack_mza(
+            &enabled_manifest,
+            &[BundleInputFile {
+                path: "dist/logic.bundle.js",
+                data: js.as_bytes(),
+                compress: false,
+            }],
+            None,
+        )
+        .unwrap();
+
+        let mut host = CappHost::from_mza_bytes(
+            &mza_ok,
+            HostLaunchConfig {
+                instance_id: "inst-rv-1",
+                user_id: "u1",
+                display_name: "Player 1",
+                channel_id: "c1",
+                viewport_width: 480.0,
+                viewport_height: 700.0,
+                require_developer_sig: false,
+                require_registry_sig: false,
+                trusted_developer_keys: None,
+                trusted_registry_keys: None,
+                revocations: None,
+                auth_private_key_hex: None,
+                auth_public_key_hex: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+
+        // Initially no active call -> videoTile binding is unauthorized
+        let initial_bindings = host.active_video_tile_bindings();
+        assert_eq!(initial_bindings.len(), 1);
+        assert_eq!(initial_bindings[0].authorized, false);
+        assert_eq!(initial_bindings[0].track_id.as_deref(), Some("cam-opponent"));
+        assert_eq!(initial_bindings[0].fit, "contain");
+        assert_eq!(initial_bindings[0].mirror, true);
+        assert_eq!(initial_bindings[0].quality, "high");
+
+        // Turn on remote participant camera in active call -> streams CAP_STREAM_CHUNK and authorizes binding
+        host.set_remote_video_tracks(RemoteVideoTracksSnapshot {
+            call_active: true,
+            tracks: vec![RemoteVideoTrack {
+                track_id: "cam-opponent".into(),
+                participant_scoped_id: "p2".into(),
+                display_name: "Player 2".into(),
+                source: RemoteVideoTrackSource::Camera,
+                enabled: true,
+                muted: false,
+                width: Some(640),
+                height: Some(360),
+                is_speaking: Some(true),
+            }],
+        })
+        .unwrap();
+
+        let active_bindings = host.active_video_tile_bindings();
+        assert_eq!(active_bindings.len(), 1);
+        assert_eq!(active_bindings[0].authorized, true);
+        let logs = host.sandbox.logs();
+        assert!(logs.iter().any(|(_, m)| m == "FEATURE:true"));
+        assert!(logs
+            .iter()
+            .any(|(_, m)| m.starts_with("VIDEO_CHUNK:") && m.contains("cam-opponent")));
+
+        // Turn off camera -> binding becomes unauthorized immediately
+        host.set_remote_video_tracks(RemoteVideoTracksSnapshot {
+            call_active: true,
+            tracks: vec![RemoteVideoTrack {
+                track_id: "cam-opponent".into(),
+                participant_scoped_id: "p2".into(),
+                display_name: "Player 2".into(),
+                source: RemoteVideoTrackSource::Camera,
+                enabled: false,
+                muted: false,
+                width: None,
+                height: None,
+                is_speaking: None,
+            }],
+        })
+        .unwrap();
+        assert_eq!(host.active_video_tile_bindings()[0].authorized, false);
+
+        // Disabled manifest: VIDEO_TILE commit is rejected (max_video_tiles == 0) and CAP_CALL MEDIA 4 is denied
+        let mut disabled_manifest = enabled_manifest.clone();
+        disabled_manifest.capabilities.sfu_remote_video = false;
+        let mza_denied = pack_mza(
+            &disabled_manifest,
+            &[BundleInputFile {
+                path: "dist/logic.bundle.js",
+                data: js.as_bytes(),
+                compress: false,
+            }],
+            None,
+        )
+        .unwrap();
+        let err = CappHost::from_mza_bytes(
+            &mza_denied,
+            HostLaunchConfig {
+                instance_id: "inst-rv-denied",
+                user_id: "u1",
+                display_name: "Player 1",
+                channel_id: "c1",
+                viewport_width: 480.0,
+                viewport_height: 700.0,
+                require_developer_sig: false,
+                require_registry_sig: false,
+                trusted_developer_keys: None,
+                trusted_registry_keys: None,
+                revocations: None,
+                auth_private_key_hex: None,
+                auth_public_key_hex: None,
+            },
+            None,
+            None,
+        )
+        .err()
+        .expect("Expected max_video_tiles == 0 to reject VIDEO_TILE when sfu_remote_video=false");
+        assert!(err.to_string().contains("max_video_tiles"));
+
+        // Also test MEDIA CAP_CALL denial when no VIDEO_TILE commit is sent
+        let js_cap_only = format!(
+            r#"
+globalThis.__MEZON_MOUNT__ = (cfg) => {{
+  console.log("FEATURE:" + cfg.supportedFeatures.includes("sfu_remote_video"));
+  return {{
+    runtime: {{
+      triggerMount() {{ cfg.bridge.sendCapCall(new Uint8Array({sub:?})); }},
+      flushNow() {{}},
+      receiveHostMessage(u8) {{
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        if (dv.getUint8(4) === 0x21) {{
+          const status = dv.getUint16(9, true);
+          console.log("CAP_STATUS:" + status);
+        }}
+      }},
+    }},
+    dispose() {{}},
+  }};
+}};
+"#,
+            sub = cap_sub,
+        );
+        let mza_cap_denied = pack_mza(
+            &disabled_manifest,
+            &[BundleInputFile {
+                path: "dist/logic.bundle.js",
+                data: js_cap_only.as_bytes(),
+                compress: false,
+            }],
+            None,
+        )
+        .unwrap();
+        let denied_host = CappHost::from_mza_bytes(
+            &mza_cap_denied,
+            HostLaunchConfig {
+                instance_id: "inst-rv-cap-denied",
+                user_id: "u1",
+                display_name: "Player 1",
+                channel_id: "c1",
+                viewport_width: 480.0,
+                viewport_height: 700.0,
+                require_developer_sig: false,
+                require_registry_sig: false,
+                trusted_developer_keys: None,
+                trusted_registry_keys: None,
+                revocations: None,
+                auth_private_key_hex: None,
+                auth_public_key_hex: None,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        let denied_logs = denied_host.sandbox.logs();
+        assert!(denied_logs.iter().any(|(_, m)| m == "FEATURE:false"));
+        assert!(denied_logs.iter().any(|(_, m)| m == "CAP_STATUS:1"));
     }
 }

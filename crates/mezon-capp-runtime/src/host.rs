@@ -7,16 +7,17 @@ use mezon_capp_layout::gpui_adapter::GpuiCappViewModel;
 use mezon_capp_layout::{LayoutDir, LayoutRect, TaffyLayoutEngine};
 use mezon_capp_wire::{
     cap_id, cap_status, decode_control_message, decode_surface2d_frame, encode_control_message,
-    event_field_id, event_kind, type_tag, ControlMessage, DecodedTlv, HostValidationError,
-    Surface2dFrame, TlvValue, ELEVATED_LIMITS, STANDARD_LIMITS,
+    event_field_id, event_kind, node_kind, type_tag, ControlMessage, DecodedTlv,
+    HostValidationError, Surface2dFrame, TlvValue, ELEVATED_LIMITS, STANDARD_LIMITS,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
 use crate::kv::{EncryptedKvStore, InMemoryKeyring, KeyringProvider};
 use crate::policy::{
     AuthTokenBroker, ChatGestureGuard, HostPlatformKind, MediaPolicyGuard, NetPolicyChecker,
-    PaymentKind, PaymentProvider, PaymentsPolicyGuard,
+    PaymentKind, PaymentProvider, PaymentsPolicyGuard, RemoteVideoTracksSnapshot,
 };
 use crate::sandbox::{QuickJsSandbox, SandboxError};
 use crate::wasm::{WasmComputeEngine, DEFAULT_WASM_FUEL};
@@ -49,6 +50,18 @@ pub struct HostLaunchConfig<'a> {
     pub auth_public_key_hex: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveVideoTileBinding {
+    pub node_id: u32,
+    pub rect: LayoutRect,
+    pub track_id: Option<String>,
+    pub authorized: bool,
+    pub fit: String,
+    pub mirror: bool,
+    pub quality: String,
+}
+
 pub struct CappHost {
     pub manifest: CappManifest,
     pub sandbox: QuickJsSandbox,
@@ -64,6 +77,8 @@ pub struct CappHost {
     pub posted_cards: Vec<Value>,
     pub applied_commits: Vec<Vec<u8>>,
     pub surface2d_frames: Vec<Surface2dFrame>,
+    remote_video_snapshot: RemoteVideoTracksSnapshot,
+    remote_video_subscriptions: HashMap<u32, u32>,
     mza_bytes: Vec<u8>,
     event_seq: u32,
 }
@@ -116,7 +131,10 @@ impl CappHost {
         );
         let net = NetPolicyChecker::new(manifest.capabilities.network_allowlist.clone());
         let chat = ChatGestureGuard::new(manifest.capabilities.chat_card_post);
-        let media = MediaPolicyGuard::new(manifest.capabilities.sfu_audio_meter);
+        let media = MediaPolicyGuard::new(
+            manifest.capabilities.sfu_audio_meter,
+            manifest.capabilities.sfu_remote_video,
+        );
         let payments = PaymentsPolicyGuard::new(manifest.capabilities.payments, HostPlatformKind::Desktop);
         let wasm_engine = if let Some(wasm_path) = manifest
             .integrity
@@ -133,10 +151,13 @@ impl CappHost {
             None
         };
 
-        let limits = match manifest.requested_tier {
+        let mut limits = match manifest.requested_tier {
             mezon_capp_bundle::ResourceTier::Standard => STANDARD_LIMITS,
             mezon_capp_bundle::ResourceTier::Elevated => ELEVATED_LIMITS,
         };
+        if !manifest.capabilities.sfu_remote_video {
+            limits.max_video_tiles = 0;
+        }
         let view_model =
             GpuiCappViewModel::new(limits, cfg.viewport_width, cfg.viewport_height);
 
@@ -145,7 +166,27 @@ impl CappHost {
             budgets.ceilings.tick_timeout_ms,
         )?;
         sandbox.eval_script(&entry_js)?;
-        sandbox.mount_app(cfg.instance_id, cfg.user_id, cfg.display_name, cfg.channel_id)?;
+
+        let mut supported_features = vec!["surface2d"];
+        if wasm_engine.is_some() {
+            supported_features.push("wasm_compute");
+        }
+        if manifest.capabilities.sfu_audio_meter {
+            supported_features.push("sfu_audio_meter");
+        }
+        if manifest.capabilities.sfu_remote_video {
+            supported_features.push("sfu_remote_video");
+        }
+        if manifest.capabilities.payments {
+            supported_features.push("payments");
+        }
+        sandbox.mount_app_with_features(
+            cfg.instance_id,
+            cfg.user_id,
+            cfg.display_name,
+            cfg.channel_id,
+            &supported_features,
+        )?;
 
         let mut host = Self {
             manifest,
@@ -162,6 +203,8 @@ impl CappHost {
             posted_cards: Vec::new(),
             applied_commits: Vec::new(),
             surface2d_frames: Vec::new(),
+            remote_video_snapshot: RemoteVideoTracksSnapshot::default(),
+            remote_video_subscriptions: HashMap::new(),
             mza_bytes: mza_bytes.to_vec(),
             event_seq: 1,
         };
@@ -197,7 +240,7 @@ impl CappHost {
             }
 
             for call_bytes in cap_calls {
-                if let Some(resp) = self.handle_cap_call(&call_bytes) {
+                for resp in self.handle_cap_call(&call_bytes) {
                     self.sandbox.receive_host_message(&resp)?;
                 }
             }
@@ -205,18 +248,24 @@ impl CappHost {
         Ok(())
     }
 
-    fn handle_cap_call(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
-        let Ok(ControlMessage::CapCall {
-            req_id,
-            cap_id: cid,
-            method_id,
-            user_gesture_token,
-            payload,
-        }) = decode_control_message(bytes)
-        else {
-            return None;
-        };
+    fn handle_cap_call(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        let (req_id, cid, method_id, user_gesture_token, payload) =
+            match decode_control_message(bytes) {
+                Ok(ControlMessage::CapCancel { req_id }) => {
+                    self.remote_video_subscriptions.remove(&req_id);
+                    return Vec::new();
+                }
+                Ok(ControlMessage::CapCall {
+                    req_id,
+                    cap_id: cid,
+                    method_id,
+                    user_gesture_token,
+                    payload,
+                }) => (req_id, cid, method_id, user_gesture_token, payload),
+                _ => return Vec::new(),
+            };
 
+        let mut follow_up_chunk: Option<Vec<u8>> = None;
         let args: Value = serde_json::from_str(&payload).unwrap_or_else(|_| json!({}));
         let (status, body) = match cid {
             cap_id::KV => match method_id {
@@ -303,6 +352,45 @@ impl CappHost {
                         }
                         Err(e) => (cap_status::PERMISSION_DENIED, json!({"error": e.to_string()}).to_string()),
                     }
+                } else if method_id == 3 {
+                    match self.media.check_remote_video() {
+                        Ok(()) => (
+                            cap_status::OK,
+                            serde_json::to_string(&self.remote_video_snapshot).unwrap(),
+                        ),
+                        Err(e) => (
+                            cap_status::PERMISSION_DENIED,
+                            json!({"error": e.to_string()}).to_string(),
+                        ),
+                    }
+                } else if method_id == 4 {
+                    match self.media.check_remote_video() {
+                        Ok(()) => {
+                            self.remote_video_subscriptions.insert(req_id, 2);
+                            let snap_json =
+                                serde_json::to_string(&self.remote_video_snapshot).unwrap();
+                            follow_up_chunk = Some(encode_control_message(
+                                &ControlMessage::CapStreamChunk {
+                                    req_id,
+                                    seq: 1,
+                                    is_final: false,
+                                    payload: snap_json,
+                                },
+                            ));
+                            (
+                                cap_status::OK,
+                                json!({
+                                    "subscribed": true,
+                                    "snapshot": self.remote_video_snapshot
+                                })
+                                .to_string(),
+                            )
+                        }
+                        Err(e) => (
+                            cap_status::PERMISSION_DENIED,
+                            json!({"error": e.to_string()}).to_string(),
+                        ),
+                    }
                 } else {
                     (cap_status::INVALID_ARGS, json!({"error": "Unknown MEDIA method"}).to_string())
                 }
@@ -363,11 +451,11 @@ impl CappHost {
                 let fn_name = args.get("fnName").and_then(|v| v.as_str()).unwrap_or("");
                 let in_b64 = args.get("inputBase64").and_then(|v| v.as_str()).unwrap_or("");
                 let Ok(input_bytes) = base64::engine::general_purpose::STANDARD.decode(in_b64) else {
-                    return Some(encode_control_message(&ControlMessage::CapResult {
+                    return vec![encode_control_message(&ControlMessage::CapResult {
                         req_id,
                         status: cap_status::INVALID_ARGS,
                         payload: json!({"error": "Invalid base64 input"}).to_string(),
-                    }));
+                    })];
                 };
                 match self.invoke_wasm_compute(fn_name, &input_bytes) {
                     Ok(out) => (
@@ -380,18 +468,72 @@ impl CappHost {
                     Err(e) => (cap_status::HOST_ERROR, json!({"error": e.to_string()}).to_string()),
                 }
             }
-            cap_id::LOG => return None,
+            cap_id::LOG => return Vec::new(),
             _ => (
                 cap_status::PERMISSION_DENIED,
                 json!({"error": "Unsupported capability"}).to_string(),
             ),
         };
 
-        Some(encode_control_message(&ControlMessage::CapResult {
+        let mut out = vec![encode_control_message(&ControlMessage::CapResult {
             req_id,
             status,
             payload: body,
-        }))
+        })];
+        if let Some(chunk) = follow_up_chunk {
+            out.push(chunk);
+        }
+        out
+    }
+
+    pub fn set_remote_video_tracks(
+        &mut self,
+        snapshot: RemoteVideoTracksSnapshot,
+    ) -> Result<(), HostError> {
+        self.remote_video_snapshot = snapshot;
+        let payload = serde_json::to_string(&self.remote_video_snapshot).unwrap();
+        let mut packets = Vec::with_capacity(self.remote_video_subscriptions.len());
+        for (&req_id, seq) in self.remote_video_subscriptions.iter_mut() {
+            packets.push(encode_control_message(&ControlMessage::CapStreamChunk {
+                req_id,
+                seq: *seq,
+                is_final: false,
+                payload: payload.clone(),
+            }));
+            *seq += 1;
+        }
+        for pkt in packets {
+            self.sandbox.receive_host_message(&pkt)?;
+        }
+        self.pump_outbound()?;
+        Ok(())
+    }
+
+    pub fn remote_video_tracks(&self) -> &RemoteVideoTracksSnapshot {
+        &self.remote_video_snapshot
+    }
+
+    pub fn active_video_tile_bindings(&self) -> Vec<ActiveVideoTileBinding> {
+        self.view_model
+            .descriptors()
+            .into_iter()
+            .filter(|d| d.kind == node_kind::VIDEO_TILE)
+            .map(|d| {
+                let authorized = d.track_id.as_deref().map_or(false, |tid| {
+                    self.media
+                        .is_track_authorized(&self.remote_video_snapshot, tid)
+                });
+                ActiveVideoTileBinding {
+                    node_id: d.node_id,
+                    rect: d.rect,
+                    track_id: d.track_id,
+                    authorized,
+                    fit: d.video_fit.unwrap_or_else(|| "cover".to_owned()),
+                    mirror: d.video_mirror,
+                    quality: d.video_quality.unwrap_or_else(|| "auto".to_owned()),
+                }
+            })
+            .collect()
     }
 
     pub fn press_button(&mut self, node_id: u32) -> Result<(), HostError> {

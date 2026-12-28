@@ -115,6 +115,14 @@ export const SHADOW_STYLESHEET = `
 .mz-input:focus { outline: 2px solid var(--mz-border-focus); outline-offset: 1px; }
 .mz-scroll-list { overflow-y: auto; display: flex; flex-direction: column; }
 .mz-surface2d { display: block; width: 100%; height: 200px; }
+.mz-video-tile {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: var(--mz-surface-subtle);
+  object-fit: cover;
+}
+.mz-video-tile[data-mirror="true"] { transform: scaleX(-1); }
 `;
 
 export function tokenSurfaceColor(tokenId: number): string | undefined {

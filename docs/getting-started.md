@@ -47,7 +47,7 @@ node packages/cli/dist/src/cli.js build examples/team-poll --out /tmp/team-poll.
 
 ## 4. Authoring Model (`@mezon/capp-sdk`)
 
-Channel Apps use fine-grained reactive signals (`createSignal`, `<For>`) and 15 cross-platform UI primitives (`<column>`, `<row>`, `<stack>`, `<spacer>`, `<divider>`, `<scrollList>`, `<text>`, `<richText>`, `<image>`, `<icon>`, `<button>`, `<input>`, `<switch>`, `<modal>`, `<popover>`).
+Channel Apps use fine-grained reactive signals (`createSignal`, `<For>`) and 17 cross-platform UI primitives (`<column>`, `<row>`, `<stack>`, `<spacer>`, `<divider>`, `<scrollList>`, `<text>`, `<richText>`, `<image>`, `<icon>`, `<button>`, `<input>`, `<switch>`, `<modal>`, `<popover>`, `<surface2d>`, `<videoTile>`).
 
 Every external effect runs through explicitly granted capability handles on `ctx.caps` (not browser globals like `window`, `document`, or raw `fetch`):
 
@@ -138,6 +138,7 @@ Every capability must be requested explicitly in `mezon.app.json`:
     "image_proxy_allowlist": [],
     "chat_card_post": true,
     "sfu_audio_meter": false,
+    "sfu_remote_video": false,
     "payments": false
   },
   "assets": {

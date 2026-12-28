@@ -4,6 +4,7 @@ import zlib from "node:zlib";
 import {
   BundleSecurityError,
   ManifestValidationError,
+  TIER_CEILINGS,
   VersionCodeStore,
   clampHostBudgets,
   findRevocationReason,
@@ -213,4 +214,35 @@ test("validateManifest enforces WebView stage/modal presentation", () => {
       ),
     ManifestValidationError
   );
+});
+
+test("validateManifest normalizes sfu_remote_video and enforces TIER_CEILINGS.maxVideoTiles", () => {
+  const omitted = validateManifest(sampleManifest());
+  assert.equal(omitted.capabilities.sfu_remote_video, false);
+
+  const enabled = validateManifest(
+    sampleManifest({
+      capabilities: {
+        ...sampleManifest().capabilities,
+        sfu_remote_video: true,
+      },
+    })
+  );
+  assert.equal(enabled.capabilities.sfu_remote_video, true);
+
+  assert.throws(
+    () =>
+      validateManifest(
+        sampleManifest({
+          capabilities: {
+            ...sampleManifest().capabilities,
+            sfu_remote_video: "yes" as never,
+          },
+        })
+      ),
+    ManifestValidationError
+  );
+
+  assert.equal(TIER_CEILINGS.standard.maxVideoTiles, 4);
+  assert.equal(TIER_CEILINGS.elevated.maxVideoTiles, 9);
 });

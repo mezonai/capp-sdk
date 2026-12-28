@@ -15,6 +15,10 @@ import {
   type EffectiveHostBudgets,
   type CappManifest,
 } from "@mezon/capp-bundle";
+import {
+  isRemoteVideoTrackAuthorized,
+  type RemoteVideoTracksSnapshot,
+} from "./remote-video.js";
 
 function isPrivateOrReservedIpv4(ip: string): boolean {
   const parts = ip.split(".").map(Number);
@@ -216,6 +220,8 @@ export class CapabilityBroker {
   public readonly gestures = new GestureTokenRegistry();
   private readonly chatTimestamps: number[] = [];
   private readonly audioMeterSubscriptions = new Map<number, number>();
+  private readonly remoteVideoSubscriptions = new Map<number, number>();
+  private remoteVideoSnapshot: RemoteVideoTracksSnapshot = { callActive: false, tracks: [] };
   private readonly paymentReceipts = new Map<string, Record<string, unknown>>();
 
   constructor(private readonly opts: CapabilityBrokerOptions) {
@@ -338,6 +344,7 @@ export class CapabilityBroker {
     const msg = decodeControlMessage(bytes);
     if (msg.type === ControlMsgType.CAP_CANCEL) {
       this.audioMeterSubscriptions.delete(msg.reqId);
+      this.remoteVideoSubscriptions.delete(msg.reqId);
       return null;
     }
     if (msg.type !== ControlMsgType.CAP_CALL) return null;
@@ -446,6 +453,25 @@ export class CapabilityBroker {
                   height: 512,
                   byteSize: 1024,
                 };
+            break;
+          }
+          if (msg.methodId === 3) {
+            if (!this.opts.manifest.capabilities.sfu_remote_video) {
+              throw Object.assign(new Error("sfu_remote_video disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            result = this.remoteVideoSnapshot;
+            break;
+          }
+          if (msg.methodId === 4) {
+            if (!this.opts.manifest.capabilities.sfu_remote_video) {
+              throw Object.assign(new Error("sfu_remote_video disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            this.remoteVideoSubscriptions.set(msg.reqId, 1);
+            result = { subscribed: true, snapshot: this.remoteVideoSnapshot };
             break;
           }
           throw Object.assign(new Error(`Unsupported MEDIA method ${msg.methodId}`), {
@@ -603,6 +629,43 @@ export class CapabilityBroker {
         })
       );
       this.audioMeterSubscriptions.set(reqId, seq + 1);
+    }
+    return packets;
+  }
+
+  getRemoteVideoTracks(): RemoteVideoTracksSnapshot {
+    return {
+      callActive: this.remoteVideoSnapshot.callActive,
+      tracks: this.remoteVideoSnapshot.tracks.map((t) => ({ ...t })),
+    };
+  }
+
+  isRemoteVideoTrackAuthorized(trackId: string): boolean {
+    return isRemoteVideoTrackAuthorized(
+      this.remoteVideoSnapshot,
+      trackId,
+      Boolean(this.opts.manifest.capabilities.sfu_remote_video)
+    );
+  }
+
+  setRemoteVideoTracks(snapshot: RemoteVideoTracksSnapshot): Uint8Array[] {
+    this.remoteVideoSnapshot = {
+      callActive: snapshot.callActive,
+      tracks: snapshot.tracks.map((t) => ({ ...t })),
+    };
+    const payload = JSON.stringify(this.remoteVideoSnapshot);
+    const packets: Uint8Array[] = [];
+    for (const [reqId, seq] of this.remoteVideoSubscriptions.entries()) {
+      packets.push(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_STREAM_CHUNK,
+          reqId,
+          seq,
+          isFinal: false,
+          payload,
+        })
+      );
+      this.remoteVideoSubscriptions.set(reqId, seq + 1);
     }
     return packets;
   }

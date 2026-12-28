@@ -106,7 +106,9 @@ function validatePropValue(tlv: DecodedTlvValue): void {
     if (
       (tlv.propId === PropId.ITEM_COUNT ||
         tlv.propId === PropId.OVERSCAN_COUNT ||
-        tlv.propId === PropId.MAX_LENGTH) &&
+        tlv.propId === PropId.MAX_LENGTH ||
+        tlv.propId === PropId.VIDEO_FIT ||
+        tlv.propId === PropId.VIDEO_QUALITY) &&
       v.value < 0
     ) {
       throw new HostValidationError(`Negative count in prop ${tlv.propId}: ${v.value}`);
@@ -217,6 +219,10 @@ export class HostTree {
       };
 
       let handlerCount = this.countHandlers(staged);
+      let videoTileCount = 0;
+      for (const n of staged.values()) {
+        if (n.kind === NodeKind.VIDEO_TILE) videoTileCount += 1;
+      }
 
       for (const op of packet.ops) {
         switch (op.op) {
@@ -227,7 +233,7 @@ export class HostTree {
             if (staged.has(op.nodeId)) {
               throw new HostValidationError(`Duplicate node_id: ${op.nodeId}`);
             }
-            if (op.kind < NodeKind.COLUMN || op.kind > NodeKind.SURFACE_2D) {
+            if (op.kind < NodeKind.COLUMN || op.kind > NodeKind.VIDEO_TILE) {
               throw new HostValidationError(`Unknown or forbidden node kind: ${op.kind}`);
             }
             const parent = staged.get(op.parentId);
@@ -241,6 +247,14 @@ export class HostTree {
             }
             if (staged.size >= this.limits.maxNodes) {
               throw new HostValidationError(`Node count exceeds limit ${this.limits.maxNodes}`);
+            }
+            if (op.kind === NodeKind.VIDEO_TILE) {
+              if (videoTileCount >= this.limits.maxVideoTiles) {
+                throw new HostValidationError(
+                  `Video tile count exceeds limit ${this.limits.maxVideoTiles}`
+                );
+              }
+              videoTileCount += 1;
             }
             const parentDepth = this.depthOf(staged, op.parentId);
             if (parentDepth + 1 > this.limits.maxTreeDepth) {
@@ -380,6 +394,9 @@ export class HostTree {
               if (!cur) continue;
               for (const cid of cur.children) stack.push(cid);
               handlerCount -= cur.handlers.size;
+              if (cur.kind === NodeKind.VIDEO_TILE) {
+                videoTileCount = Math.max(0, videoTileCount - 1);
+              }
               staged.delete(curId);
               diff.destroyed.push(curId);
             }

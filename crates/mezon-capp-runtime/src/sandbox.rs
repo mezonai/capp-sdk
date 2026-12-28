@@ -267,6 +267,30 @@ impl QuickJsSandbox {
         display_name: &str,
         channel_id: &str,
     ) -> Result<(), SandboxError> {
+        self.mount_app_with_features(
+            instance_id,
+            user_id,
+            display_name,
+            channel_id,
+            &[
+                "surface2d",
+                "wasm_compute",
+                "sfu_audio_meter",
+                "sfu_remote_video",
+                "payments",
+            ],
+        )
+    }
+
+    pub fn mount_app_with_features(
+        &self,
+        instance_id: &str,
+        user_id: &str,
+        display_name: &str,
+        channel_id: &str,
+        supported_features: &[&str],
+    ) -> Result<(), SandboxError> {
+        let features_json = serde_json::to_string(supported_features).unwrap_or_else(|_| "[]".into());
         let mount_script = format!(
             r#"
 (function() {{
@@ -278,7 +302,7 @@ impl QuickJsSandbox {
     instanceId: {inst},
     platform: "desktop",
     hostVersion: "2.4.0",
-    supportedFeatures: ["surface2d", "wasm_compute", "sfu_audio_meter", "payments"],
+    supportedFeatures: {features},
     user: {{ scopedId: {uid}, displayName: {uname} }},
     channel: {{ scopedId: {cid}, type: "channel" }},
     bridge: {{
@@ -296,6 +320,7 @@ impl QuickJsSandbox {
 }})();
 "#,
             inst = serde_json::to_string(instance_id).unwrap(),
+            features = features_json,
             uid = serde_json::to_string(user_id).unwrap(),
             uname = serde_json::to_string(display_name).unwrap(),
             cid = serde_json::to_string(channel_id).unwrap(),

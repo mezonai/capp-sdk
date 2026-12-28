@@ -179,7 +179,7 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 - **User-Gesture Gating:** `postCard` requires a fresh, single-use `user_gesture_token` issued by the host inside `UI_EVENT` from a genuine user tap/click (`< 5 seconds` TTL). Calls from `onMount`, timers, or background events are rejected by the host, preventing unsolicited channel spam.
 
 #### `ctx.caps.media`, `ctx.caps.payments` & `ctx.compute`
-- **`ctx.caps.media`:** Exposes `subscribeAudioMeter(onSample)` for opt-in voice RMS levels (`sfu_audio_meter` manifest capability) over `CAP_STREAM_CHUNK` / `CAP_CANCEL`, plus user-gesture-gated `pickMedia(options, { gestureToken })`.
+- **`ctx.caps.media`:** Exposes `subscribeAudioMeter(onSample)` for opt-in voice RMS levels (`sfu_audio_meter` manifest capability) over `CAP_STREAM_CHUNK` / `CAP_CANCEL`, user-gesture-gated `pickMedia(options, { gestureToken })`, and opt-in host-direct remote call camera metadata (`sfu_remote_video` manifest capability: `isRemoteVideoEnabled()`, `getRemoteVideoTracks()`, `subscribeRemoteVideoTracks(onUpdate)`). Sandbox code receives only opaque `trackId` + participant metadata—never raw video pixels or direct WebRTC handles—and binds `trackId` onto `<videoTile>` for direct host-side rendering alongside active Mezon calls.
 - **`ctx.caps.payments`:** Enforces `capabilities.payments`, valid single-use `user_gesture_token`, idempotency keys, and an explicit host confirmation sheet. **App Store / Play Store Compliance:** Digital goods and subscriptions on **iOS** and **Android** must route through `apple_iap` (StoreKit) and `google_play_billing` respectively; external checkout flows are rejected for digital goods on mobile platforms.
 - **`ctx.compute`:** Invokes exported functions from `integrity.wasm_compute` (`invoke(fnName, Uint8Array)`) via the narrow typed-array ABI with zero ambient imports and bounded fuel/timeout limits.
 
@@ -187,7 +187,7 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 
 ## 4. UI Primitives, Input, Scrolling & Assets
 
-### Retained UI Primitives (16 Core Primitives)
+### Retained UI Primitives (17 Core Primitives)
 
 | Category | Primitives | Key Capabilities |
 | :--- | :--- | :--- |
@@ -197,6 +197,7 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 | **Controls** | `button`, `input`, `switch` | Accessible buttons, host-owned IME-safe `input`, boolean toggle. |
 | **Overlays** | `modal`, `popover` | Host-managed portal overlays with Esc/back-button handling and focus trapping. |
 | **2D Graphics** | `surface2d` | Retained/immediate 2D vector & sprite canvas bound to the `MZ2D` binary ring (`surfaceRef`, `onFrame`). |
+| **Media** | `videoTile` | Host-direct muted read-only remote call video slot (`trackId`, `fit="cover" \| "contain"`, `mirror`, `quality="auto" \| "low" \| "medium" \| "high"`) gated by `sfu_remote_video`. |
 
 ### Host-Owned `input` Specification (Fixing IME and Bridge Lag)
 Driving a controlled text input across an asynchronous worker bridge causes dropped characters, cursor jumps, and broken IME composition—especially critical for **Vietnamese Telex/VNI** (`aa -> â`, `ow -> ơ`) and **CJK** composition.

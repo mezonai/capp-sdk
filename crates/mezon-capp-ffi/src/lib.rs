@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use mezon_capp_layout::LayoutDir;
-use mezon_capp_runtime::{HostLaunchConfig, CappHost};
+use mezon_capp_runtime::{CappHost, HostLaunchConfig, RemoteVideoTracksSnapshot};
 use serde_json::json;
 
 pub struct MzaHostHandle {
@@ -443,6 +443,55 @@ pub unsafe extern "C" fn mza_host_tree_snapshot_json(handle: *mut MzaHostHandle)
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn mza_host_set_remote_video_tracks_json(
+    handle: *mut MzaHostHandle,
+    snapshot_json: *const c_char,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &mut *handle;
+    let Ok(raw) = cstr_to_str(snapshot_json) else {
+        h.set_error("Invalid snapshot_json UTF-8".into());
+        return -1;
+    };
+    let snapshot: RemoteVideoTracksSnapshot = match serde_json::from_str(raw) {
+        Ok(s) => s,
+        Err(e) => {
+            h.set_error(format!("Invalid RemoteVideoTracksSnapshot JSON: {e}"));
+            return -1;
+        }
+    };
+    let Some(host) = &mut h.host else {
+        h.set_error("Host not initialized".into());
+        return -1;
+    };
+    match host.set_remote_video_tracks(snapshot) {
+        Ok(()) => 0,
+        Err(e) => {
+            h.set_error(e.to_string());
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn mza_host_video_tile_bindings_json(
+    handle: *mut MzaHostHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    let h = &*handle;
+    let Some(host) = &h.host else {
+        return std::ptr::null_mut();
+    };
+    let bindings = host.active_video_tile_bindings();
+    let json_str = serde_json::to_string(&bindings).unwrap_or_else(|_| "[]".into());
+    CString::new(json_str).map_or(std::ptr::null_mut(), |c| c.into_raw())
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn mza_host_last_error(handle: *const MzaHostHandle) -> *const c_char {
     if handle.is_null() {
         return std::ptr::null();
@@ -485,6 +534,135 @@ mod tests {
             );
             assert_eq!(rc, -1);
             assert!(!mza_host_last_error(h).is_null());
+            mza_host_destroy(h);
+        }
+    }
+
+    #[test]
+    fn ffi_remote_video_tracks_and_bindings() {
+        use mezon_capp_bundle::{
+            pack_mza, BundleInputFile, CappManifest, ManifestCapabilities, ResourceTier, UiMode,
+        };
+        use mezon_capp_wire::{
+            encode_commit, node_kind, prop_id, type_tag, DecodedTlv, PatchOp, TlvValue,
+        };
+
+        let commit = encode_commit(
+            1,
+            0,
+            &[
+                PatchOp::CreateNode {
+                    node_id: 1,
+                    kind: node_kind::VIDEO_TILE,
+                    parent_id: 0,
+                    index: 0,
+                },
+                PatchOp::PatchProps {
+                    node_id: 1,
+                    props: vec![DecodedTlv {
+                        prop_id: prop_id::TRACK_ID,
+                        type_tag: type_tag::STRING_REF,
+                        raw_bytes: vec![],
+                        value: TlvValue::StringRef {
+                            index: 0,
+                            text: "ffi-cam-1".into(),
+                        },
+                    }],
+                },
+            ],
+        );
+        let js = format!(
+            r#"
+globalThis.__MEZON_MOUNT__ = (cfg) => ({{
+  runtime: {{
+    triggerMount() {{ cfg.bridge.sendCommit(new Uint8Array({commit:?})); }},
+    flushNow() {{}},
+    receiveHostMessage() {{}},
+  }},
+  dispose() {{}},
+}});
+"#
+        );
+        let manifest = CappManifest {
+            id: "ai.mezon.ffi-video".into(),
+            version: "1.0.0".into(),
+            version_code: 1,
+            sdk_api_version: 1,
+            min_host_version: "2.4.0".into(),
+            ui_mode: UiMode::Retained,
+            entry: "dist/logic.bundle.js".into(),
+            requested_tier: ResourceTier::Standard,
+            capabilities: ManifestCapabilities {
+                kv_local_quota_mb: 1.0,
+                auth_audiences: vec![],
+                network_allowlist: vec![],
+                image_proxy_allowlist: vec![],
+                chat_card_post: false,
+                sfu_audio_meter: false,
+                sfu_remote_video: true,
+                payments: false,
+            },
+            assets: None,
+            integrity: None,
+            webview: None,
+        };
+        let mza = pack_mza(
+            &manifest,
+            &[BundleInputFile {
+                path: "dist/logic.bundle.js",
+                data: js.as_bytes(),
+                compress: false,
+            }],
+            None,
+        )
+        .unwrap();
+
+        unsafe {
+            let h = mza_host_create();
+            let inst = CString::new("ffi-inst").unwrap();
+            let uid = CString::new("u1").unwrap();
+            let uname = CString::new("User").unwrap();
+            let cid = CString::new("c1").unwrap();
+            let rc = mza_host_load_bundle(
+                h,
+                mza.as_ptr(),
+                mza.len(),
+                inst.as_ptr(),
+                uid.as_ptr(),
+                uname.as_ptr(),
+                cid.as_ptr(),
+                400.0,
+                600.0,
+                0,
+                std::ptr::null(),
+            );
+            assert_eq!(rc, 0);
+
+            let snap_on = CString::new(
+                r#"{"callActive":true,"tracks":[{"trackId":"ffi-cam-1","participantScopedId":"p1","displayName":"Peer","source":"camera","enabled":true,"muted":false}]}"#,
+            )
+            .unwrap();
+            assert_eq!(mza_host_set_remote_video_tracks_json(h, snap_on.as_ptr()), 0);
+
+            let bind_ptr = mza_host_video_tile_bindings_json(h);
+            assert!(!bind_ptr.is_null());
+            let bind_str = CStr::from_ptr(bind_ptr).to_str().unwrap().to_owned();
+            mza_host_string_free(bind_ptr);
+            let parsed: serde_json::Value = serde_json::from_str(&bind_str).unwrap();
+            assert_eq!(parsed[0]["trackId"], "ffi-cam-1");
+            assert_eq!(parsed[0]["authorized"], true);
+
+            let snap_muted = CString::new(
+                r#"{"callActive":true,"tracks":[{"trackId":"ffi-cam-1","participantScopedId":"p1","displayName":"Peer","source":"camera","enabled":true,"muted":true}]}"#,
+            )
+            .unwrap();
+            assert_eq!(mza_host_set_remote_video_tracks_json(h, snap_muted.as_ptr()), 0);
+            let bind_ptr2 = mza_host_video_tile_bindings_json(h);
+            let bind_str2 = CStr::from_ptr(bind_ptr2).to_str().unwrap().to_owned();
+            mza_host_string_free(bind_ptr2);
+            let parsed2: serde_json::Value = serde_json::from_str(&bind_str2).unwrap();
+            assert_eq!(parsed2[0]["authorized"], false);
+
             mza_host_destroy(h);
         }
     }

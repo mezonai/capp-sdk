@@ -68,7 +68,11 @@ fn validate_tlv(tlv: &DecodedTlv) -> Result<(), HostValidationError> {
         TlvValue::I32(v) => {
             if matches!(
                 tlv.prop_id,
-                prop_id::ITEM_COUNT | prop_id::OVERSCAN_COUNT | prop_id::MAX_LENGTH
+                prop_id::ITEM_COUNT
+                    | prop_id::OVERSCAN_COUNT
+                    | prop_id::MAX_LENGTH
+                    | prop_id::VIDEO_FIT
+                    | prop_id::VIDEO_QUALITY
             ) && *v < 0
             {
                 return Err(HostValidationError::Validation(format!(
@@ -214,6 +218,10 @@ impl HostTree {
 
         let mut staged = self.nodes.clone();
         let mut handler_count: usize = staged.values().map(|n| n.handlers.len()).sum();
+        let mut video_tile_count: usize = staged
+            .values()
+            .filter(|n| n.kind == node_kind::VIDEO_TILE)
+            .count();
         let mut diff = CommitDiff::default();
 
         for op in packet.ops {
@@ -225,11 +233,19 @@ impl HostTree {
                     if staged.contains_key(&node_id) {
                         return Err(HostValidationError::Validation(format!("Duplicate node_id {node_id}")));
                     }
-                    if !(node_kind::COLUMN..=node_kind::SURFACE_2D).contains(&kind) {
+                    if !(node_kind::COLUMN..=node_kind::VIDEO_TILE).contains(&kind) {
                         return Err(HostValidationError::Validation(format!("Unknown node kind {kind}")));
                     }
                     if staged.len() >= self.limits.max_nodes {
                         return Err(HostValidationError::Validation("max_nodes limit exceeded".into()));
+                    }
+                    if kind == node_kind::VIDEO_TILE {
+                        if video_tile_count >= self.limits.max_video_tiles {
+                            return Err(HostValidationError::Validation(
+                                "max_video_tiles limit exceeded".into(),
+                            ));
+                        }
+                        video_tile_count += 1;
                     }
                     let parent_depth = Self::depth_of(&staged, parent_id, self.limits.max_tree_depth)?;
                     if parent_depth + 1 > self.limits.max_tree_depth {
@@ -360,6 +376,9 @@ impl HostTree {
                     while let Some(cur_id) = stack.pop() {
                         if let Some(cur) = staged.remove(&cur_id) {
                             handler_count = handler_count.saturating_sub(cur.handlers.len());
+                            if cur.kind == node_kind::VIDEO_TILE {
+                                video_tile_count = video_tile_count.saturating_sub(1);
+                            }
                             for cid in cur.children {
                                 stack.push(cid);
                             }

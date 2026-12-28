@@ -23,7 +23,7 @@ This document defines platform verification criteria, runtime capability profile
 | Profile | Deliverables & Runtime Guarantees | Verification Criteria |
 | :--- | :--- | :--- |
 | **Retained UI Core** | Indexed `.mza` packer + Ed25519 two-layer signing + revocation list; Wire Protocol v1 (`MZUI`/`MZMS`, TLV properties, atomic commits, credit backpressure, structural DoS limits); cross-origin Web `<iframe>` + `QuickJS-ng`/`JSC`; `@mezon/capp-sdk` Signals + TSX + 16 primitives. | Golden patch-stream replay & layout snapshot suites pass across hosts; cold start `< 50 ms` warm on Desktop/Web. |
-| **2D Graphics, Audio & Core Wasm** | Side-channel `surface2d` (`MZ2D`) binary draw-command ring (`SURFACE_FRAME_TICK`) + Canvas2D / native surface replay; lazy Core Wasm (MVP) runtime (`CoreWasmComputeRunner` on Web, fuel-metered `wasmi` on Rust hosts); `ctx.caps.media` (`sfu_audio_meter` stream + gesture-gated `pickMedia`). | 60 Hz `surface2d` frames never stall button `ACK_COMMIT`; Wasm infinite loops halt cleanly when fuel is exhausted. |
+| **2D Graphics, Audio & Core Wasm** | Side-channel `surface2d` (`MZ2D`) binary draw-command ring (`SURFACE_FRAME_TICK`) + Canvas2D / native surface replay; lazy Core Wasm (MVP) runtime (`CoreWasmComputeRunner` on Web, fuel-metered `wasmi` on Rust hosts); `ctx.caps.media` (`sfu_audio_meter` stream, host-direct `sfu_remote_video` + `<videoTile>`, and gesture-gated `pickMedia`). | 60 Hz `surface2d` frames never stall button `ACK_COMMIT`; Wasm infinite loops halt cleanly when fuel is exhausted; remote call cameras render natively in `<videoTile>` without JS pixel readback. |
 | **WebView Stage & Commerce** | Dedicated `"ui_mode": "webview"` Stage/Modal shell (`WebViewStageManager` / `WebViewStageGuard`) for WebGL/WebGPU games with single-active-stage ceiling and inline ban; `ctx.caps.payments` with StoreKit IAP, Play Billing, idempotency, and confirmation sheets. | Game bundles run strictly isolated in `stage`/`modal` containers; mobile digital purchase checks enforce `apple_iap` / `google_play_billing`. |
 
 ---
@@ -36,7 +36,7 @@ This document defines platform verification criteria, runtime capability profile
 | `mezon-sdk dev` | Launches a local dual-origin **Host Simulator** with viewport/theme/RTL toggles and live `/app.mza`, `/bundle.js`, and `/manifest.json` endpoints. |
 | `mezon-sdk build` | Bundles TS/TSX via esbuild (or HTML entry for `"ui_mode": "webview"`), packs optional `wasm_compute` (`\0asm`), and emits an indexed `.mza` archive with per-chunk SHA-256 hashes. |
 | `mezon-sdk sign` | Signs the `.mza` header/manifest/TOC with developer and registry Ed25519 private keys. |
-| `mezon-sdk doctor` | Static + bundle audit flagging banned globals (`window`, `document`, `fetch`, `eval` in retained apps), ambient `caps` imports, invalid `mezon.app.json` / `wasm_compute`, hardcoded hex colors, missing `<For>` `key`s, and oversized assets. |
+| `mezon-sdk doctor` | Static + bundle audit flagging banned globals (`window`, `document`, `fetch`, `eval`, `RTCPeerConnection`, `getUserMedia` in retained apps), ambient `caps` imports, invalid `mezon.app.json` / `wasm_compute` / undeclared `sfu_remote_video` `<videoTile>`, hardcoded hex colors, missing `<For>` `key`s, and oversized assets. |
 
 ---
 

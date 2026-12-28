@@ -12,7 +12,7 @@ Capps fall into two fundamentally incompatible runtime categories. Trying to for
 
 | Aspect | `"ui_mode": "retained"` | `"ui_mode": "webview"` |
 | :--- | :--- | :--- |
-| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, charts, 2D canvases (`surface2d`). | Full 3D/physics games, Godot/Unity/Babylon.js/Pixi exports, WebGL/WebGPU scenes. |
+| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, charts, 2D canvases (`surface2d`), remote call camera tiles (`videoTile`). | Full 3D/physics games, Godot/Unity/Babylon.js/Pixi exports, WebGL/WebGPU scenes. |
 | **Placement** | Inline in chat threads, sidebars, popovers, modals. | Dedicated stage/modal container only (never inline in chat). |
 | **Rendering** | Native host widgets (`Shadow DOM`, `GPUI`, `Compose`/`Views`, `UIKit`). | Host WebView / Sandboxed `<iframe>` with WebGL/WebGPU. |
 | **Cold Start & RAM** | Target `< 50 ms` warm, `< 20 MB` RSS per instance. | Higher startup/memory overhead; strict single-active-stage limit (`maxActive = 1`). |
@@ -31,9 +31,9 @@ A unified raw GPU surface across Web, Desktop, and Mobile fails for two concrete
 
 | Concern | Web | Desktop (Rust GPUI) | Android | iOS |
 | :--- | :--- | :--- | :--- | :--- |
-| **Logic Sandbox** | Cross-origin sandboxed `<iframe>` + strict CSP (`connect-src 'none'`) + main-thread watchdog. | `QuickJS-ng` on dedicated worker thread with `JS_SetMemoryLimit` and `JS_SetInterruptHandler`. | `QuickJS-ng` / `libmezon_capp_ffi` worker thread with memory/interrupt limits. | `JavaScriptCore` / `QuickJS-ng` on dedicated background queue (App Store 4.7/2.5.2 compliant). |
+| **Logic Sandbox** | Cross-origin sandboxed `<iframe>` + strict CSP (`connect-src 'none'`) + main-thread watchdog. | `QuickJS-ng` on dedicated worker thread with `JS_SetMemoryLimit` and `JS_SetInterruptHandler`. | `QuickJS-ng` via shared C-FFI (`libmezon_capp_ffi` / `mezon_capp_ffi.h`, JNA in Kotlin; no JNI shims) with memory/interrupt limits. | `QuickJS-ng` (or `JavaScriptCore` fallback) via shared C-FFI (`libmezon_capp_ffi` / `mezon_capp_ffi.h`, direct Swift C import; App Store 4.7/2.5.2 compliant). |
 | **Optional Compute** | Core Wasm (MVP) via `CoreWasmComputeRunner` (zero imports, typed-array ABI). | Core Wasm (MVP) via `wasmi` with fuel metering (`WasmComputeEngine`). | Core Wasm (MVP) via `wasmi` interpreter (fuel-metered). | Core Wasm (MVP) via pure interpreter (`wasmi`, fuel-metered; **no JIT / no downloaded AOT**). |
-| **UI Renderer** | Direct keyed DOM applicator inside a **Shadow DOM** root (`<canvas>` for `surface2d`). | GPUI `Entity` holding `HashMap<NodeId, HostNode>` + **Taffy** layout + scoped `FocusHandle`/`KeyContext`. | Native Android Views / Jetpack Compose (`TextFieldState` / composing-safe `EditText`). | **UIKit** native controls (`UITextField` with `markedTextRange` IME guard) + `UIScrollView`. |
+| **UI Renderer** | Direct keyed DOM applicator inside a **Shadow DOM** root (`<canvas>` for `surface2d`, muted `<video>` for `videoTile`). | GPUI `Entity` holding `HashMap<NodeId, HostNode>` + **Taffy** layout + scoped `FocusHandle`/`KeyContext` + host-direct `videoTile` slot. | Native Android Views / Jetpack Compose (`TextFieldState` / composing-safe `EditText`) + host video slot. | **UIKit** native controls (`UITextField` with `markedTextRange` IME guard) + `UIScrollView` + host video container. |
 | **2D Surface (`surface2d`)** | `<canvas>` (Canvas2D) driven by `surface2d` (`MZ2D`) command ring. | GPUI canvas / Skia 2D draw-command replay. | Android `Canvas` / Skia draw-command replay. | CoreGraphics / Metal-backed `CALayer` draw-command replay. |
 | **Storage & Auth** | Origin-isolated / host-proxied AES-GCM store + Host Auth Broker (`ctx.caps.auth`). | OS keyring per-app DEK wrapping + encrypted SQLite + Host Auth Broker. | Android Keystore per-app DEK wrapping + encrypted SQLite + Host Auth Broker. | iOS Keychain per-app DEK wrapping + encrypted SQLite + Host Auth Broker. |
 
@@ -66,6 +66,7 @@ Using `QuickJS-ng` across all native targets provides deterministic ES2023+ sema
 - **iOS & Mobile Execution Constraints:** `MAP_JIT` is unavailable to third-party iOS apps, and Apple Guideline 2.5.2 prohibits downloading compiled native machine code. Consequently, mobile/native Core Wasm is strictly **interpreter-bound** (`wasmi` with fuel metering) and **cannot fall back to downloaded native binaries**. Document clearly to developers that Wasm compute is intended for bounded deterministic kernels (e.g., chess engines, CRDT merges, physics steps), not unbounded heavy compute.
 
 ### D. Native Host UI Renderer Rules
+- **iOS & Android Shared C-FFI (`mezon_capp_ffi.h`):** Both mobile reference hosts ([MezonCappHost.swift](../hosts/ios/MezonCappHost.swift) on iOS via Swift direct C import, and [MezonCappHost.kt](../hosts/android/MezonCappHost.kt) on Android via Kotlin/JNA) consume the exact same C-FFI ABI exported by [`crates/mezon-capp-ffi`](../crates/mezon-capp-ffi/include/mezon_capp_ffi.h) (`libmezon_capp_ffi`) with zero JNI `Java_*` shims.
 - **Web (`Shadow DOM` Direct Keyed DOM):** Do **not** place React behind the binary patch stream; reconciling a virtual DOM over an already-diffed patch stream wastes CPU and causes double state drift. Render a thin `<CappHost>` wrapper that attaches a closed/open **Shadow DOM** root (for strict CSS encapsulation) and applies binary opcodes directly to a `Map<NodeId, Element>` table.
 - **Desktop (Rust GPUI):**
   - Maintain a retained `HashMap<NodeId, HostNode>` arena inside a dedicated GPUI `Entity`, calling `cx.notify()` once per valid `END_COMMIT` / atomic frame commit.

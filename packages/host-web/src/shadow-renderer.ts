@@ -10,6 +10,8 @@ import {
   Surface2dOp,
   TokenId,
   TypeTag,
+  VideoFit,
+  VideoQuality,
   decodeSurface2dFrame,
   encodeControlMessage,
   tokenRadiusDp,
@@ -17,8 +19,15 @@ import {
   type DecodedTlvValue,
   type Surface2dCommand,
   type Surface2dFrame,
+  type WireLimits,
 } from "@mezon/capp-wire";
 import type { MzaReader } from "@mezon/capp-bundle";
+import type {
+  BoundVideoTileInfo,
+  RemoteVideoAttachBinding,
+  VideoFitName,
+  VideoQualityName,
+} from "./remote-video.js";
 import {
   SHADOW_STYLESHEET,
   tokenBorderColor,
@@ -33,6 +42,10 @@ export interface ShadowRendererOptions {
   imageProxyAllowlist?: string[];
   theme?: "light" | "dark" | "high-contrast";
   dir?: "ltr" | "rtl";
+  limits?: WireLimits;
+  sfuRemoteVideoEnabled?: boolean;
+  resolveRemoteVideoStream?: (trackId: string, quality: VideoQualityName) => unknown | null;
+  onAttachRemoteVideo?: (videoEl: HTMLVideoElement, binding: RemoteVideoAttachBinding) => void;
 }
 
 function defaultGestureMint(): bigint {
@@ -48,6 +61,8 @@ export class ShadowDomRenderer {
   private readonly inputComposing = new Map<number, boolean>();
   private readonly surfaceFrames = new Map<number, Surface2dFrame>();
   private readonly surfaceTickSeq = new Map<number, number>();
+  private readonly videoBindings = new Map<number, BoundVideoTileInfo>();
+  private authorizedVideoTrackIds: Set<string> | null = null;
   private eventSeq = 1;
   private readonly mintGesture: () => bigint;
 
@@ -55,7 +70,7 @@ export class ShadowDomRenderer {
     private readonly hostEl: HTMLElement,
     private readonly opts: ShadowRendererOptions
   ) {
-    this.tree = new HostTree();
+    this.tree = new HostTree(opts.limits);
     this.mintGesture = opts.mintGestureToken ?? defaultGestureMint;
     this.shadow = hostEl.attachShadow({ mode: "open" });
 
@@ -113,6 +128,9 @@ export class ShadowDomRenderer {
         const refNode = parentEl.children.item(idx) ?? null;
         parentEl.insertBefore(el, refNode);
       }
+      if (node.kind === NodeKind.VIDEO_TILE) {
+        this.syncVideoTileBinding(nodeId);
+      }
     }
 
     for (const nodeId of diff.updatedProps) {
@@ -132,7 +150,20 @@ export class ShadowDomRenderer {
     }
 
     for (const nodeId of diff.destroyed) {
+      const prevBinding = this.videoBindings.get(nodeId);
       const el = this.elements.get(nodeId);
+      if (prevBinding && el) {
+        const wasAttached = prevBinding.state === "active" || prevBinding.state === "bound";
+        this.detachVideoElement(
+          nodeId,
+          el as HTMLVideoElement,
+          prevBinding.fit,
+          prevBinding.mirror,
+          prevBinding.quality,
+          wasAttached
+        );
+      }
+      this.videoBindings.delete(nodeId);
       if (el) el.remove();
       this.elements.delete(nodeId);
       const blob = this.blobUrls.get(nodeId);
@@ -309,6 +340,34 @@ export class ShadowDomRenderer {
         canvas.width = 640;
         canvas.height = 400;
         el = canvas;
+        break;
+      }
+      case NodeKind.VIDEO_TILE: {
+        const video = doc.createElement("video");
+        video.className = "mz-video-tile";
+        video.autoplay = true;
+        video.muted = true;
+        video.controls = false;
+        video.setAttribute("autoplay", "");
+        video.setAttribute("playsinline", "");
+        video.setAttribute("muted", "");
+        if ("playsInline" in video) {
+          video.playsInline = true;
+        }
+        if ("disablePictureInPicture" in video) {
+          (video as HTMLVideoElement & { disablePictureInPicture?: boolean }).disablePictureInPicture = true;
+        }
+        video.dataset.videoState = "idle";
+        video.dataset.videoFit = "cover";
+        video.dataset.videoQuality = "auto";
+        video.dataset.mirror = "false";
+        video.addEventListener("click", () => {
+          const hid = this.tree.getNode(nodeId)?.handlers.get(EventKind.PRESS);
+          if (hid !== undefined) {
+            this.emitUiEvent(hid, nodeId, EventKind.PRESS, this.mintGesture(), []);
+          }
+        });
+        el = video;
         break;
       }
       default:
@@ -504,6 +563,18 @@ export class ShadowDomRenderer {
       el.textContent = `[${iconName.text}]`;
     }
 
+    if (node.kind === NodeKind.VIDEO_TILE) {
+      const fit = this.readVideoFit(nodeId);
+      const mirror = this.readVideoMirror(nodeId);
+      const quality = this.readVideoQuality(nodeId);
+      el.style.objectFit = fit;
+      el.dataset.videoFit = fit;
+      el.dataset.mirror = mirror ? "true" : "false";
+      el.style.transform = mirror ? "scaleX(-1)" : "";
+      el.dataset.videoQuality = quality;
+      this.syncVideoTileBinding(nodeId);
+    }
+
     // Accessibility attributes
     const role = props.get(PropId.ROLE)?.value;
     if (role?.tag === TypeTag.STRING_REF) el.setAttribute("role", role.text);
@@ -565,6 +636,141 @@ export class ShadowDomRenderer {
 
   getLastSurface2dFrame(nodeId: number): Surface2dFrame | undefined {
     return this.surfaceFrames.get(nodeId);
+  }
+
+  setAuthorizedRemoteVideoTracks(trackIds: Iterable<string> | null): void {
+    this.authorizedVideoTrackIds = trackIds === null ? null : new Set(trackIds);
+    for (const [nodeId, el] of this.elements.entries()) {
+      const node = this.tree.getNode(nodeId);
+      if (node?.kind === NodeKind.VIDEO_TILE && el) {
+        this.syncVideoTileBinding(nodeId);
+      }
+    }
+  }
+
+  getBoundVideoTiles(): BoundVideoTileInfo[] {
+    return Array.from(this.videoBindings.values()).map((b) => ({ ...b }));
+  }
+
+  private readVideoFit(nodeId: number): VideoFitName {
+    const fitVal = this.tree.getNode(nodeId)?.props.get(PropId.VIDEO_FIT)?.value;
+    return fitVal?.tag === TypeTag.I32 && fitVal.value === VideoFit.CONTAIN ? "contain" : "cover";
+  }
+
+  private readVideoQuality(nodeId: number): VideoQualityName {
+    const qVal = this.tree.getNode(nodeId)?.props.get(PropId.VIDEO_QUALITY)?.value;
+    if (qVal?.tag === TypeTag.I32) {
+      if (qVal.value === VideoQuality.LOW) return "low";
+      if (qVal.value === VideoQuality.MEDIUM) return "medium";
+      if (qVal.value === VideoQuality.HIGH) return "high";
+    }
+    return "auto";
+  }
+
+  private readVideoMirror(nodeId: number): boolean {
+    const mVal = this.tree.getNode(nodeId)?.props.get(PropId.MIRROR)?.value;
+    return mVal?.tag === TypeTag.BOOL && mVal.value;
+  }
+
+  private detachVideoElement(
+    nodeId: number,
+    videoEl: HTMLVideoElement,
+    fit: VideoFitName,
+    mirror: boolean,
+    quality: VideoQualityName,
+    wasAttached: boolean
+  ): void {
+    (videoEl as unknown as { srcObject: unknown }).srcObject = null;
+    if (wasAttached && this.opts.onAttachRemoteVideo) {
+      this.opts.onAttachRemoteVideo(videoEl, {
+        nodeId,
+        trackId: null,
+        fit,
+        mirror,
+        quality,
+      });
+    }
+  }
+
+  private syncVideoTileBinding(nodeId: number): void {
+    const node = this.tree.getNode(nodeId);
+    const el = this.elements.get(nodeId);
+    if (!node || !el || node.kind !== NodeKind.VIDEO_TILE) return;
+    const videoEl = el as HTMLVideoElement;
+    videoEl.muted = true;
+    videoEl.controls = false;
+
+    const fit = this.readVideoFit(nodeId);
+    const mirror = this.readVideoMirror(nodeId);
+    const quality = this.readVideoQuality(nodeId);
+    const trackProp = node.props.get(PropId.TRACK_ID)?.value;
+    const trackId = trackProp?.tag === TypeTag.STRING_REF ? trackProp.text : null;
+    const prev = this.videoBindings.get(nodeId);
+    const wasAttached = prev?.state === "active" || prev?.state === "bound";
+
+    if (!this.opts.sfuRemoteVideoEnabled) {
+      this.detachVideoElement(nodeId, videoEl, fit, mirror, quality, wasAttached);
+      delete videoEl.dataset.trackId;
+      videoEl.dataset.videoState = "denied";
+      this.videoBindings.set(nodeId, {
+        nodeId,
+        trackId: null,
+        fit,
+        mirror,
+        quality,
+        state: "denied",
+      });
+      return;
+    }
+
+    if (
+      !trackId ||
+      (this.authorizedVideoTrackIds !== null && !this.authorizedVideoTrackIds.has(trackId))
+    ) {
+      this.detachVideoElement(nodeId, videoEl, fit, mirror, quality, wasAttached);
+      if (trackId) {
+        videoEl.dataset.trackId = trackId;
+      } else {
+        delete videoEl.dataset.trackId;
+      }
+      const nextState: BoundVideoTileInfo["state"] = trackId ? "unavailable" : "idle";
+      videoEl.dataset.videoState = nextState;
+      this.videoBindings.set(nodeId, {
+        nodeId,
+        trackId,
+        fit,
+        mirror,
+        quality,
+        state: nextState,
+      });
+      return;
+    }
+
+    videoEl.dataset.trackId = trackId;
+    let nextState: BoundVideoTileInfo["state"] = "bound";
+    if (this.opts.onAttachRemoteVideo) {
+      this.opts.onAttachRemoteVideo(videoEl, {
+        nodeId,
+        trackId,
+        fit,
+        mirror,
+        quality,
+      });
+      nextState = "active";
+    } else if (this.opts.resolveRemoteVideoStream) {
+      const stream = this.opts.resolveRemoteVideoStream(trackId, quality) ?? null;
+      (videoEl as unknown as { srcObject: unknown }).srcObject = stream;
+      nextState = stream ? "active" : "unavailable";
+    }
+    videoEl.dataset.videoState = nextState;
+    this.videoBindings.set(nodeId, {
+      nodeId,
+      trackId,
+      fit,
+      mirror,
+      quality,
+      state: nextState,
+    });
   }
 
   applySurface2dPacket(packetBytes: Uint8Array): Surface2dFrame {

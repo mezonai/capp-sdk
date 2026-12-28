@@ -38,7 +38,7 @@ Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)*
 | [`@mezon/capp-bundle`](packages/bundle) | Signed indexed `.mza` (`MZA1`/`MZAS`) archive packer, reader, and manifest validator |
 | [`@mezon/capp-host-web`](packages/host-web) | Web Shadow DOM renderer, capability broker, and browser-pure host export |
 
-Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `mezon-capp-bundle`, `mezon-capp-layout`, `mezon-capp-runtime`, `mezon-capp-ffi`) with reference adapters under [`hosts/`](hosts/).
+Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `mezon-capp-bundle`, `mezon-capp-layout`, `mezon-capp-runtime`, `mezon-capp-ffi`), and mobile reference adapters under [`hosts/`](hosts/) (Swift direct C import on iOS and Kotlin/JNA on Android) both consume the single C-FFI ABI in [`mezon_capp_ffi.h`](crates/mezon-capp-ffi/include/mezon_capp_ffi.h) with zero JNI shims.
 
 ---
 

@@ -19,19 +19,122 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
+import com.sun.jna.Library
+import com.sun.jna.Native
+import com.sun.jna.NativeLong
+import com.sun.jna.Pointer
+import com.sun.jna.ptr.NativeLongByReference
+
+typealias MzaHostHandle = Pointer
 
 /**
- * JNI bridge targeting `crates/mezon-capp-ffi` (`libmezon_capp_ffi.so`).
+ * Direct C-FFI binding matching `crates/mezon-capp-ffi/include/mezon_capp_ffi.h` (`libmezon_capp_ffi`).
+ */
+internal interface MezonCappCffi : Library {
+    fun mza_host_create(): Pointer?
+    fun mza_host_destroy(handle: Pointer?)
+    fun mza_host_load_bundle(
+        handle: Pointer?,
+        mza_ptr: ByteArray?,
+        mza_len: NativeLong,
+        instance_id: String,
+        user_id: String,
+        display_name: String,
+        channel_id: String,
+        viewport_width: Float,
+        viewport_height: Float,
+        require_signatures: Byte,
+        trusted_keys_json: String?
+    ): Int
+    fun mza_host_dispatch_press(handle: Pointer?, node_id: Int): Int
+    fun mza_host_dispatch_switch(handle: Pointer?, node_id: Int, checked: Byte): Int
+    fun mza_host_dispatch_submit(handle: Pointer?, node_id: Int): Int
+    fun mza_host_dispatch_visible_range(
+        handle: Pointer?,
+        node_id: Int,
+        start_index: Int,
+        end_index: Int
+    ): Int
+    fun mza_host_dispatch_dismiss(handle: Pointer?, node_id: Int): Int
+    fun mza_host_commit_input(
+        handle: Pointer?,
+        node_id: Int,
+        text_utf8: String,
+        ime_composing: Byte
+    ): Int
+    fun mza_host_update_env(
+        handle: Pointer?,
+        viewport_width: Float,
+        viewport_height: Float,
+        is_rtl: Byte,
+        theme_token_set: Byte,
+        locale_utf8: String
+    ): Int
+    fun mza_host_compute_layout_json(handle: Pointer?): Pointer?
+    fun mza_host_tree_snapshot_json(handle: Pointer?): Pointer?
+    fun mza_host_take_posted_cards_json(handle: Pointer?): Pointer?
+    fun mza_host_set_remote_video_tracks_json(handle: Pointer?, snapshot_json: String): Int
+    fun mza_host_video_tile_bindings_json(handle: Pointer?): Pointer?
+    fun mza_host_submit_surface2d(
+        handle: Pointer?,
+        packet_ptr: ByteArray?,
+        packet_len: NativeLong
+    ): Int
+    fun mza_host_take_surface2d_json(handle: Pointer?): Pointer?
+    fun mza_host_invoke_wasm(
+        handle: Pointer?,
+        fn_name: String,
+        input_ptr: ByteArray?,
+        input_len: NativeLong,
+        out_len: NativeLongByReference
+    ): Pointer?
+    fun mza_host_read_asset(
+        handle: Pointer?,
+        asset_path: String,
+        out_len: NativeLongByReference
+    ): Pointer?
+    fun mza_host_bytes_free(ptr: Pointer?, len: NativeLong)
+    fun mza_host_last_error(handle: Pointer?): Pointer?
+    fun mza_host_string_free(ptr: Pointer?)
+}
+
+/**
+ * Direct C-FFI bridge (via JNA) targeting `crates/mezon-capp-ffi` (`libmezon_capp_ffi.so`).
  */
 object MezonCappNativeBridge {
-    init {
-        System.loadLibrary("mezon_capp_ffi")
+    private val cffi: MezonCappCffi by lazy {
+        Native.load("mezon_capp_ffi", MezonCappCffi::class.java)
     }
 
-    external fun hostCreate(): Long
-    external fun hostDestroy(handle: Long)
-    external fun hostLoadBundle(
-        handle: Long,
+    private fun readAndFreeString(ptr: Pointer?, fallback: String = ""): String {
+        if (ptr == null) return fallback
+        try {
+            return ptr.getString(0, "UTF-8")
+        } finally {
+            cffi.mza_host_string_free(ptr)
+        }
+    }
+
+    private fun readAndFreeBytes(ptr: Pointer?, outLen: NativeLongByReference): ByteArray? {
+        if (ptr == null) return null
+        val len = outLen.value.toLong()
+        try {
+            if (len <= 0L) return ByteArray(0)
+            return ptr.getByteArray(0, len.toInt())
+        } finally {
+            cffi.mza_host_bytes_free(ptr, outLen.value)
+        }
+    }
+
+    fun hostCreate(): MzaHostHandle =
+        cffi.mza_host_create() ?: error("mza_host_create returned null")
+
+    fun hostDestroy(handle: MzaHostHandle) {
+        cffi.mza_host_destroy(handle)
+    }
+
+    fun hostLoadBundle(
+        handle: MzaHostHandle,
         mzaBytes: ByteArray,
         instanceId: String,
         userId: String,
@@ -40,25 +143,112 @@ object MezonCappNativeBridge {
         viewportWidth: Float,
         viewportHeight: Float,
         requireSignatures: Boolean,
-        trustedKeysJson: String
-    ): Int
-    external fun hostDispatchPress(handle: Long, nodeId: Int): Int
-    external fun hostDispatchSwitch(handle: Long, nodeId: Int, checked: Boolean): Int
-    external fun hostDispatchSubmit(handle: Long, nodeId: Int): Int
-    external fun hostDispatchVisibleRange(handle: Long, nodeId: Int, startIndex: Int, endIndex: Int): Int
-    external fun hostDispatchDismiss(handle: Long, nodeId: Int): Int
-    external fun hostCommitInput(handle: Long, nodeId: Int, text: String, imeComposing: Boolean): Int
-    external fun hostUpdateEnv(
-        handle: Long,
+        trustedKeysJson: String?
+    ): Int {
+        val ptrArg = if (mzaBytes.isEmpty()) null else mzaBytes
+        return cffi.mza_host_load_bundle(
+            handle,
+            ptrArg,
+            NativeLong(mzaBytes.size.toLong()),
+            instanceId,
+            userId,
+            displayName,
+            channelId,
+            viewportWidth,
+            viewportHeight,
+            if (requireSignatures) 1.toByte() else 0.toByte(),
+            trustedKeysJson
+        )
+    }
+
+    fun hostDispatchPress(handle: MzaHostHandle, nodeId: Int): Int =
+        cffi.mza_host_dispatch_press(handle, nodeId)
+
+    fun hostDispatchSwitch(handle: MzaHostHandle, nodeId: Int, checked: Boolean): Int =
+        cffi.mza_host_dispatch_switch(handle, nodeId, if (checked) 1.toByte() else 0.toByte())
+
+    fun hostDispatchSubmit(handle: MzaHostHandle, nodeId: Int): Int =
+        cffi.mza_host_dispatch_submit(handle, nodeId)
+
+    fun hostDispatchVisibleRange(
+        handle: MzaHostHandle,
+        nodeId: Int,
+        startIndex: Int,
+        endIndex: Int
+    ): Int = cffi.mza_host_dispatch_visible_range(handle, nodeId, startIndex, endIndex)
+
+    fun hostDispatchDismiss(handle: MzaHostHandle, nodeId: Int): Int =
+        cffi.mza_host_dispatch_dismiss(handle, nodeId)
+
+    fun hostCommitInput(
+        handle: MzaHostHandle,
+        nodeId: Int,
+        text: String,
+        imeComposing: Boolean
+    ): Int = cffi.mza_host_commit_input(handle, nodeId, text, if (imeComposing) 1.toByte() else 0.toByte())
+
+    fun hostUpdateEnv(
+        handle: MzaHostHandle,
         viewportWidth: Float,
         viewportHeight: Float,
         isRtl: Boolean,
         themeTokenSet: Int,
         locale: String
-    ): Int
-    external fun hostTreeSnapshotJson(handle: Long): String
-    external fun hostTakePostedCardsJson(handle: Long): String
-    external fun hostReadAsset(handle: Long, assetPath: String): ByteArray?
+    ): Int = cffi.mza_host_update_env(
+        handle,
+        viewportWidth,
+        viewportHeight,
+        if (isRtl) 1.toByte() else 0.toByte(),
+        themeTokenSet.toByte(),
+        locale
+    )
+
+    fun hostComputeLayoutJson(handle: MzaHostHandle): String =
+        readAndFreeString(cffi.mza_host_compute_layout_json(handle), "[]")
+
+    fun hostTreeSnapshotJson(handle: MzaHostHandle): String =
+        readAndFreeString(cffi.mza_host_tree_snapshot_json(handle), "{}")
+
+    fun hostTakePostedCardsJson(handle: MzaHostHandle): String =
+        readAndFreeString(cffi.mza_host_take_posted_cards_json(handle), "[]")
+
+    fun hostSetRemoteVideoTracksJson(handle: MzaHostHandle, snapshotJson: String): Int =
+        cffi.mza_host_set_remote_video_tracks_json(handle, snapshotJson)
+
+    fun hostVideoTileBindingsJson(handle: MzaHostHandle): String =
+        readAndFreeString(cffi.mza_host_video_tile_bindings_json(handle), "[]")
+
+    fun hostSubmitSurface2d(handle: MzaHostHandle, packet: ByteArray): Int {
+        val ptrArg = if (packet.isEmpty()) null else packet
+        return cffi.mza_host_submit_surface2d(handle, ptrArg, NativeLong(packet.size.toLong()))
+    }
+
+    fun hostTakeSurface2dJson(handle: MzaHostHandle): String =
+        readAndFreeString(cffi.mza_host_take_surface2d_json(handle), "[]")
+
+    fun hostInvokeWasm(handle: MzaHostHandle, fnName: String, input: ByteArray): ByteArray? {
+        val outLen = NativeLongByReference()
+        val inPtr = if (input.isEmpty()) null else input
+        val ptr = cffi.mza_host_invoke_wasm(
+            handle,
+            fnName,
+            inPtr,
+            NativeLong(input.size.toLong()),
+            outLen
+        )
+        return readAndFreeBytes(ptr, outLen)
+    }
+
+    fun hostReadAsset(handle: MzaHostHandle, assetPath: String): ByteArray? {
+        val outLen = NativeLongByReference()
+        val ptr = cffi.mza_host_read_asset(handle, assetPath, outLen)
+        return readAndFreeBytes(ptr, outLen)
+    }
+
+    fun hostLastError(handle: MzaHostHandle): String? {
+        val ptr = cffi.mza_host_last_error(handle) ?: return null
+        return ptr.getString(0, "UTF-8")
+    }
 }
 
 object NodeKind {
@@ -78,6 +268,8 @@ object NodeKind {
     const val SWITCH = 13
     const val MODAL = 14
     const val POPOVER = 15
+    const val SURFACE_2D = 16
+    const val VIDEO_TILE = 17
 }
 
 @Stable
@@ -102,6 +294,11 @@ class HostNodeState(
     var toneToken by mutableIntStateOf(0)
     var radiusDp by mutableFloatStateOf(0f)
     var accessibilityLabel by mutableStateOf<String?>(null)
+    var trackId by mutableStateOf<String?>(null)
+    var videoFit by mutableStateOf("cover")
+    var videoMirror by mutableStateOf(false)
+    var videoQuality by mutableStateOf("auto")
+    var videoAuthorized by mutableStateOf(false)
     val children = mutableStateListOf<Int>()
 
     // Host-owned Compose 1.7+ TextFieldState keeps IME composition intact across async worker commits.
@@ -119,10 +316,11 @@ class HostNodeState(
 
 @Composable
 fun MezonCappHostView(
-    hostHandle: Long,
+    hostHandle: MzaHostHandle,
     nodes: Map<Int, HostNodeState>,
     darkTheme: Boolean,
-    onVisibleRangeChange: (nodeId: Int, startIndex: Int, endIndex: Int) -> Unit
+    onVisibleRangeChange: (nodeId: Int, startIndex: Int, endIndex: Int) -> Unit,
+    onRenderVideoTile: (@Composable (node: HostNodeState, modifier: Modifier) -> Unit)? = null
 ) {
     val root = nodes[0] ?: return
     RenderNode(
@@ -130,7 +328,8 @@ fun MezonCappHostView(
         nodes = nodes,
         darkTheme = darkTheme,
         hostHandle = hostHandle,
-        onVisibleRangeChange = onVisibleRangeChange
+        onVisibleRangeChange = onVisibleRangeChange,
+        onRenderVideoTile = onRenderVideoTile
     )
 }
 
@@ -148,8 +347,9 @@ private fun RenderNode(
     node: HostNodeState,
     nodes: Map<Int, HostNodeState>,
     darkTheme: Boolean,
-    hostHandle: Long,
+    hostHandle: MzaHostHandle,
     onVisibleRangeChange: (nodeId: Int, startIndex: Int, endIndex: Int) -> Unit,
+    onRenderVideoTile: (@Composable (node: HostNodeState, modifier: Modifier) -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     var mod = modifier
@@ -173,7 +373,7 @@ private fun RenderNode(
                 for (cid in node.children) {
                     val child = nodes[cid] ?: continue
                     val childMod = if (child.weight > 0f) Modifier.weight(child.weight) else Modifier
-                    RenderNode(child, nodes, darkTheme, hostHandle, onVisibleRangeChange, childMod)
+                    RenderNode(child, nodes, darkTheme, hostHandle, onVisibleRangeChange, onRenderVideoTile, childMod)
                 }
             }
         }
@@ -186,14 +386,14 @@ private fun RenderNode(
                 for (cid in node.children) {
                     val child = nodes[cid] ?: continue
                     val childMod = if (child.weight > 0f) Modifier.weight(child.weight) else Modifier
-                    RenderNode(child, nodes, darkTheme, hostHandle, onVisibleRangeChange, childMod)
+                    RenderNode(child, nodes, darkTheme, hostHandle, onVisibleRangeChange, onRenderVideoTile, childMod)
                 }
             }
         }
         NodeKind.STACK -> {
             Box(modifier = mod) {
                 for (cid in node.children) {
-                    nodes[cid]?.let { RenderNode(it, nodes, darkTheme, hostHandle, onVisibleRangeChange) }
+                    nodes[cid]?.let { RenderNode(it, nodes, darkTheme, hostHandle, onVisibleRangeChange, onRenderVideoTile) }
                 }
             }
         }
@@ -206,7 +406,7 @@ private fun RenderNode(
                         onVisibleRangeChange(node.id, idx, (idx + 10).coerceAtMost(node.itemCount))
                     }
                     nodes[node.children[idx]]?.let {
-                        RenderNode(it, nodes, darkTheme, hostHandle, onVisibleRangeChange)
+                        RenderNode(it, nodes, darkTheme, hostHandle, onVisibleRangeChange, onRenderVideoTile)
                     }
                 }
             }
@@ -264,14 +464,37 @@ private fun RenderNode(
         }
         NodeKind.MODAL, NodeKind.POPOVER -> {
             if (node.open) {
-                Dialog(onDismissRequest = {}) {
+                Dialog(onDismissRequest = { MezonCappNativeBridge.hostDispatchDismiss(hostHandle, node.id) }) {
                     Surface(shape = RoundedCornerShape(12.dp)) {
                         Column(modifier = Modifier.padding(16.dp)) {
                             for (cid in node.children) {
-                                nodes[cid]?.let { RenderNode(it, nodes, darkTheme, hostHandle, onVisibleRangeChange) }
+                                nodes[cid]?.let { RenderNode(it, nodes, darkTheme, hostHandle, onVisibleRangeChange, onRenderVideoTile) }
                             }
                         }
                     }
+                }
+            }
+        }
+        NodeKind.SURFACE_2D -> {
+            Box(modifier = mod.fillMaxWidth().height(200.dp).background(Color.Black.copy(alpha = 0.08f)))
+        }
+        NodeKind.VIDEO_TILE -> {
+            if (onRenderVideoTile != null) {
+                onRenderVideoTile(node, mod)
+            } else {
+                Box(
+                    modifier = mod
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .background(Color.Black.copy(alpha = 0.85f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val label = if (node.videoAuthorized && node.trackId != null) {
+                        "Remote Video: ${node.trackId}"
+                    } else {
+                        "Video Unavailable"
+                    }
+                    Text(text = label, color = Color.White)
                 }
             }
         }

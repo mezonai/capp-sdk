@@ -27,6 +27,7 @@ export function initProject(targetDir: string, appId = "ai.mezon.sample-app"): v
       image_proxy_allowlist: [],
       chat_card_post: true,
       sfu_audio_meter: false,
+      sfu_remote_video: false,
       payments: false,
     },
     assets: {

@@ -22,10 +22,13 @@ const BANNED_GLOBALS = [
   { name: "Function", re: /\bnew\s+Function\b/ },
   { name: "XMLHttpRequest", re: /\bXMLHttpRequest\b/ },
   { name: "WebSocket", re: /\bnew\s+WebSocket\b/ },
+  { name: "RTCPeerConnection", re: /\b(?:RTCPeerConnection|webkitRTCPeerConnection)\b/ },
+  { name: "getUserMedia", re: /\bgetUserMedia\b/ },
 ];
 
 const AMBIENT_CAPS_IMPORT_RE = /import\s*\{[^}]*\bcaps\b[^}]*\}\s*from\s*["']@mezon\/capp-sdk["']/;
 const HEX_COLOR_RE = /["']#[0-9a-fA-F]{3,8}["']/;
+const VIDEO_TILE_RE = /<videoTile\b/;
 
 function scanFiles(dir: string, exts: string[], out: string[]): void {
   if (!fs.existsSync(dir)) return;
@@ -77,10 +80,14 @@ export function runDoctor(projectDir: string): DoctorReport {
 
   const srcFiles: string[] = [];
   scanFiles(path.join(projectDir, "src"), [".ts", ".tsx"], srcFiles);
+  let usesVideoTile = false;
 
   for (const file of srcFiles) {
     const rel = path.relative(projectDir, file);
     const code = fs.readFileSync(file, "utf8");
+    if (VIDEO_TILE_RE.test(code)) {
+      usesVideoTile = true;
+    }
 
     if (AMBIENT_CAPS_IMPORT_RE.test(code)) {
       findings.push({
@@ -124,6 +131,15 @@ export function runDoctor(projectDir: string): DoctorReport {
   }
 
   if (manifest) {
+    if (usesVideoTile && !manifest.capabilities.sfu_remote_video) {
+      findings.push({
+        severity: "error",
+        code: "MISSING_SFU_REMOTE_VIDEO_CAP",
+        message: "<videoTile> requires capabilities.sfu_remote_video: true in mezon.app.json",
+        file: "mezon.app.json",
+      });
+    }
+
     if (manifest.integrity?.wasm_compute) {
       const wasmPath = path.join(projectDir, manifest.integrity.wasm_compute);
       if (!fs.existsSync(wasmPath)) {

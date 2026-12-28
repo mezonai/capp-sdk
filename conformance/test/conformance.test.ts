@@ -25,7 +25,7 @@ import {
   signRevocationList,
   verifyRevocationList,
 } from "@mezon/capp-bundle";
-import { buildProject, runDoctor, signCommand } from "@mezon/capp-cli";
+import { buildProject, initProject, runDoctor, signCommand } from "@mezon/capp-cli";
 import { ShadowDomRenderer } from "@mezon/capp-host-web";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -240,5 +240,148 @@ test("Cross-Platform Surface2D MZ2D Binary Conformance: TS <-> Rust round-trip",
   assert.equal(roundTripped.commands[4]?.op, Surface2dOp.DRAW_TEXT);
   if (roundTripped.commands[4]?.op === Surface2dOp.DRAW_TEXT) {
     assert.equal(roundTripped.commands[4].text, "Tiếng Việt MZ2D!");
+  }
+});
+
+test("Cross-Platform Remote Video Conformance: TS Capp -> .mza -> Rust QuickJS-ng + Taffy -> Web Shadow DOM replay", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-conf-video-"));
+  try {
+    const appDir = path.join(tmpDir, "chess-video-app");
+    initProject(appDir, "ai.mezon.conf-chess-video");
+    const manifestPath = path.join(appDir, "mezon.app.json");
+    const manifestJson = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, any>;
+    manifestJson.capabilities.sfu_remote_video = true;
+    fs.writeFileSync(manifestPath, JSON.stringify(manifestJson, null, 2));
+
+    fs.writeFileSync(
+      path.join(appDir, "src/app.tsx"),
+      `import { defineApp, createSignal, Show } from "@mezon/capp-sdk";
+
+export default defineApp({
+  setup(ctx) {
+    const [activeTrack, setActiveTrack] = createSignal<string | null>(null);
+
+    ctx.onMount(() => {
+      if (!ctx.caps.media.isRemoteVideoEnabled()) return;
+      ctx.caps.media.subscribeRemoteVideoTracks((snap) => {
+        const cam = snap.callActive
+          ? snap.tracks.find((t) => t.enabled && !t.muted)
+          : undefined;
+        setActiveTrack(cam ? cam.trackId : null);
+      });
+    });
+
+    return () => (
+      <column gap="sm" width="fill">
+        <text key="status" value={activeTrack() ? "Camera Live" : "No Video"} />
+        <Show when={activeTrack()}>
+          {(tid) => (
+            <videoTile
+              key="cam-tile"
+              trackId={tid}
+              fit="contain"
+              mirror={true}
+              quality="high"
+            />
+          )}
+        </Show>
+      </column>
+    );
+  },
+});
+`,
+      "utf8"
+    );
+
+    const doctor = runDoctor(appDir);
+    assert.equal(doctor.ok, true, JSON.stringify(doctor.findings));
+
+    const built = await buildProject(appDir);
+    const rawOut = execFileSync(
+      "cargo",
+      [
+        "run",
+        "-q",
+        "-p",
+        "mezon-capp-runtime",
+        "--bin",
+        "conformance_runner",
+        "--",
+        "--verify-remote-video",
+        built.mzaPath,
+      ],
+      { cwd: repoRoot, encoding: "utf8" }
+    );
+
+    const rustOut = JSON.parse(rawOut) as {
+      manifest_id: string;
+      commit_seq: number;
+      node_count: number;
+      bindings_active: Array<{
+        nodeId: number;
+        trackId: string | null;
+        authorized: boolean;
+        fit: string;
+        mirror: boolean;
+        quality: string;
+        rect: { width: number; height: number };
+      }>;
+      bindings_disabled: Array<unknown>;
+      commits_b64: string[];
+    };
+
+    assert.equal(rustOut.manifest_id, "ai.mezon.conf-chess-video");
+    assert.equal(rustOut.bindings_active.length, 1);
+    assert.equal(rustOut.bindings_active[0]?.trackId, "track-cam-1");
+    assert.equal(rustOut.bindings_active[0]?.authorized, true);
+    assert.equal(rustOut.bindings_active[0]?.fit, "contain");
+    assert.equal(rustOut.bindings_active[0]?.mirror, true);
+    assert.equal(rustOut.bindings_active[0]?.quality, "high");
+    assert.ok((rustOut.bindings_active[0]?.rect.width ?? 0) > 0);
+    assert.ok((rustOut.bindings_active[0]?.rect.height ?? 0) > 0);
+    assert.equal(rustOut.bindings_disabled.length, 0);
+    assert.ok(rustOut.commits_b64.length >= 3);
+
+    // Replay the exact commit stream onto Web ShadowDomRenderer
+    const win = new Window();
+    const doc = win.document as unknown as Document;
+    const mountEl = doc.createElement("div");
+    doc.body.appendChild(mountEl);
+
+    const streamObj = new win.MediaStream();
+    const renderer = new ShadowDomRenderer(mountEl, {
+      sendControlMessage: () => {},
+      limits: STANDARD_LIMITS,
+      sfuRemoteVideoEnabled: true,
+      resolveRemoteVideoStream: (tid) => (tid === "track-cam-1" ? streamObj : null),
+    });
+
+    // Apply initial mount commit + camera-on commit
+    renderer.setAuthorizedRemoteVideoTracks(["track-cam-1"]);
+    renderer.applyCommit(new Uint8Array(Buffer.from(rustOut.commits_b64[0]!, "base64")));
+    renderer.applyCommit(new Uint8Array(Buffer.from(rustOut.commits_b64[1]!, "base64")));
+
+    const videoEl = renderer.getElement(rustOut.bindings_active[0]!.nodeId) as unknown as HTMLVideoElement & {
+      srcObject: unknown;
+    };
+    assert.equal(videoEl.tagName.toLowerCase(), "video");
+    assert.equal(videoEl.muted, true);
+    assert.equal(videoEl.dataset.trackId, "track-cam-1");
+    assert.equal(videoEl.dataset.videoFit, "contain");
+    assert.equal(videoEl.dataset.mirror, "true");
+    assert.equal(videoEl.dataset.videoQuality, "high");
+    assert.equal(videoEl.dataset.videoState, "active");
+    assert.equal(videoEl.srcObject, streamObj);
+
+    // Replay remaining commits (camera turned off -> Show removes videoTile)
+    renderer.setAuthorizedRemoteVideoTracks([]);
+    for (let i = 2; i < rustOut.commits_b64.length; i++) {
+      renderer.applyCommit(new Uint8Array(Buffer.from(rustOut.commits_b64[i]!, "base64")));
+    }
+    assert.equal(renderer.getHostTree().commitSeq, rustOut.commit_seq);
+    assert.equal(renderer.getHostTree().nodeCount, rustOut.node_count);
+    assert.equal(renderer.getBoundVideoTiles().length, 0);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

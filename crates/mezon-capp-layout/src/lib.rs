@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use mezon_capp_wire::{
-    node_kind, prop_id, size_mode, token_id, HostNode, HostTree, TlvValue,
+    node_kind, prop_id, size_mode, token_id, video_fit, video_quality, HostNode, HostTree,
+    TlvValue,
 };
 use serde::Serialize;
 use taffy::prelude::*;
@@ -132,6 +133,10 @@ fn build_style(node: &HostNode, dir: LayoutDir) -> Style {
         node_kind::SURFACE_2D => {
             style.size.width = Dimension::Percent(1.0);
             style.size.height = Dimension::Length(200.0);
+        }
+        node_kind::VIDEO_TILE => {
+            style.size.width = Dimension::Percent(1.0);
+            style.size.height = Dimension::Length(180.0);
         }
         node_kind::MODAL | node_kind::POPOVER => {
             let open = node
@@ -356,6 +361,10 @@ pub mod gpui_adapter {
         pub variant: Option<String>,
         pub src: Option<String>,
         pub icon_name: Option<String>,
+        pub track_id: Option<String>,
+        pub video_fit: Option<String>,
+        pub video_mirror: bool,
+        pub video_quality: Option<String>,
         pub item_count: Option<i32>,
         pub estimated_item_size: Option<f32>,
         pub accessibility_label: Option<String>,
@@ -494,6 +503,19 @@ pub mod gpui_adapter {
                         TlvValue::F32(v) => Some(v),
                         _ => None,
                     });
+                    let video_fit_str = node.props.get(&prop_id::VIDEO_FIT).and_then(|t| match t.value {
+                        TlvValue::I32(video_fit::CONTAIN) => Some("contain".to_owned()),
+                        TlvValue::I32(video_fit::COVER) => Some("cover".to_owned()),
+                        _ => None,
+                    });
+                    let video_quality_str =
+                        node.props.get(&prop_id::VIDEO_QUALITY).and_then(|t| match t.value {
+                            TlvValue::I32(video_quality::LOW) => Some("low".to_owned()),
+                            TlvValue::I32(video_quality::MEDIUM) => Some("medium".to_owned()),
+                            TlvValue::I32(video_quality::HIGH) => Some("high".to_owned()),
+                            TlvValue::I32(video_quality::AUTO) => Some("auto".to_owned()),
+                            _ => None,
+                        });
 
                     Some(GpuiElementDescriptor {
                         node_id: id,
@@ -513,6 +535,10 @@ pub mod gpui_adapter {
                         variant,
                         src: get_str(prop_id::SRC),
                         icon_name: get_str(prop_id::ICON_NAME),
+                        track_id: get_str(prop_id::TRACK_ID),
+                        video_fit: video_fit_str,
+                        video_mirror: get_bool(prop_id::MIRROR),
+                        video_quality: video_quality_str,
                         item_count,
                         estimated_item_size,
                         accessibility_label: get_str(prop_id::ACCESSIBILITY_LABEL),

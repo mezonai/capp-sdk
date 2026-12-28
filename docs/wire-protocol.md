@@ -104,7 +104,7 @@ Sent by the host after applying a commit on the next frame/vsync.
   - `cap_id` maps to `kv` (`1`), `auth` (`2`), `net` (`3`), `chat` (`4`), `media` (`5`), `payments` (`6`), `log` (`7`), and `compute` (`8`).
 - **`CAP_RESULT` (Host -> Sandbox):** `req_id: u32, status: u16, payload_tlv`
   - Status codes cleanly distinguish `OK`, `PERMISSION_DENIED`, `GESTURE_REQUIRED`, `QUOTA_EXCEEDED`, `RATE_LIMITED`, `SSRF_BLOCKED`, `INVALID_ARGS`, and `HOST_ERROR`.
-- **`CAP_STREAM_CHUNK` / `CAP_CANCEL`:** Used for WebSocket frames, chunked network streaming, and `sfu_audio_meter` subscriptions so apps can cancel in-flight requests on unmount.
+- **`CAP_STREAM_CHUNK` / `CAP_CANCEL`:** Used for WebSocket frames, chunked network streaming, `sfu_audio_meter`, and `sfu_remote_video` track-state subscriptions (`CapId.MEDIA` methods `3` and `4`) so apps can cancel in-flight requests on unmount.
 - **`SURFACE_FRAME_TICK` (`0x13`, Host -> Sandbox):** Delivered exclusively to mounted, visible `<surface2d>` nodes (`node_id: u32, frame_seq: u32, timestamp_ms: f64, width_dp: f32, height_dp: f32`).
 
 ---
@@ -136,6 +136,7 @@ A compromised or buggy capp must never crash, OOM, or deadlock the host UI threa
 | `max_patch_bytes_per_commit` | `256 KB` | Reject commit before decoding ops. |
 | `max_string_bytes` | `64 KB` per string entry; `128 KB` total string table per commit | Reject commit. |
 | `max_handlers` | `4,096` bound handlers per instance | Reject commit. |
+| `max_video_tiles` | `4` (`0` when `sfu_remote_video` disabled; `9` elevated) | Reject commit creating excessive `<videoTile>` nodes. |
 | **DAG Acyclicity** | `MOVE_NODE` cannot parent a node under its own descendant | Reject commit immediately. |
 | **Parent & Index Bounds** | `parent_id` must exist; `index <= current_children.len()` | Reject commit; never clamp silently. |
 | **Numeric Sanity** | `NaN`, `+/-Infinity`, and negative dimensions rejected in `PATCH_PROPS` | Reject commit (prevents Taffy/CSS/Compose NaN crashes). |

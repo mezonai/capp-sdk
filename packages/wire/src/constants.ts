@@ -52,6 +52,7 @@ export const NodeKind = {
   MODAL: 14,
   POPOVER: 15,
   SURFACE_2D: 16,
+  VIDEO_TILE: 17,
 } as const;
 export type NodeKind = (typeof NodeKind)[keyof typeof NodeKind];
 
@@ -98,6 +99,20 @@ export const SizeMode = {
 } as const;
 export type SizeMode = (typeof SizeMode)[keyof typeof SizeMode];
 
+export const VideoFit = {
+  COVER: 0,
+  CONTAIN: 1,
+} as const;
+export type VideoFit = (typeof VideoFit)[keyof typeof VideoFit];
+
+export const VideoQuality = {
+  AUTO: 0,
+  LOW: 1,
+  MEDIUM: 2,
+  HIGH: 3,
+} as const;
+export type VideoQuality = (typeof VideoQuality)[keyof typeof VideoQuality];
+
 export const PropId = {
   WIDTH: 1,
   HEIGHT: 2,
@@ -134,6 +149,10 @@ export const PropId = {
   ESTIMATED_ITEM_SIZE: 39,
   OVERSCAN_COUNT: 40,
   INCLUDE_COMPOSING: 41,
+  TRACK_ID: 42,
+  VIDEO_FIT: 43,
+  MIRROR: 44,
+  VIDEO_QUALITY: 45,
   ROLE: 50,
   ACCESSIBILITY_LABEL: 51,
   ACCESSIBILITY_HINT: 52,
@@ -318,6 +337,7 @@ export interface WireLimits {
   maxStringBytes: number;
   maxStringTableBytes: number;
   maxHandlers: number;
+  maxVideoTiles: number;
 }
 
 export const STANDARD_LIMITS: WireLimits = {
@@ -327,6 +347,7 @@ export const STANDARD_LIMITS: WireLimits = {
   maxStringBytes: 64 * 1024,
   maxStringTableBytes: 128 * 1024,
   maxHandlers: 4_096,
+  maxVideoTiles: 4,
 };
 
 export const ELEVATED_LIMITS: WireLimits = {
@@ -336,6 +357,7 @@ export const ELEVATED_LIMITS: WireLimits = {
   maxStringBytes: 64 * 1024,
   maxStringTableBytes: 256 * 1024,
   maxHandlers: 8_192,
+  maxVideoTiles: 9,
 };
 
 export const ViewportClass = {

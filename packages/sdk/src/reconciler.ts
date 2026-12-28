@@ -6,6 +6,8 @@ import {
   Surface2dOp,
   TOKEN_NAME_TO_ID,
   TypeTag,
+  VideoFit,
+  VideoQuality,
   type Surface2dCommand,
   type TlvEntry,
   type TlvValue,
@@ -33,6 +35,7 @@ const NODE_KIND_MAP: Record<string, number> = {
   modal: NodeKind.MODAL,
   popover: NodeKind.POPOVER,
   surface2d: NodeKind.SURFACE_2D,
+  videoTile: NodeKind.VIDEO_TILE,
 };
 
 const PROP_NAME_MAP: Record<string, number> = {
@@ -71,6 +74,10 @@ const PROP_NAME_MAP: Record<string, number> = {
   estimatedItemSize: PropId.ESTIMATED_ITEM_SIZE,
   overscanCount: PropId.OVERSCAN_COUNT,
   includeComposing: PropId.INCLUDE_COMPOSING,
+  trackId: PropId.TRACK_ID,
+  fit: PropId.VIDEO_FIT,
+  mirror: PropId.MIRROR,
+  quality: PropId.VIDEO_QUALITY,
   role: PropId.ROLE,
   accessibilityLabel: PropId.ACCESSIBILITY_LABEL,
   accessibilityHint: PropId.ACCESSIBILITY_HINT,
@@ -94,6 +101,13 @@ const EVENT_PROP_MAP: Record<string, number> = {
 const ALIGN_MAP: Record<string, number> = { start: 0, center: 1, end: 2, stretch: 3 };
 const JUSTIFY_MAP: Record<string, number> = { start: 0, center: 1, end: 2, "space-between": 3 };
 const OVERFLOW_MAP: Record<string, number> = { visible: 0, clip: 1 };
+const VIDEO_FIT_MAP: Record<string, number> = { cover: VideoFit.COVER, contain: VideoFit.CONTAIN };
+const VIDEO_QUALITY_MAP: Record<string, number> = {
+  auto: VideoQuality.AUTO,
+  low: VideoQuality.LOW,
+  medium: VideoQuality.MEDIUM,
+  high: VideoQuality.HIGH,
+};
 
 function encodePropToTlv(propName: string, propId: number, raw: unknown): TlvValue {
   if (raw === undefined || raw === null) {
@@ -122,6 +136,12 @@ function encodePropToTlv(propName: string, propId: number, raw: unknown): TlvVal
   }
   if (propId === PropId.OVERFLOW && typeof raw === "string") {
     return { tag: TypeTag.I32, value: OVERFLOW_MAP[raw] ?? 0 };
+  }
+  if (propId === PropId.VIDEO_FIT && typeof raw === "string") {
+    return { tag: TypeTag.I32, value: VIDEO_FIT_MAP[raw] ?? VideoFit.COVER };
+  }
+  if (propId === PropId.VIDEO_QUALITY && typeof raw === "string") {
+    return { tag: TypeTag.I32, value: VIDEO_QUALITY_MAP[raw] ?? VideoQuality.AUTO };
   }
 
   // Semantic token lookup for surface, tone, border, radius, gap, padding*, variant (text)

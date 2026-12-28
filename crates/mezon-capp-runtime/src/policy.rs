@@ -7,6 +7,7 @@ use base64::Engine;
 use mezon_capp_bundle::{sha256_bytes, sign_ed25519, verify_ed25519, CappManifest};
 use rand::rngs::OsRng;
 use rand::RngCore;
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
@@ -244,14 +245,47 @@ impl ChatGestureGuard {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RemoteVideoTrackSource {
+    Camera,
+    Screen,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteVideoTrack {
+    pub track_id: String,
+    pub participant_scoped_id: String,
+    pub display_name: String,
+    pub source: RemoteVideoTrackSource,
+    pub enabled: bool,
+    pub muted: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_speaking: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RemoteVideoTracksSnapshot {
+    pub call_active: bool,
+    pub tracks: Vec<RemoteVideoTrack>,
+}
+
 pub struct MediaPolicyGuard {
     sfu_audio_meter_enabled: bool,
+    sfu_remote_video_enabled: bool,
 }
 
 impl MediaPolicyGuard {
-    pub fn new(sfu_audio_meter_enabled: bool) -> Self {
+    pub fn new(sfu_audio_meter_enabled: bool, sfu_remote_video_enabled: bool) -> Self {
         Self {
             sfu_audio_meter_enabled,
+            sfu_remote_video_enabled,
         }
     }
 
@@ -262,6 +296,29 @@ impl MediaPolicyGuard {
             ));
         }
         Ok(())
+    }
+
+    pub fn check_remote_video(&self) -> Result<(), PolicyError> {
+        if !self.sfu_remote_video_enabled {
+            return Err(PolicyError::Denied(
+                "sfu_remote_video disabled in manifest".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn is_remote_video_enabled(&self) -> bool {
+        self.sfu_remote_video_enabled
+    }
+
+    pub fn is_track_authorized(&self, snapshot: &RemoteVideoTracksSnapshot, track_id: &str) -> bool {
+        self.sfu_remote_video_enabled
+            && snapshot.call_active
+            && !track_id.is_empty()
+            && snapshot
+                .tracks
+                .iter()
+                .any(|t| t.enabled && !t.muted && t.track_id == track_id)
     }
 
     pub fn check_media_picker(

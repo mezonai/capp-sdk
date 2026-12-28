@@ -9,10 +9,13 @@ import {
   NodeKind,
   Opcode,
   PropId,
+  STANDARD_LIMITS,
   SizeMode,
   Surface2dOp,
   TokenId,
   TypeTag,
+  VideoFit,
+  VideoQuality,
   decodeControlMessage,
   encodeCommit,
   encodeControlMessage,
@@ -547,4 +550,213 @@ test("ShadowDomRenderer surface2d canvas, CoreWasmComputeRunner, media/payments 
   );
   s1.close();
   assert.equal(stageMgr.current, null);
+});
+
+test("ShadowDomRenderer, CapabilityBroker, and BrowserCappHost enforce sfu_remote_video host-direct videoTile", async () => {
+  const { BrowserCappHost } = await import("../src/browser.js");
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+
+  // 1. Fail-closed when sfu_remote_video is disabled
+  const deniedContainer = doc.createElement("div");
+  const deniedRenderer = new ShadowDomRenderer(deniedContainer, {
+    sendControlMessage: () => {},
+    sfuRemoteVideoEnabled: false,
+  });
+  deniedRenderer.applyCommit(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.VIDEO_TILE, parentId: 0, index: 0 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 1,
+        props: [{ propId: PropId.TRACK_ID, value: { tag: TypeTag.STRING_REF, value: "cam-secret" } }],
+      },
+    ])
+  );
+  const deniedVideo = deniedRenderer.getElement(1) as unknown as HTMLVideoElement;
+  assert.equal(deniedVideo.tagName.toLowerCase(), "video");
+  assert.equal(deniedVideo.muted, true);
+  assert.equal(deniedVideo.controls, false);
+  assert.equal(deniedVideo.dataset.videoState, "denied");
+  assert.equal(deniedRenderer.getBoundVideoTiles()[0]?.state, "denied");
+  assert.equal(deniedRenderer.getBoundVideoTiles()[0]?.trackId, null);
+
+  // 2. ShadowDomRenderer authorized attach/detach lifecycle
+  const fakeStreamA = new win.MediaStream();
+  const activeContainer = doc.createElement("div");
+  const renderer = new ShadowDomRenderer(activeContainer, {
+    sendControlMessage: () => {},
+    sfuRemoteVideoEnabled: true,
+    resolveRemoteVideoStream: (trackId) => (trackId === "cam-a" ? fakeStreamA : null),
+  });
+  renderer.setAuthorizedRemoteVideoTracks(["cam-a"]);
+  renderer.applyCommit(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.VIDEO_TILE, parentId: 0, index: 0 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 1,
+        props: [
+          { propId: PropId.TRACK_ID, value: { tag: TypeTag.STRING_REF, value: "cam-a" } },
+          { propId: PropId.VIDEO_FIT, value: { tag: TypeTag.I32, value: VideoFit.CONTAIN } },
+          { propId: PropId.MIRROR, value: { tag: TypeTag.BOOL, value: true } },
+          { propId: PropId.VIDEO_QUALITY, value: { tag: TypeTag.I32, value: VideoQuality.HIGH } },
+        ],
+      },
+    ])
+  );
+  const videoEl = renderer.getElement(1) as unknown as HTMLVideoElement & { srcObject: unknown };
+  assert.equal(videoEl.muted, true);
+  assert.equal(videoEl.dataset.videoState, "active");
+  assert.equal(videoEl.dataset.videoFit, "contain");
+  assert.equal(videoEl.dataset.mirror, "true");
+  assert.equal(videoEl.dataset.videoQuality, "high");
+  assert.equal(videoEl.srcObject, fakeStreamA);
+
+  // Spoofed/off track detaches immediately
+  renderer.setAuthorizedRemoteVideoTracks([]);
+  assert.equal(videoEl.dataset.videoState, "unavailable");
+  assert.equal(videoEl.srcObject, null);
+
+  // Re-enabled re-attaches
+  renderer.setAuthorizedRemoteVideoTracks(["cam-a"]);
+  assert.equal(videoEl.dataset.videoState, "active");
+  assert.equal(videoEl.srcObject, fakeStreamA);
+
+  // 3. CapabilityBroker MEDIA methods 3 & 4 + CAP_CANCEL + permission denied
+  const authKeys = generateEd25519KeyPair();
+  const deniedBroker = new CapabilityBroker({
+    manifest: makeManifest(),
+    userId: "u1",
+    channelId: "c1",
+    authPrivateKeyHex: authKeys.privateKeyHex,
+    authPublicKeyHex: authKeys.publicKeyHex,
+  });
+  const deniedResp = decodeControlMessage(
+    (await deniedBroker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 10,
+        capId: CapId.MEDIA,
+        methodId: 3,
+        userGestureToken: 0n,
+        payload: "{}",
+      })
+    ))!
+  );
+  assert.ok(deniedResp.type === ControlMsgType.CAP_RESULT && deniedResp.status === CapStatus.PERMISSION_DENIED);
+
+  const videoManifest: CappManifest = {
+    ...makeManifest(),
+    capabilities: { ...makeManifest().capabilities, sfu_remote_video: true },
+  };
+  const broker = new CapabilityBroker({
+    manifest: videoManifest,
+    userId: "u1",
+    channelId: "c1",
+    authPrivateKeyHex: authKeys.privateKeyHex,
+    authPublicKeyHex: authKeys.publicKeyHex,
+  });
+  const subRes = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 11,
+        capId: CapId.MEDIA,
+        methodId: 4,
+        userGestureToken: 0n,
+        payload: "{}",
+      })
+    ))!
+  );
+  assert.ok(subRes.type === ControlMsgType.CAP_RESULT && subRes.status === CapStatus.OK);
+  const videoChunks = broker.setRemoteVideoTracks({
+    callActive: true,
+    tracks: [
+      {
+        trackId: "cam-a",
+        participantScopedId: "p-1",
+        displayName: "Peer",
+        source: "camera",
+        enabled: true,
+        muted: false,
+      },
+    ],
+  });
+  assert.equal(videoChunks.length, 1);
+  assert.equal(broker.isRemoteVideoTrackAuthorized("cam-a"), true);
+  assert.equal(broker.isRemoteVideoTrackAuthorized("cam-spoof"), false);
+
+  await broker.handleCapCallBytes(encodeControlMessage({ type: ControlMsgType.CAP_CANCEL, reqId: 11 }));
+  assert.equal(broker.setRemoteVideoTracks({ callActive: false, tracks: [] }).length, 0);
+
+  // 4. BrowserCappHost end-to-end stream + DOM binding + maxVideoTiles=0 when disabled
+  const disabledHost = new BrowserCappHost(doc.createElement("div"), makeManifest(), () => {});
+  assert.throws(
+    () =>
+      disabledHost.applyCommit(
+        encodeCommit(1, 0, [
+          { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.VIDEO_TILE, parentId: 0, index: 0 },
+        ])
+      ),
+    /Video tile count exceeds limit 0/
+  );
+
+  const hostOutbound: Uint8Array[] = [];
+  const browserStream = new win.MediaStream();
+  const hostEl = doc.createElement("div");
+  const browserHost = new BrowserCappHost(
+    hostEl,
+    videoManifest,
+    (b) => hostOutbound.push(b),
+    {
+      resolveRemoteVideoStream: (tid) => (tid === "cam-live" ? browserStream : null),
+    }
+  );
+  assert.equal(browserHost.renderer.getHostTree().limits.maxVideoTiles, STANDARD_LIMITS.maxVideoTiles);
+
+  await browserHost.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 21,
+      capId: CapId.MEDIA,
+      methodId: 4,
+      userGestureToken: 0n,
+      payload: "{}",
+    })
+  );
+  // Expect CAP_RESULT + initial CAP_STREAM_CHUNK (seq 1)
+  assert.equal(hostOutbound.length, 2);
+  const initChunk = decodeControlMessage(hostOutbound[1]!);
+  assert.ok(initChunk.type === ControlMsgType.CAP_STREAM_CHUNK && initChunk.seq === 1);
+
+  browserHost.applyCommit(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.VIDEO_TILE, parentId: 0, index: 0 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 1,
+        props: [{ propId: PropId.TRACK_ID, value: { tag: TypeTag.STRING_REF, value: "cam-live" } }],
+      },
+    ])
+  );
+  const hostVideo = browserHost.renderer.getElement(1) as unknown as HTMLVideoElement & { srcObject: unknown };
+  assert.equal(hostVideo.dataset.videoState, "unavailable");
+
+  browserHost.setRemoteVideoTracks({
+    callActive: true,
+    tracks: [
+      {
+        trackId: "cam-live",
+        participantScopedId: "p-live",
+        displayName: "Live User",
+        source: "camera",
+        enabled: true,
+        muted: false,
+      },
+    ],
+  });
+  assert.equal(hostVideo.dataset.videoState, "active");
+  assert.equal(hostVideo.srcObject, browserStream);
+  assert.equal(hostOutbound.length, 4); // ACK_COMMIT + CAP_RESULT + seq 1 + seq 2
 });

@@ -71,6 +71,7 @@ The manifest declares app identity, version constraints, UI mode, capabilities, 
     "image_proxy_allowlist": ["https://cdn.example.com"],
     "chat_card_post": true,
     "sfu_audio_meter": false,
+    "sfu_remote_video": false,
     "payments": false
   },
   "assets": {
@@ -97,6 +98,7 @@ The manifest declares app identity, version constraints, UI mode, capabilities, 
   - `image_proxy_allowlist`: External image origins allowed through the host media proxy (empty `[]` restricts images to `asset://` bundled assets).
   - `chat_card_post`: Enables user-gesture-gated `ctx.caps.chat.postCard`.
   - `sfu_audio_meter`: Opt-in RMS voice level feed via `ctx.caps.media`.
+  - `sfu_remote_video`: Opt-in host-direct remote call camera display via `ctx.caps.media` + `<videoTile>` (defaults to `false`; read-only and always muted).
   - `payments`: Opt-in native commerce capability via `ctx.caps.payments`.
 
 ---
@@ -111,6 +113,7 @@ Capps **cannot raise their own sandbox limits** via manifest configuration. The 
 | `frame_patch_ms` | `4 ms` | `6 ms` | Host telemetry + automatic throttling / crash after repeated overruns. |
 | `tick_timeout_ms` | `50 ms` | `100 ms` | `JS_SetInterruptHandler` (`QuickJS-ng`); Web main-thread heartbeat `terminate()`. |
 | `max_nodes` | `3,000` | `8,000` | Wire protocol validator rejects commits exceeding count. |
+| `max_video_tiles` | `4` (`0` if `sfu_remote_video` false) | `9` (`0` if `sfu_remote_video` false) | Wire protocol validator rejects commits exceeding active `<videoTile>` cap. |
 | `max_tree_depth` | `64` | `96` | Wire protocol validator rejects deep nesting. |
 | `max_kv_mb` | `16 MB` | `32 MB` | Encrypted SQLite/LMDB write quota check (`kv_local_quota_mb` clamped here). |
 | `max_bundle_uncompressed_mb` | `20 MB` | `40 MB` | `.mza` TOC & decompressor hard cap. |
@@ -140,4 +143,5 @@ Capps **cannot raise their own sandbox limits** via manifest configuration. The 
 | **Identity Spoofing to External Backends** | App sends `ctx.user.scopedId` directly in JSON to its backend, letting attackers forge another user's ID. | Apps fetch short-lived Mezon-signed JWTs via **`ctx.caps.auth.getToken({ audience })`** and verify the JWT signature server-side. |
 | **Host UI Thread OOM / Stack Overflow** | App emits 100,000 nodes, depth 5,000 nesting, `MOVE_NODE` cycles, or `NaN` sizes to crash GPUI/Compose/iOS. | Host validates every commit atomically against strict structural limits (`max_nodes`, `max_tree_depth`, DAG cycle check, finite floats) before touching UI widgets. |
 | **Infinite JS Loop / CPU Starvation** | App executes `while (true) {}` to freeze client UI or drain battery. | Worker runs off main UI thread; `QuickJS-ng` fires `JS_SetInterruptHandler` at `tick_timeout_ms`; Web host terminates unresponsive `<iframe>` via heartbeat watchdog. |
+| **Unauthorized Video / Camera Snooping** | App creates `<videoTile>` with forged `trackId` or attempts direct `RTCPeerConnection`/`getUserMedia` access. | `mezon-sdk doctor` blocks WebRTC/camera globals; `<videoTile>` is host-direct, read-only, muted, capped by `max_video_tiles`, and binds only tracks authorized by an active call + `sfu_remote_video: true`. |
 | **Mobile App Store Rejection** | Apple rejects iOS app for dynamic native code execution (2.5.2), unapproved capp runtime (4.7), or bypassing IAP for digital goods. | Early App Store review gate for embedded JS engine + signed `.mza`; zero JIT/downloaded AOT Wasm on iOS (`wasmi` interpreter); all digital payments routed through StoreKit IAP / Google Play Billing. |

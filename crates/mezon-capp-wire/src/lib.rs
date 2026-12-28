@@ -211,4 +211,112 @@ mod tests {
             }
         ));
     }
+
+    #[test]
+    fn video_tile_round_trip_and_max_video_tiles_enforcement() {
+        let mut limits = STANDARD_LIMITS;
+        limits.max_video_tiles = 2;
+        let mut tree = HostTree::new(limits);
+
+        let p1 = encode_commit(
+            1,
+            0,
+            &[
+                PatchOp::CreateNode {
+                    node_id: 1,
+                    kind: node_kind::COLUMN,
+                    parent_id: 0,
+                    index: 0,
+                },
+                PatchOp::CreateNode {
+                    node_id: 2,
+                    kind: node_kind::VIDEO_TILE,
+                    parent_id: 1,
+                    index: 0,
+                },
+                PatchOp::PatchProps {
+                    node_id: 2,
+                    props: vec![
+                        DecodedTlv {
+                            prop_id: prop_id::TRACK_ID,
+                            type_tag: type_tag::STRING_REF,
+                            raw_bytes: vec![],
+                            value: TlvValue::StringRef {
+                                index: 0,
+                                text: "cam-1".into(),
+                            },
+                        },
+                        DecodedTlv {
+                            prop_id: prop_id::VIDEO_FIT,
+                            type_tag: type_tag::I32,
+                            raw_bytes: vec![],
+                            value: TlvValue::I32(video_fit::CONTAIN),
+                        },
+                        DecodedTlv {
+                            prop_id: prop_id::MIRROR,
+                            type_tag: type_tag::BOOL,
+                            raw_bytes: vec![],
+                            value: TlvValue::Bool(true),
+                        },
+                        DecodedTlv {
+                            prop_id: prop_id::VIDEO_QUALITY,
+                            type_tag: type_tag::I32,
+                            raw_bytes: vec![],
+                            value: TlvValue::I32(video_quality::HIGH),
+                        },
+                    ],
+                },
+                PatchOp::CreateNode {
+                    node_id: 3,
+                    kind: node_kind::VIDEO_TILE,
+                    parent_id: 1,
+                    index: 1,
+                },
+            ],
+        );
+        tree.apply_commit_bytes(&p1).unwrap();
+        assert_eq!(tree.get_node(2).unwrap().kind, node_kind::VIDEO_TILE);
+
+        // 3rd video_tile must fail atomically without keeping node 4 text
+        let p_overflow = encode_commit(
+            2,
+            0,
+            &[
+                PatchOp::CreateNode {
+                    node_id: 4,
+                    kind: node_kind::TEXT,
+                    parent_id: 1,
+                    index: 2,
+                },
+                PatchOp::CreateNode {
+                    node_id: 5,
+                    kind: node_kind::VIDEO_TILE,
+                    parent_id: 1,
+                    index: 3,
+                },
+            ],
+        );
+        assert!(tree.apply_commit_bytes(&p_overflow).is_err());
+        assert!(tree.get_node(4).is_none());
+
+        // Destroy node 3 reclaims a slot
+        tree.apply_commit_bytes(&encode_commit(
+            2,
+            0,
+            &[PatchOp::DestroySubtree { node_id: 3 }],
+        ))
+        .unwrap();
+        tree.apply_commit_bytes(&encode_commit(
+            3,
+            0,
+            &[PatchOp::CreateNode {
+                node_id: 6,
+                kind: node_kind::VIDEO_TILE,
+                parent_id: 1,
+                index: 1,
+            }],
+        ))
+        .unwrap();
+        assert_eq!(tree.get_node(6).unwrap().kind, node_kind::VIDEO_TILE);
+    }
 }

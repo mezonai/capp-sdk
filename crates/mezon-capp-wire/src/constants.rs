@@ -49,6 +49,7 @@ pub mod node_kind {
     pub const MODAL: u16 = 14;
     pub const POPOVER: u16 = 15;
     pub const SURFACE_2D: u16 = 16;
+    pub const VIDEO_TILE: u16 = 17;
 }
 
 pub mod surface2d_op {
@@ -90,6 +91,18 @@ pub mod size_mode {
     pub const DP: u8 = 2;
 }
 
+pub mod video_fit {
+    pub const COVER: i32 = 0;
+    pub const CONTAIN: i32 = 1;
+}
+
+pub mod video_quality {
+    pub const AUTO: i32 = 0;
+    pub const LOW: i32 = 1;
+    pub const MEDIUM: i32 = 2;
+    pub const HIGH: i32 = 3;
+}
+
 pub mod prop_id {
     pub const WIDTH: u16 = 1;
     pub const HEIGHT: u16 = 2;
@@ -126,6 +139,10 @@ pub mod prop_id {
     pub const ESTIMATED_ITEM_SIZE: u16 = 39;
     pub const OVERSCAN_COUNT: u16 = 40;
     pub const INCLUDE_COMPOSING: u16 = 41;
+    pub const TRACK_ID: u16 = 42;
+    pub const VIDEO_FIT: u16 = 43;
+    pub const MIRROR: u16 = 44;
+    pub const VIDEO_QUALITY: u16 = 45;
     pub const ROLE: u16 = 50;
     pub const ACCESSIBILITY_LABEL: u16 = 51;
     pub const ACCESSIBILITY_HINT: u16 = 52;
@@ -172,6 +189,10 @@ pub mod prop_id {
                 | ESTIMATED_ITEM_SIZE
                 | OVERSCAN_COUNT
                 | INCLUDE_COMPOSING
+                | TRACK_ID
+                | VIDEO_FIT
+                | MIRROR
+                | VIDEO_QUALITY
                 | ROLE
                 | ACCESSIBILITY_LABEL
                 | ACCESSIBILITY_HINT
@@ -302,6 +323,7 @@ pub struct WireLimits {
     pub max_string_bytes: usize,
     pub max_string_table_bytes: usize,
     pub max_handlers: usize,
+    pub max_video_tiles: usize,
 }
 
 pub const STANDARD_LIMITS: WireLimits = WireLimits {
@@ -311,6 +333,7 @@ pub const STANDARD_LIMITS: WireLimits = WireLimits {
     max_string_bytes: 64 * 1024,
     max_string_table_bytes: 128 * 1024,
     max_handlers: 4_096,
+    max_video_tiles: 4,
 };
 
 pub const ELEVATED_LIMITS: WireLimits = WireLimits {
@@ -320,4 +343,5 @@ pub const ELEVATED_LIMITS: WireLimits = WireLimits {
     max_string_bytes: 64 * 1024,
     max_string_table_bytes: 256 * 1024,
     max_handlers: 8_192,
+    max_video_tiles: 9,
 };
