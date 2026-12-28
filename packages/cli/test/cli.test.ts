@@ -19,6 +19,8 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
 
   try {
     initProject(appDir, "ai.mezon.cli-demo");
+    assert.ok(fs.existsSync(path.join(appDir, "package.json")));
+    assert.ok(fs.existsSync(path.join(appDir, ".gitignore")));
     const built = await buildProject(appDir);
     assert.ok(fs.existsSync(built.mzaPath));
 
@@ -55,13 +57,24 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
     assert.ok(badReport.findings.some((f) => f.code === "BANNED_GLOBAL_WINDOW"));
     assert.ok(badReport.findings.some((f) => f.code === "HARDCODED_COLOR"));
 
-    // Start dual-origin dev server & verify strict CSP on sandbox origin
+    // Start dual-origin dev server & verify strict CSP on sandbox origin + .mza & bundle serving
     const devHandle = await startDevServer(appDir, 0, 0);
     try {
       assert.notEqual(new URL(devHandle.hostUrl).origin, new URL(devHandle.sandboxUrl).origin);
       const sbResp = await fetch(devHandle.sandboxUrl);
       assert.equal(sbResp.status, 200);
       assert.match(sbResp.headers.get("content-security-policy") ?? "", /connect-src 'none'/);
+
+      const mzaResp = await fetch(`${devHandle.hostUrl}/app.mza`);
+      assert.equal(mzaResp.status, 200);
+      assert.equal(mzaResp.headers.get("content-type"), "application/vnd.mezon.capp");
+      assert.equal(mzaResp.headers.get("access-control-allow-origin"), "*");
+      const mzaBytes = new Uint8Array(await mzaResp.arrayBuffer());
+      assert.deepEqual(Array.from(mzaBytes.slice(0, 4)), [0x4d, 0x5a, 0x41, 0x31]);
+
+      const jsResp = await fetch(`${devHandle.hostUrl}/bundle.js`);
+      assert.equal(jsResp.status, 200);
+      assert.match(await jsResp.text(), /__MEZON_CAPP__/);
     } finally {
       await devHandle.close();
     }

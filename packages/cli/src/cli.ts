@@ -60,6 +60,7 @@ async function main(): Promise<void> {
       const port = Number(getArg(args, "--port") ?? "4310");
       const handle = await startDevServer(dir, port, port + 1);
       console.log(`Host simulator: ${handle.hostUrl}`);
+      console.log(`Bundle URL: ${handle.hostUrl}/app.mza`);
       console.log(`Cross-origin sandbox iframe: ${handle.sandboxUrl}`);
       break;
     }

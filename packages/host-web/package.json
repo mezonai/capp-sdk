@@ -1,9 +1,14 @@
 {
   "name": "@mezon/capp-host-web",
   "version": "0.1.0",
+  "description": "Web Shadow DOM host renderer and capability broker for Mezon Channel Apps",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src"
+  ],
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -14,12 +19,34 @@
       "default": "./dist/src/browser.js"
     }
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mezonai/capp-sdk.git",
+    "directory": "packages/host-web"
+  },
+  "homepage": "https://github.com/mezonai/capp-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/mezonai/capp-sdk/issues"
+  },
+  "keywords": [
+    "mezon",
+    "capp",
+    "channel-app",
+    "shadow-dom",
+    "web-host"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -b",
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@mezon/capp-bundle": "*",
-    "@mezon/capp-wire": "*"
+    "@mezon/capp-bundle": "^0.1.0",
+    "@mezon/capp-wire": "^0.1.0"
   }
 }

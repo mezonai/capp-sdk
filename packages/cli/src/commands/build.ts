@@ -51,11 +51,14 @@ export async function buildProject(projectDir: string, outFile?: string): Promis
   fs.mkdirSync(path.dirname(outJsPath), { recursive: true });
 
   const here = path.dirname(fileURLToPath(import.meta.url));
-  const workspaceNodeModules = path.resolve(here, "../../../../../node_modules");
-  const nodePaths = [path.join(projectDir, "node_modules")];
-  if (fs.existsSync(workspaceNodeModules)) {
-    nodePaths.push(workspaceNodeModules);
-  }
+  const hoistedParent = path.resolve(here, "../../../../..");
+  const candidateNodeModules = [
+    path.join(projectDir, "node_modules"),
+    path.resolve(here, "../../../node_modules"),
+    ...(path.basename(hoistedParent) === "node_modules" ? [hoistedParent] : []),
+    path.resolve(here, "../../../../../node_modules"),
+  ];
+  const nodePaths = Array.from(new Set(candidateNodeModules.filter((p) => fs.existsSync(p))));
 
   await esbuild.build({
     entryPoints: [entrySrc],

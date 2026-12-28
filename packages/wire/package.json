@@ -1,14 +1,41 @@
 {
   "name": "@mezon/capp-wire",
   "version": "0.1.0",
+  "description": "Versioned TLV binary wire protocol and state tree for Mezon Channel Apps (Capps)",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src"
+  ],
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
     }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mezonai/capp-sdk.git",
+    "directory": "packages/wire"
+  },
+  "homepage": "https://github.com/mezonai/capp-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/mezonai/capp-sdk/issues"
+  },
+  "keywords": [
+    "mezon",
+    "capp",
+    "channel-app",
+    "wire-protocol",
+    "tlv"
+  ],
+  "publishConfig": {
+    "access": "public"
   },
   "scripts": {
     "build": "tsc -b",

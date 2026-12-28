@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
 import { SANDBOX_CSP, buildSandboxIframeHtml } from "@mezon/capp-host-web";
@@ -45,10 +46,23 @@ window.addEventListener("message", (ev) => {
   const sandboxUrl = `http://127.0.0.1:${actualSandboxPort}`;
 
   const hostServer = http.createServer(async (req, res) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
     if (req.url === "/bundle.js") {
       built = await buildProject(projectDir);
       res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-      res.end(new TextDecoder().decode(built.mzaBytes));
+      res.end(fs.readFileSync(built.bundleJsPath, "utf8"));
+      return;
+    }
+    if (req.url === "/app.mza") {
+      built = await buildProject(projectDir);
+      res.writeHead(200, { "Content-Type": "application/vnd.mezon.capp" });
+      res.end(built.mzaBytes);
+      return;
+    }
+    if (req.url === "/manifest.json") {
+      built = await buildProject(projectDir);
+      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+      res.end(JSON.stringify(built.manifest, null, 2));
       return;
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });

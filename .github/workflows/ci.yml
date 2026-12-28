@@ -1,0 +1,37 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Build TypeScript packages & examples
+        run: npm run build
+
+      - name: Run TS, Rust, and Conformance test suites
+        run: npm test
+
+      - name: Verify npm publish tarballs
+        run: |
+          for pkg in wire bundle runtime sdk host-web cli; do
+            echo "=== npm pack --dry-run (@mezon/capp-$pkg) ==="
+            (cd "packages/$pkg" && npm pack --dry-run)
+          done

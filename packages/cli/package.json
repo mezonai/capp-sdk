@@ -1,25 +1,54 @@
 {
   "name": "@mezon/capp-cli",
   "version": "0.1.0",
+  "description": "Developer CLI (init, build, sign, doctor, dev) for Mezon Channel Apps",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "bin": {
-    "mezon-sdk": "./dist/src/cli.js"
+    "mezon-sdk": "./dist/src/cli.js",
+    "mezon-capp": "./dist/src/cli.js"
   },
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src"
+  ],
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
     }
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mezonai/capp-sdk.git",
+    "directory": "packages/cli"
+  },
+  "homepage": "https://github.com/mezonai/capp-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/mezonai/capp-sdk/issues"
+  },
+  "keywords": [
+    "mezon",
+    "capp",
+    "channel-app",
+    "cli",
+    "mza"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -b",
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@mezon/capp-bundle": "*",
-    "@mezon/capp-host-web": "*",
-    "@mezon/capp-wire": "*"
+    "@mezon/capp-bundle": "^0.1.0",
+    "@mezon/capp-host-web": "^0.1.0",
+    "@mezon/capp-wire": "^0.1.0",
+    "esbuild": "^0.25.0"
   }
 }

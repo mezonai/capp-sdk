@@ -1,6 +1,20 @@
 {
   "name": "mezon-capp-monorepo",
   "private": true,
+  "version": "0.1.0",
+  "description": "Mezon Channel App (Capp) SDK, CLI, binary wire protocol, bundle format, and cross-platform sandbox runtimes",
+  "license": "MIT OR Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mezonai/capp-sdk.git"
+  },
+  "homepage": "https://github.com/mezonai/capp-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/mezonai/capp-sdk/issues"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
   "type": "module",
   "workspaces": [
     "packages/*",

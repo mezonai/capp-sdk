@@ -2,7 +2,43 @@
 
 > **Golden Rule:** Share 1 UI contract, 1 SDK, and 1 bundle format — never share 1 renderer.
 
-`@mezon/capp-sdk` enables developers to build interactive, capability-scoped capps once in TypeScript/TSX (with optional Phase 2 Core Wasm compute) and run them natively inside Mezon across **Web**, **Desktop (Rust GPUI)**, **Android (Jetpack Compose)**, and **iOS (UIKit / SwiftUI)** without embedding heavyweight per-panel WebViews.
+`@mezon/capp-sdk` lets developers build interactive, capability-scoped **Mezon Channel Apps (Capps)** once in TypeScript/TSX and run them natively inside Mezon across **Web**, **Desktop (Rust GPUI)**, **Android**, and **iOS** without embedding per-panel WebViews.
+
+---
+
+## Quick Start
+
+```bash
+# 1. Scaffold a new Channel App
+npx @mezon/capp-cli init my-poll-app --id ai.mezon.my-poll
+cd my-poll-app && npm install
+
+# 2. Validate & run locally
+npx mezon-sdk doctor .
+npx mezon-sdk dev . --port 4310
+
+# 3. Build & sign a distributable .mza bundle
+npx mezon-sdk build .
+npx mezon-sdk keygen --out dev.key.json
+npx mezon-sdk sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
+```
+
+Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)**.
+
+---
+
+## Packages
+
+| Package | Description |
+| :--- | :--- |
+| [`@mezon/capp-sdk`](packages/sdk) | TypeScript/TSX authoring API (`defineApp`, `createSignal`, `<For>`, `ctx.caps`) |
+| [`@mezon/capp-cli`](packages/cli) | Developer CLI (`mezon-sdk init`, `dev`, `build`, `sign`, `keygen`, `doctor`) |
+| [`@mezon/capp-runtime`](packages/runtime) | Retained UI tree reconciler, patch coalescing, and handler dispatch |
+| [`@mezon/capp-wire`](packages/wire) | Versioned little-endian binary TLV Wire v1 (`MZUI`/`MZMS`) codec |
+| [`@mezon/capp-bundle`](packages/bundle) | Signed indexed `.mza` (`MZA1`/`MZAS`) archive packer, reader, and manifest validator |
+| [`@mezon/capp-host-web`](packages/host-web) | Web Shadow DOM renderer, capability broker, and browser-pure host export |
+
+Native host runtime crates live under [`crates/`](crates/) (`mezon-capp-wire`, `mezon-capp-bundle`, `mezon-capp-layout`, `mezon-capp-runtime`, `mezon-capp-ffi`) with reference adapters under [`hosts/`](hosts/).
 
 ---
 
@@ -22,7 +58,7 @@
 +------------------------------------------------------------------------------+
 | Isolated Sandbox Runtime (Zero DOM, Capability-Scoped via ctx.caps, Metered) |
 |  - Web: Cross-Origin Sandboxed <iframe> (CSP connect-src 'none' + Watchdog)  |
-|  - Desktop / Android / iOS: QuickJS-ng Worker (Memory Limit + Interrupts)    |
+|  - Desktop / Android / iOS: QuickJS-ng / JSC Worker (Metered + Watchdog)     |
 +------------------------------------------------------------------------------+
           |                                                       |
    Bi-Directional TLV Binary Wire Protocol            Phase 2 Side-Channel Ring
@@ -33,15 +69,9 @@
 | Retained Native UI Host Adapters            |   | 2D Surface Escape Hatch    |
 |  - Web: Direct Keyed DOM inside Shadow DOM  |   |  - Web: Canvas2D           |
 |  - Desktop: Rust GPUI Entity + Taffy        |   |  - Desktop: GPUI / Skia    |
-|  - Android: Jetpack Compose (@Stable Tree)  |   |  - Android: Canvas / Skia  |
-|  - iOS: UIKit+Taffy or SwiftUI (Benchmarked)|   |  - iOS: CoreGraphics/Metal |
+|  - Android: Native Views / Compose          |   |  - Android: Canvas / Skia  |
+|  - iOS: Native UIKit + Taffy                |   |  - iOS: CoreGraphics/Metal |
 +---------------------------------------------+   +----------------------------+
-
-+------------------------------------------------------------------------------+
-| Phase 3 Separate Profile: "ui_mode": "webview" (Stage/Modal Only)            |
-|  - Dedicated sandboxed HTML5/WebGL/WebGPU container for full 3D game engines |
-|  - Explicitly isolated from chat-inline retained UI and QuickJS-ng            |
-+------------------------------------------------------------------------------+
 ```
 
 ---
@@ -50,21 +80,12 @@
 
 | Document | Description |
 | :--- | :--- |
-| [Architecture & Platform Runtimes](docs/architecture.md) | Explains the `retained` vs `webview` `ui_mode` split, the 4-target runtime matrix (Web, GPUI, Android, iOS), sandbox isolation, storage encryption, and cold-start/lifecycle rules. |
-| [TypeScript SDK & UI Specification](docs/sdk-and-ui-spec.md) | Specifies the two-layer fine-grained TSX/Signals API, `ctx.caps` object-capability security, `caps.auth`, host-owned IME-safe `input`, virtualized `scrollList`, layout subset, design tokens, and a11y/RTL. |
-| [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Defines the versioned little-endian binary command buffer with TLV properties, atomic commits, reverse RPC/events, credit-based backpressure, host structural DoS limits, and Phase 2 `surface2d` ring commands. |
-| [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Details the indexed `.mza` bundle format, revised `mezon.app.json` schema, host-enforced resource tiers, two-layer Ed25519 trust + kill-switch, and threat mitigations. |
-| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Covers pre-implementation de-risking spikes, phased roadmap, `mezon-sdk` CLI, cross-platform conformance suite, telemetry/quarantine, and traceability against the original draft. |
-
----
-
-## Phased Delivery Summary
-
-| Phase | Scope | Key Deliverables |
-| :--- | :--- | :--- |
-| **Phase 1: Retained UI Core** | Native chat apps, forms, polls, dashboards, workflows | Indexed `.mza` + two-layer Ed25519 signing + kill-switch; cross-origin sandboxed Web `<iframe>` + `QuickJS-ng` (Desktop/Mobile); TLV binary Wire Protocol + credit backpressure; fine-grained TSX SDK (`ctx.caps`, `caps.kv`, `caps.auth`, `caps.net`, `caps.chat`); 15 native UI primitives with host-owned `input`, virtualized `scrollList`, `Shadow DOM`, and `Taffy` parity. |
-| **Phase 2: 2D Surface & Core Wasm** | Charts, audio meters, whiteboards, casual 2D games, heavy math | Side-channel `surface2d` vector/sprite draw-command ring (Canvas2D / Skia / CoreGraphics / GPUI paths); optional Core Wasm (MVP) compute module with narrow typed-array ABI (`wasmi` interpreter-bounded on iOS); `caps.media` (`sfu_audio_meter`). |
-| **Phase 3: WebView Games & Payments** | Full 3D/engine HTML5 games & digital commerce | Separate `"ui_mode": "webview"` modal/stage runtime for Godot/Unity/WebGL/WebGPU games; `caps.payments` routed through Apple StoreKit IAP / Google Play Billing for digital goods. |
+| **[Getting Started Guide](docs/getting-started.md)** | **Start here:** install, scaffold, write TSX, check with `doctor`, run `dev`, build `.mza`, sign, and launch in Mezon clients. |
+| [Architecture & Platform Runtimes](docs/architecture.md) | `retained` vs `webview` `ui_mode`, 4-target runtime matrix, sandbox isolation, storage encryption, and lifecycle rules. |
+| [TypeScript SDK & UI Specification](docs/sdk-and-ui-spec.md) | Reactive TSX/Signals API, `ctx.caps` object-capability security, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
+| [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`), TLV props, atomic commits, credits, and DoS limits. |
+| [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, two-layer Ed25519 trust + kill-switch. |
+| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Phased roadmap, `mezon-sdk` CLI, cross-platform conformance suite, and telemetry. |
 
 ---
 
@@ -72,5 +93,24 @@
 
 | Example | Description |
 | :--- | :--- |
-| [Standup Bot](examples/standup-bot/src/app.tsx) | Minimal counter & standup note Capp demonstrating `createSignal`, `<For>`, `ctx.caps.kv`, and gesture-gated `ctx.caps.chat.postCard` (used by cross-platform conformance tests). |
+| [Standup Bot](examples/standup-bot/src/app.tsx) | Minimal counter & standup note Capp demonstrating `createSignal`, `<For>`, `ctx.caps.kv`, and gesture-gated `ctx.caps.chat.postCard`. |
 | [Team Poll & Voting](examples/team-poll/README.md) | Full-featured Capp exercising `<scrollList>`, `<switch>`, `<modal>`, `<image src="asset://...">`, `<icon>`, `<divider>`, `<spacer>`, `inputRef`, `ctx.caps.kv`, `ctx.caps.auth`, `ctx.caps.net`, and `ctx.caps.chat`. |
+
+---
+
+## Build & Test From Source
+
+```bash
+npm install
+npm run build
+npm test
+```
+
+## Contributing & Security
+
+- Read [CONTRIBUTING.md](CONTRIBUTING.md) before opening a pull request.
+- Report security issues privately per [SECURITY.md](SECURITY.md).
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.

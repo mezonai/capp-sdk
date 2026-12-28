@@ -82,4 +82,38 @@ export default defineApp({
     JSON.stringify(tsconfig, null, 2) + "\n",
     "utf8"
   );
+
+  const pkgSlug = appId
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "") || "mezon-channel-app";
+  const pkgJson = {
+    name: pkgSlug,
+    version: "0.1.0",
+    private: true,
+    type: "module",
+    scripts: {
+      dev: "mezon-sdk dev .",
+      build: "mezon-sdk build .",
+      doctor: "mezon-sdk doctor .",
+      typecheck: "tsc --noEmit",
+    },
+    dependencies: {
+      "@mezon/capp-sdk": "^0.1.0",
+    },
+    devDependencies: {
+      "@mezon/capp-cli": "^0.1.0",
+      typescript: "^5.8.0",
+    },
+  };
+  fs.writeFileSync(
+    path.join(targetDir, "package.json"),
+    JSON.stringify(pkgJson, null, 2) + "\n",
+    "utf8"
+  );
+  fs.writeFileSync(
+    path.join(targetDir, ".gitignore"),
+    "node_modules/\ndist/\n*.key.json\n",
+    "utf8"
+  );
 }

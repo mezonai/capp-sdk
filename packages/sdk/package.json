@@ -1,9 +1,14 @@
 {
   "name": "@mezon/capp-sdk",
   "version": "0.1.0",
+  "description": "TypeScript/TSX SDK with signals and capability-scoped APIs for building Mezon Channel Apps",
+  "license": "MIT OR Apache-2.0",
   "type": "module",
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",
+  "files": [
+    "dist/src"
+  ],
   "exports": {
     ".": {
       "types": "./dist/src/index.d.ts",
@@ -18,12 +23,35 @@
       "default": "./dist/src/jsx-runtime.js"
     }
   },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mezonai/capp-sdk.git",
+    "directory": "packages/sdk"
+  },
+  "homepage": "https://github.com/mezonai/capp-sdk#readme",
+  "bugs": {
+    "url": "https://github.com/mezonai/capp-sdk/issues"
+  },
+  "keywords": [
+    "mezon",
+    "capp",
+    "channel-app",
+    "sdk",
+    "tsx",
+    "signals"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -b",
     "test": "node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@mezon/capp-runtime": "*",
-    "@mezon/capp-wire": "*"
+    "@mezon/capp-runtime": "^0.1.0",
+    "@mezon/capp-wire": "^0.1.0"
   }
 }
