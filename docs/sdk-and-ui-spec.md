@@ -146,7 +146,7 @@ All host metadata and capabilities are injected strictly through `setup(ctx)` (O
 | `ctx.channel` | `{ scopedId: string; type: "dm" \| "group" \| "thread" \| "channel" }` | Scoped channel context where the capp was launched. |
 | `ctx.host` | `HostInfo` | `{ platform, viewport: "compact" \| "regular", safeArea, theme: "light" \| "dark" \| "high-contrast", locale, dir: "ltr" \| "rtl", hostVersion, supports(feature) }`. |
 | `ctx.caps` | `Capabilities` | Capability-scoped module handles gated by `mezon.app.json` + host policies. |
-| `ctx.log` | `{ debug, info, warn, error }` | Structured logging routed to `mezon-sdk dev` console or quarantined telemetry (size-capped). |
+| `ctx.log` | `{ debug, info, warn, error }` | Structured logging routed to `capp-cli dev` console or quarantined telemetry (size-capped). |
 | `ctx.onMount(cb)` | `() => void` | Invoked once sandbox and initial bridge handshake complete. |
 | `ctx.onHostUpdate(cb)` | `(host: HostInfo) => void` | Invoked on viewport resize, theme/locale switch, or visibility change. |
 | `ctx.onSuspend(cb)` | `() => Promise<void> \| void` | App moved to background; mobile enforces a **200 ms** flush deadline. |

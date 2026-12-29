@@ -5,8 +5,7 @@
   "license": "MIT OR Apache-2.0",
   "type": "module",
   "bin": {
-    "mezon-sdk": "./dist/src/cli.js",
-    "mezon-capp": "./dist/src/cli.js"
+    "capp-cli": "./dist/src/cli.js"
   },
   "main": "./dist/src/index.js",
   "types": "./dist/src/index.d.ts",

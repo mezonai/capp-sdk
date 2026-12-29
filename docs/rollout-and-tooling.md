@@ -2,7 +2,7 @@
 
 [Back to README](../README.md) · [Architecture](architecture.md) · [Bundle & Security](bundle-and-security.md)
 
-This document defines platform verification criteria, runtime capability profiles, developer CLI tooling (`mezon-sdk`), the cross-platform conformance suite, production telemetry/quarantine controls, and design traceability.
+This document defines platform verification criteria, runtime capability profiles, developer CLI tooling (`capp-cli`), the cross-platform conformance suite, production telemetry/quarantine controls, and design traceability.
 
 ---
 
@@ -28,15 +28,15 @@ This document defines platform verification criteria, runtime capability profile
 
 ---
 
-## 3. CLI (`mezon-sdk`) & Developer Experience
+## 3. CLI (`capp-cli`) & Developer Experience
 
 | Command | Purpose & Key Features |
 | :--- | :--- |
-| `mezon-sdk init` | Scaffolds a runnable TypeScript/TSX capp template (`mezon.app.json`, `package.json`, `tsconfig.json`, `src/app.tsx`, `assets/icon.png`, `.gitignore`). |
-| `mezon-sdk dev` | Launches a local dual-origin **Host Simulator** with viewport/theme/RTL toggles and live `/app.mza`, `/bundle.js`, and `/manifest.json` endpoints. |
-| `mezon-sdk build` | Bundles TS/TSX via esbuild (or HTML entry for `"ui_mode": "webview"`), packs optional `wasm_compute` (`\0asm`), and emits an indexed `.mza` archive with per-chunk SHA-256 hashes. |
-| `mezon-sdk sign` | Signs the `.mza` header/manifest/TOC with developer and registry Ed25519 private keys. |
-| `mezon-sdk doctor` | Static + bundle audit flagging banned globals (`window`, `document`, `fetch`, `eval`, `RTCPeerConnection`, `getUserMedia` in retained apps), ambient `caps` imports, invalid `mezon.app.json` / `wasm_compute` / undeclared `sfu_remote_video` `<videoTile>`, hardcoded hex colors, missing `<For>` `key`s, and oversized assets. |
+| `capp-cli init` | Scaffolds a runnable TypeScript/TSX capp template (`mezon.app.json`, `package.json`, `tsconfig.json`, `src/app.tsx`, `assets/icon.png`, `.gitignore`). |
+| `capp-cli dev` | Launches a local dual-origin **Host Simulator** with viewport/theme/RTL toggles and live `/app.mza`, `/bundle.js`, and `/manifest.json` endpoints. |
+| `capp-cli build` | Bundles TS/TSX via esbuild (or HTML entry for `"ui_mode": "webview"`), packs optional `wasm_compute` (`\0asm`), and emits an indexed `.mza` archive with per-chunk SHA-256 hashes. |
+| `capp-cli sign` | Signs the `.mza` header/manifest/TOC with developer and registry Ed25519 private keys. |
+| `capp-cli doctor` | Static + bundle audit flagging banned globals (`window`, `document`, `fetch`, `eval`, `RTCPeerConnection`, `getUserMedia` in retained apps), ambient `caps` imports, invalid `mezon.app.json` / `wasm_compute` / undeclared `sfu_remote_video` `<videoTile>`, hardcoded hex colors, missing `<For>` `key`s, and oversized assets. |
 
 ---
 
@@ -44,7 +44,7 @@ This document defines platform verification criteria, runtime capability profile
 
 Because Mezon runs distinct native UI renderers across Web, Desktop, Android, and iOS, correctness is enforced continuously:
 
-1. **Golden Binary Patch-Stream Replay:** Runs canonical TS bundles through `mezon-sdk build` -> Native C/C++ `QuickJS-ng` (`conformance_runner`) -> Web `ShadowDomRenderer`, verifying identical retained trees, posted cards, and encrypted KV state.
+1. **Golden Binary Patch-Stream Replay:** Runs canonical TS bundles through `capp-cli build` -> Native C/C++ `QuickJS-ng` (`conformance_runner`) -> Web `ShadowDomRenderer`, verifying identical retained trees, posted cards, and encrypted KV state.
 2. **`surface2d` Binary Parity:** Encodes multi-command `MZ2D` frames in TypeScript and decodes/validates them in C++ (`native/src/wire.cpp`) and `CappHost`.
 3. **Wire-Protocol & Wasm Fuzzing:** Rejects malformed headers, unknown ops, `NaN` floats, stack overflows/underflows, `MOVE_NODE` cycles, `max_nodes` violations, revoked versions, and exhausted Wasm fuel budgets without crashes or partial mutations.
 

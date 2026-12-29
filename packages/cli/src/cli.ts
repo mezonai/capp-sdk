@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { buildProject } from "./commands/build.js";
 import { startDevServer } from "./commands/dev.js";
 import { runDoctor } from "./commands/doctor.js";
@@ -65,12 +67,20 @@ async function main(): Promise<void> {
       break;
     }
     default:
-      console.error("Usage: mezon-sdk <init|build|keygen|sign|doctor|dev> [args]");
+      console.error("Usage: capp-cli <init|build|keygen|sign|doctor|dev> [args]");
       process.exit(cmd ? 1 : 0);
   }
 }
 
-const isMain = process.argv[1]?.endsWith("cli.js") || process.argv[1]?.endsWith("mezon-sdk");
+const isMain = (() => {
+  const invoked = process.argv[1];
+  if (!invoked) return false;
+  try {
+    return fs.realpathSync(invoked) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return invoked.endsWith("cli.js") || invoked.endsWith("capp-cli");
+  }
+})();
 if (isMain) {
   main().catch((err) => {
     console.error(err);

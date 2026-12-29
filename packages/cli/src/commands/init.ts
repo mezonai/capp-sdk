@@ -94,9 +94,9 @@ export default defineApp({
     private: true,
     type: "module",
     scripts: {
-      dev: "mezon-sdk dev .",
-      build: "mezon-sdk build .",
-      doctor: "mezon-sdk doctor .",
+      dev: "capp-cli dev .",
+      build: "capp-cli build .",
+      doctor: "capp-cli doctor .",
       typecheck: "tsc --noEmit",
     },
     dependencies: {

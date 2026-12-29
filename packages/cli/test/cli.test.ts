@@ -1,8 +1,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { openMza } from "@mezon/capp-bundle";
 import {
   buildProject,
@@ -21,6 +23,35 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
     initProject(appDir, "ai.mezon.cli-demo");
     assert.ok(fs.existsSync(path.join(appDir, "package.json")));
     assert.ok(fs.existsSync(path.join(appDir, ".gitignore")));
+    const scaffoldedPkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8"));
+    assert.equal(scaffoldedPkg.scripts.dev, "capp-cli dev .");
+    assert.equal(scaffoldedPkg.scripts.build, "capp-cli build .");
+    assert.equal(scaffoldedPkg.scripts.doctor, "capp-cli doctor .");
+    assert.equal(scaffoldedPkg.dependencies["@mezon/capp-sdk"], "^0.1.0");
+    assert.equal(scaffoldedPkg.devDependencies["@mezon/capp-cli"], "^0.1.0");
+
+    const cliBin = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../../node_modules/.bin/capp-cli"
+    );
+    const cliEntry = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      "../src/cli.js"
+    );
+    const binToRun = fs.existsSync(cliBin) ? cliBin : cliEntry;
+    const usageOut = execFileSync(process.execPath, [binToRun], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(usageOut, "");
+    let capturedUsage = "";
+    try {
+      execFileSync(process.execPath, [binToRun, "--help"], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+    } catch (e: unknown) {
+      const err = e as { stderr?: string };
+      capturedUsage = err.stderr ?? "";
+    }
+    assert.match(capturedUsage, /Usage: capp-cli/);
     const built = await buildProject(appDir);
     assert.ok(fs.existsSync(built.mzaPath));
 

@@ -110,7 +110,7 @@ export default defineApp({
 ```
 
 ### Key Authoring Rules
-1. **No ambient globals:** Never call `window`, `document`, `fetch`, `XMLHttpRequest`, or `localStorage`. Run `npx mezon-sdk doctor` to catch banned globals or hardcoded hex colors before building.
+1. **No ambient globals:** Never call `window`, `document`, `fetch`, `XMLHttpRequest`, or `localStorage`. Run `npx capp-cli doctor` to catch banned globals or hardcoded hex colors before building.
 2. **Use semantic tokens:** Prefer `surface="canvas|card|elevated|subtle"`, `tone="primary|secondary|danger|muted"`, and spacing/radius tokens (`xs|sm|md|lg|xl`) so your app adapts automatically to light/dark themes across Web, GPUI, Android, and iOS.
 3. **Always provide `keyFn` in `<For>` loops** for minimal diff updates across Wire v1.
 4. **Gesture-gated chat cards:** `ctx.caps.chat.postCard(...)` requires an active single-use user gesture token minted automatically during user button press/submit handlers.
@@ -156,10 +156,10 @@ Every capability must be requested explicitly in `mezon.app.json`:
 
 ```bash
 # 1. Static checks (banned globals, keys, tokens, manifest schema)
-npm run doctor   # or: npx mezon-sdk doctor .
+npm run doctor   # or: npx capp-cli doctor .
 
 # 2. Local simulator + live bundle server
-npm run dev      # or: npx mezon-sdk dev . --port 4310
+npm run dev      # or: npx capp-cli dev . --port 4310
 # Host simulator UI:  http://127.0.0.1:4310/
 # Live .mza bundle:   http://127.0.0.1:4310/app.mza
 
@@ -167,8 +167,8 @@ npm run dev      # or: npx mezon-sdk dev . --port 4310
 npm run build    # outputs dist/<id>.mza
 
 # 4. Generate Ed25519 keys and sign the .mza archive
-npx mezon-sdk keygen --out dev.key.json
-npx mezon-sdk sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
+npx capp-cli keygen --out dev.key.json
+npx capp-cli sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
 ```
 
 > **Important:** Keep `*.key.json` private and out of git (`.gitignore` excludes it by default).

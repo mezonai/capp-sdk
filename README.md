@@ -14,13 +14,13 @@ npx @mezon/capp-cli init my-poll-app --id ai.mezon.my-poll
 cd my-poll-app && npm install
 
 # 2. Validate & run locally
-npx mezon-sdk doctor .
-npx mezon-sdk dev . --port 4310
+npx capp-cli doctor .
+npx capp-cli dev . --port 4310
 
 # 3. Build & sign a distributable .mza bundle
-npx mezon-sdk build .
-npx mezon-sdk keygen --out dev.key.json
-npx mezon-sdk sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
+npx capp-cli build .
+npx capp-cli keygen --out dev.key.json
+npx capp-cli sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
 ```
 
 Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)**.
@@ -32,7 +32,7 @@ Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)*
 | Package | Description |
 | :--- | :--- |
 | [`@mezon/capp-sdk`](packages/sdk) | TypeScript/TSX authoring API (`defineApp`, `createSignal`, `<For>`, `ctx.caps`) |
-| [`@mezon/capp-cli`](packages/cli) | Developer CLI (`mezon-sdk init`, `dev`, `build`, `sign`, `keygen`, `doctor`) |
+| [`@mezon/capp-cli`](packages/cli) | Developer CLI (`capp-cli init`, `dev`, `build`, `sign`, `keygen`, `doctor`) |
 | [`@mezon/capp-runtime`](packages/runtime) | Retained UI tree reconciler, patch coalescing, and handler dispatch |
 | [`@mezon/capp-wire`](packages/wire) | Versioned little-endian binary TLV Wire v1 (`MZUI`/`MZMS`) codec |
 | [`@mezon/capp-bundle`](packages/bundle) | Signed indexed `.mza` (`MZA1`/`MZAS`) archive packer, reader, and manifest validator |
@@ -91,7 +91,7 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + vend
 | [TypeScript SDK & UI Specification](docs/sdk-and-ui-spec.md) | Reactive TSX/Signals API, `ctx.caps` object-capability security, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
 | [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`), TLV props, atomic commits, credits, and DoS limits. |
 | [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, two-layer Ed25519 trust + kill-switch. |
-| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Verification tooling, `mezon-sdk` CLI, cross-platform conformance suite, telemetry, and design traceability. |
+| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Verification tooling, `capp-cli`, cross-platform conformance suite, telemetry, and design traceability. |
 
 ---
 
