@@ -1,9 +1,26 @@
 #include "host.hpp"
 #include "crypto.hpp"
 
+#include <algorithm>
+#include <cctype>
 #include <utility>
 
 namespace mezon::capp {
+
+JsonValue pending_net_request_to_json(const PendingNetRequest& r) {
+    JsonValue obj = JsonValue::object();
+    obj.set("reqId", JsonValue(r.req_id));
+    obj.set("url", JsonValue(r.url));
+    obj.set("method", JsonValue(r.method));
+    JsonValue hdrs = JsonValue::object();
+    for (const auto& kv : r.headers) {
+        hdrs.set(kv.first, JsonValue(kv.second));
+    }
+    obj.set("headers", std::move(hdrs));
+    obj.set("body", r.body ? JsonValue(*r.body) : JsonValue::null());
+    obj.set("timeoutMs", JsonValue(r.timeout_ms));
+    return obj;
+}
 
 JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b) {
     JsonValue obj = JsonValue::object();
@@ -123,6 +140,10 @@ void CappHost::pump_outbound() {
                 decode_surface2d_frame(frame_bytes.data(), frame_bytes.size()));
         }
 
+        if (!commits.empty() || !surface_frames.empty()) {
+            ++state_version_;
+        }
+
         for (const auto& call_bytes : cap_calls) {
             auto resps = handle_cap_call(call_bytes.data(), call_bytes.size());
             for (const auto& resp : resps) {
@@ -142,6 +163,11 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
 
     if (decoded.kind == ControlMessage::Kind::CapCancel) {
         remote_video_subscriptions_.erase(decoded.req_id);
+        in_flight_net_reqs_.erase(decoded.req_id);
+        pending_net_requests_.erase(
+            std::remove_if(pending_net_requests_.begin(), pending_net_requests_.end(),
+                           [&](const PendingNetRequest& r) { return r.req_id == decoded.req_id; }),
+            pending_net_requests_.end());
         return {};
     }
     if (decoded.kind != ControlMessage::Kind::CapCall) {
@@ -248,6 +274,128 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             }
             break;
         }
+        case cap_id::NET: {
+            static constexpr size_t kMaxNetUrlBytes = 4096;
+            static constexpr size_t kMaxNetHeaderCount = 32;
+            static constexpr size_t kMaxNetHeaderTotalBytes = 16384;
+            static constexpr size_t kMaxNetBodyBytes = 1024 * 1024;
+
+            if (mid != 1) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Unknown NET method");
+                break;
+            }
+            const auto* url_v = args.get("url");
+            std::string raw_url = (url_v && url_v->is_string()) ? url_v->as_string() : "";
+            if (raw_url.empty()) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Missing request url");
+                break;
+            }
+            if (raw_url.size() > kMaxNetUrlBytes) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Request url exceeds 4096 byte limit");
+                break;
+            }
+            try {
+                net.validate_url_preflight(raw_url);
+            } catch (const PolicyError& e) {
+                status = (e.kind == PolicyError::Kind::SsrfBlocked)
+                    ? cap_status::SSRF_BLOCKED : cap_status::PERMISSION_DENIED;
+                body = err_json(e.what());
+                break;
+            }
+            if (in_flight_net_reqs_.size() >= 16) {
+                status = cap_status::RATE_LIMITED;
+                body = err_json("Too many concurrent network requests");
+                break;
+            }
+
+            PendingNetRequest req;
+            req.req_id = req_id;
+            req.url = std::move(raw_url);
+            const auto* init = args.get("init");
+            if (init && init->is_object()) {
+                if (const auto* mv = init->get("method"); mv && mv->is_string() && !mv->as_string().empty()) {
+                    std::string m_upper;
+                    for (char c : mv->as_string()) {
+                        m_upper.push_back(static_cast<char>(std::toupper(static_cast<unsigned char>(c))));
+                    }
+                    if (m_upper != "GET" && m_upper != "POST" && m_upper != "PUT" &&
+                        m_upper != "PATCH" && m_upper != "DELETE") {
+                        status = cap_status::INVALID_ARGS;
+                        body = err_json("Unsupported HTTP method: " + m_upper);
+                        break;
+                    }
+                    req.method = std::move(m_upper);
+                }
+                if (const auto* hv = init->get("headers"); hv && hv->is_object()) {
+                    size_t hdr_count = 0;
+                    size_t hdr_bytes = 0;
+                    bool hdr_limit_exceeded = false;
+                    for (const auto& kv : hv->as_object()) {
+                        if (!kv.second.is_string()) continue;
+                        ++hdr_count;
+                        hdr_bytes += kv.first.size() + kv.second.as_string().size();
+                        if (hdr_count > kMaxNetHeaderCount || hdr_bytes > kMaxNetHeaderTotalBytes) {
+                            hdr_limit_exceeded = true;
+                            break;
+                        }
+                        if (kv.first.empty() || kv.first.size() > 128) continue;
+                        bool valid_key = true;
+                        std::string k_low;
+                        k_low.reserve(kv.first.size());
+                        for (unsigned char c : kv.first) {
+                            if (c <= 0x20 || c >= 0x7F || c == ':') {
+                                valid_key = false;
+                                break;
+                            }
+                            k_low.push_back(static_cast<char>(std::tolower(c)));
+                        }
+                        if (!valid_key) continue;
+                        if (k_low == "host" || k_low == "connection" ||
+                            k_low == "content-length" || k_low == "transfer-encoding" ||
+                            k_low == "cookie" || k_low == "proxy-authorization" ||
+                            k_low == "proxy-connection" || k_low == "keep-alive" ||
+                            k_low == "te" || k_low == "trailer" ||
+                            k_low == "upgrade" || k_low == "expect") {
+                            continue;
+                        }
+                        bool has_ctl = false;
+                        for (unsigned char c : kv.second.as_string()) {
+                            if (c < 0x20 || c == 0x7F) {
+                                has_ctl = true;
+                                break;
+                            }
+                        }
+                        if (has_ctl) continue;
+                        req.headers[kv.first] = kv.second.as_string();
+                    }
+                    if (hdr_limit_exceeded) {
+                        status = cap_status::INVALID_ARGS;
+                        body = err_json("Request headers exceed safety limit");
+                        break;
+                    }
+                }
+                if (const auto* bv = init->get("body"); bv && bv->is_string()) {
+                    if (bv->as_string().size() > kMaxNetBodyBytes) {
+                        status = cap_status::INVALID_ARGS;
+                        body = err_json("Request body exceeds 1 MiB limit");
+                        break;
+                    }
+                    if (req.method != "GET") {
+                        req.body = bv->as_string();
+                    }
+                }
+                if (const auto* tv = init->get("timeoutMs"); tv && tv->is_number()) {
+                    int64_t ms = tv->as_i64(10000);
+                    req.timeout_ms = static_cast<uint32_t>(std::clamp<int64_t>(ms, 100, 30000));
+                }
+            }
+            in_flight_net_reqs_.insert(req_id);
+            pending_net_requests_.push_back(std::move(req));
+            return {};
+        }
         case cap_id::CHAT: {
             if (mid == 1) {
                 status = cap_status::OK;
@@ -257,6 +405,7 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                     chat.consume_and_check(gesture_tok);
                     JsonValue card = args.get("card") ? *args.get("card") : args;
                     posted_cards.push_back(std::move(card));
+                    ++state_version_;
                     status = cap_status::OK;
                     body = R"({"ok":true})";
                 } catch (const PolicyError& e) {
@@ -404,6 +553,7 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
 
 void CappHost::set_remote_video_tracks(RemoteVideoTracksSnapshot snapshot) {
     remote_video_snapshot_ = std::move(snapshot);
+    ++state_version_;
     std::string payload = remote_video_snapshot_to_json(remote_video_snapshot_).dump(false);
     std::vector<std::vector<uint8_t>> packets;
     packets.reserve(remote_video_subscriptions_.size());
@@ -562,6 +712,7 @@ std::vector<JsonValue> CappHost::take_posted_cards() {
 Surface2dFrame CappHost::submit_surface2d_packet(const uint8_t* packet_bytes, size_t len) {
     Surface2dFrame frame = decode_surface2d_frame(packet_bytes, len);
     surface2d_frames.push_back(frame);
+    ++state_version_;
     return frame;
 }
 
@@ -595,6 +746,7 @@ void CappHost::update_env(
     view_model.viewport_height = viewport_height;
     view_model.dir = dir;
     view_model.recompute_layout();
+    ++state_version_;
 
     auto msg = encode_control_message(ControlMessage::host_update(
         viewport_width < 600.0f ? 0 : 1,
@@ -607,6 +759,43 @@ void CappHost::update_env(
         locale));
     sandbox->receive_host_message(msg);
     pump_outbound();
+}
+
+std::vector<PendingNetRequest> CappHost::take_pending_net_requests() {
+    std::vector<PendingNetRequest> out;
+    out.swap(pending_net_requests_);
+    return out;
+}
+
+JsonValue CappHost::take_pending_net_requests_json() {
+    JsonValue arr = JsonValue::array();
+    for (const auto& r : take_pending_net_requests()) {
+        arr.push_back(pending_net_request_to_json(r));
+    }
+    return arr;
+}
+
+void CappHost::resolve_net_response(
+    uint32_t req_id, uint16_t status, const std::string& response_json) {
+    if (in_flight_net_reqs_.erase(req_id) == 0) {
+        return;
+    }
+    auto msg = encode_control_message(
+        ControlMessage::cap_result(req_id, status, response_json));
+    sandbox->receive_host_message(msg);
+    pump_outbound();
+}
+
+int32_t CappHost::tick_timers(uint64_t elapsed_ms) {
+    int32_t fired = sandbox->tick_timers(elapsed_ms);
+    if (fired > 0) {
+        pump_outbound();
+    }
+    return fired;
+}
+
+int64_t CappHost::next_timer_delay_ms() const {
+    return sandbox->next_timer_delay_ms();
 }
 
 }  // namespace mezon::capp

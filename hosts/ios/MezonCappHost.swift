@@ -182,6 +182,37 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         return String(cString: ptr)
     }
 
+    public func takePendingNetRequestsJson() -> String {
+        guard let h = hostHandle, let ptr = mza_host_take_pending_net_requests_json(h) else { return "[]" }
+        defer { mza_host_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func resolveNetResponse(reqId: UInt32, capStatus: UInt16, responseJson: String) -> Bool {
+        guard let h = hostHandle else { return false }
+        let rc = mza_host_resolve_net_response(h, reqId, capStatus, responseJson)
+        guard rc == 0 else { return false }
+        syncFromSnapshot()
+        return true
+    }
+
+    public func tickTimers(elapsedMs: UInt64) -> Int32 {
+        guard let h = hostHandle else { return -1 }
+        let fired = mza_host_tick_timers(h, elapsedMs)
+        if fired > 0 { syncFromSnapshot() }
+        return fired
+    }
+
+    public func nextTimerDelayMs() -> Int64 {
+        guard let h = hostHandle else { return -1 }
+        return mza_host_next_timer_delay_ms(h)
+    }
+
+    public func stateVersion() -> UInt64 {
+        guard let h = hostHandle else { return 0 }
+        return mza_host_state_version(h)
+    }
+
     public func invokeWasm(fnName: String, input: Data) -> Data? {
         guard let h = hostHandle else { return nil }
         var outLen: Int = 0

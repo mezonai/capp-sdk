@@ -77,6 +77,11 @@ bool is_blocked_ip(std::string_view ip_str) {
 }
 
 std::pair<std::string, std::string> extract_https_origin(std::string_view raw_url) {
+    for (unsigned char c : raw_url) {
+        if (c <= 0x20 || c == 0x7F || c == '\\') {
+            throw PolicyError(PolicyError::Kind::Denied, "Invalid characters in URL");
+        }
+    }
     if (raw_url.rfind("https://", 0) != 0) {
         throw PolicyError(PolicyError::Kind::Denied,
                           "Only https:// URLs permitted: " + std::string(raw_url));
@@ -88,32 +93,121 @@ std::pair<std::string, std::string> extract_https_origin(std::string_view raw_ur
         throw PolicyError(PolicyError::Kind::Denied,
                           "Malformed authority in URL: " + std::string(raw_url));
     }
-    std::string host;
+    std::string_view raw_host;
+    std::string_view raw_port;
+    bool is_bracketed_v6 = false;
     if (host_port.front() == '[') {
         size_t close = host_port.find(']');
         if (close == std::string_view::npos) {
             throw PolicyError(PolicyError::Kind::Denied, "Malformed IPv6 authority in URL");
         }
-        host = std::string(host_port.substr(1, close - 1));
+        is_bracketed_v6 = true;
+        raw_host = host_port.substr(1, close - 1);
+        std::string_view tail = host_port.substr(close + 1);
+        if (!tail.empty()) {
+            if (tail.front() != ':') {
+                throw PolicyError(PolicyError::Kind::Denied, "Malformed port in IPv6 authority");
+            }
+            raw_port = tail.substr(1);
+        }
     } else {
         size_t colon = host_port.find(':');
-        host = std::string((colon == std::string_view::npos) ? host_port : host_port.substr(0, colon));
+        if (colon != std::string_view::npos) {
+            raw_host = host_port.substr(0, colon);
+            raw_port = host_port.substr(colon + 1);
+        } else {
+            raw_host = host_port;
+        }
     }
-    return {"https://" + std::string(host_port), std::move(host)};
+
+    while (!raw_host.empty() && raw_host.back() == '.') {
+        raw_host.remove_suffix(1);
+    }
+    if (raw_host.empty()) {
+        throw PolicyError(PolicyError::Kind::Denied, "Missing host in URL");
+    }
+
+    std::string lower_host;
+    lower_host.reserve(raw_host.size());
+    for (unsigned char c : raw_host) {
+        lower_host.push_back(static_cast<char>(std::tolower(c)));
+    }
+
+    int port = -1;
+    if (!raw_port.empty() || host_port.find(':') != std::string_view::npos) {
+        if (!is_bracketed_v6 || host_port.find("]:") != std::string_view::npos) {
+            if (raw_port.empty() || raw_port.size() > 5) {
+                throw PolicyError(PolicyError::Kind::Denied, "Invalid port in URL");
+            }
+            int parsed = 0;
+            for (unsigned char c : raw_port) {
+                if (c < '0' || c > '9') {
+                    throw PolicyError(PolicyError::Kind::Denied, "Invalid port in URL");
+                }
+                parsed = parsed * 10 + (c - '0');
+            }
+            if (parsed <= 0 || parsed > 65535) {
+                throw PolicyError(PolicyError::Kind::Denied, "Port out of range in URL");
+            }
+            if (parsed != 443) {
+                port = parsed;
+            }
+        }
+    }
+
+    std::string origin = "https://";
+    if (is_bracketed_v6 || lower_host.find(':') != std::string::npos) {
+        origin += "[" + lower_host + "]";
+    } else {
+        origin += lower_host;
+    }
+    if (port > 0) {
+        origin += ":" + std::to_string(port);
+    }
+    return {std::move(origin), std::move(lower_host)};
 }
 
-void NetPolicyChecker::validate_target(
-    std::string_view raw_url, const std::vector<std::string>& resolved_ips) const {
-    auto [origin, host] = extract_https_origin(raw_url);
+NetPolicyChecker::NetPolicyChecker(std::vector<std::string> allowlist) {
+    allowlist_.reserve(allowlist.size());
+    for (const auto& entry : allowlist) {
+        try {
+            auto [origin, host] = extract_https_origin(entry);
+            (void)host;
+            if (std::find(allowlist_.begin(), allowlist_.end(), origin) == allowlist_.end()) {
+                allowlist_.push_back(std::move(origin));
+            }
+        } catch (const PolicyError&) {
+            // Skip malformed allowlist entries fail-closed.
+        }
+    }
+}
+
+std::pair<std::string, std::string> NetPolicyChecker::validate_url_preflight(
+    std::string_view raw_url) const {
+    auto [origin, lower_host] = extract_https_origin(raw_url);
     if (std::find(allowlist_.begin(), allowlist_.end(), origin) == allowlist_.end()) {
         throw PolicyError(PolicyError::Kind::Denied,
                           "Origin '" + origin + "' not in network_allowlist");
     }
-    bool literal_is_ip = false;
-    bool literal_blocked = parse_ip_check_literal(host, &literal_is_ip);
-    if (literal_is_ip && literal_blocked) {
-        throw PolicyError(PolicyError::Kind::SsrfBlocked, "Blocked literal IP " + host);
+    auto ends_with = [](const std::string& s, std::string_view suf) {
+        return s.size() >= suf.size() && s.compare(s.size() - suf.size(), suf.size(), suf) == 0;
+    };
+    if (lower_host == "localhost" || ends_with(lower_host, ".localhost") ||
+        ends_with(lower_host, ".local") || ends_with(lower_host, ".internal")) {
+        throw PolicyError(PolicyError::Kind::SsrfBlocked, "Blocked local host " + lower_host);
     }
+    bool literal_is_ip = false;
+    bool literal_blocked = parse_ip_check_literal(lower_host, &literal_is_ip);
+    if (literal_is_ip && literal_blocked) {
+        throw PolicyError(PolicyError::Kind::SsrfBlocked, "Blocked literal IP " + lower_host);
+    }
+    return {std::move(origin), std::move(lower_host)};
+}
+
+void NetPolicyChecker::validate_target(
+    std::string_view raw_url, const std::vector<std::string>& resolved_ips) const {
+    auto [origin, host] = validate_url_preflight(raw_url);
+    (void)origin;
     if (resolved_ips.empty()) {
         throw PolicyError(PolicyError::Kind::SsrfBlocked,
                           "DNS resolved to empty IPs for " + host);

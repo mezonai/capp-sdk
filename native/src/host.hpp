@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -50,7 +51,17 @@ struct ActiveVideoTileBinding {
     std::string quality = "auto";
 };
 
+struct PendingNetRequest {
+    uint32_t req_id = 0;
+    std::string url;
+    std::string method = "GET";
+    std::map<std::string, std::string> headers;
+    std::optional<std::string> body;
+    uint32_t timeout_ms = 10000;
+};
+
 JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b);
+JsonValue pending_net_request_to_json(const PendingNetRequest& r);
 
 class CappHost {
 public:
@@ -100,6 +111,13 @@ public:
     void update_env(float viewport_width, float viewport_height, LayoutDir dir,
                     uint8_t theme_token_set, const std::string& locale);
 
+    std::vector<PendingNetRequest> take_pending_net_requests();
+    JsonValue take_pending_net_requests_json();
+    void resolve_net_response(uint32_t req_id, uint16_t status, const std::string& response_json);
+    int32_t tick_timers(uint64_t elapsed_ms);
+    int64_t next_timer_delay_ms() const;
+    uint64_t state_version() const { return state_version_; }
+
     const std::unordered_map<uint32_t, LayoutRect>& layout_rects() const { return view_model.rects; }
 
 private:
@@ -130,8 +148,11 @@ private:
 
     RemoteVideoTracksSnapshot remote_video_snapshot_;
     std::unordered_map<uint32_t, uint32_t> remote_video_subscriptions_;
+    std::vector<PendingNetRequest> pending_net_requests_;
+    std::unordered_set<uint32_t> in_flight_net_reqs_;
     std::vector<uint8_t> mza_bytes_;
     uint32_t event_seq_ = 1;
+    uint64_t state_version_ = 0;
 };
 
 }  // namespace mezon::capp

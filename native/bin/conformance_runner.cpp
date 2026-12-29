@@ -105,6 +105,189 @@ int main(int argc, char** argv) {
             return 0;
         }
 
+        if (argc == 3 && std::string(argv[1]) == "--verify-chess-turns") {
+            auto mza_bytes = read_file_bytes(argv[2]);
+            auto auth_kp = generate_keypair();
+
+            auto make_sub = [](const std::string& app_id, const std::string& uid) {
+                std::string s = app_id + ":" + uid;
+                auto h = sha256_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
+                return hex_encode(h.data(), h.size());
+            };
+            const std::string white_sub = make_sub("ai.mezon.chess-match", "user-white");
+            const std::string black_sub = make_sub("ai.mezon.chess-match", "user-black");
+
+            // Authoritative turn-based chess backend state
+            std::vector<std::string> board(64, "");
+            const char* back_white[8] = {"wR", "wN", "wB", "wQ", "wK", "wB", "wN", "wR"};
+            const char* back_black[8] = {"bR", "bN", "bB", "bQ", "bK", "bB", "bN", "bR"};
+            for (int c = 0; c < 8; ++c) {
+                board[c] = back_black[c];
+                board[8 + c] = "bP";
+                board[48 + c] = "wP";
+                board[56 + c] = back_white[c];
+            }
+            uint64_t seq = 1;
+            std::string turn = "white";
+            std::string last_move;
+
+            auto sq_idx = [](const std::string& name) -> int {
+                if (name.size() != 2) return -1;
+                int f = name[0] - 'a';
+                int r = name[1] - '0';
+                if (f < 0 || f > 7 || r < 1 || r > 8) return -1;
+                return (8 - r) * 8 + f;
+            };
+
+            auto build_state_json = [&](const std::string& your_color) {
+                JsonValue s = JsonValue::object();
+                s.set("seq", JsonValue(seq));
+                s.set("turn", JsonValue(turn));
+                s.set("yourColor", JsonValue(your_color));
+                s.set("lastMove", last_move.empty() ? JsonValue::null() : JsonValue(last_move));
+                s.set("status", JsonValue(turn == your_color ? "Your turn" : "Waiting"));
+                JsonValue barr = JsonValue::array();
+                for (const auto& cell : board) barr.push_back(JsonValue(cell));
+                s.set("board", std::move(barr));
+                return s.dump(false);
+            };
+
+            auto pump_net = [&](CappHost& host) {
+                while (true) {
+                    auto reqs = host.take_pending_net_requests();
+                    if (reqs.empty()) break;
+                    for (const auto& req : reqs) {
+                        auto it_auth = req.headers.find("Authorization");
+                        if (it_auth == req.headers.end() || it_auth->second.rfind("Bearer ", 0) != 0) {
+                            throw std::runtime_error("Missing Bearer token on chess API call");
+                        }
+                        JsonValue claims = verify_jwt_ed25519(
+                            it_auth->second.substr(7), auth_kp.public_key_hex, "https://chess.example.com");
+                        std::string sub = claims.get("sub")->as_string();
+                        std::string color = (sub == white_sub) ? "white" : (sub == black_sub ? "black" : "");
+                        if (color.empty()) throw std::runtime_error("Unknown JWT sub in chess runner");
+
+                        JsonValue net_resp = JsonValue::object();
+                        if (req.method == "GET") {
+                            net_resp.set("status", JsonValue(200));
+                            net_resp.set("headers", JsonValue::object());
+                            net_resp.set("body", JsonValue(build_state_json(color)));
+                        } else if (req.method == "POST" && req.body.has_value()) {
+                            JsonValue mv = parse_json(*req.body);
+                            std::string from = mv.get("from")->as_string();
+                            std::string to = mv.get("to")->as_string();
+                            uint64_t exp_seq = mv.get("expectedSeq")->as_u64();
+                            int fi = sq_idx(from);
+                            int ti = sq_idx(to);
+                            if (color != turn || exp_seq != seq || fi < 0 || ti < 0 || board[fi].empty()) {
+                                net_resp.set("status", JsonValue(409));
+                                net_resp.set("headers", JsonValue::object());
+                                net_resp.set("body", JsonValue(R"({"error":"conflict"})"));
+                            } else {
+                                board[ti] = board[fi];
+                                board[fi].clear();
+                                ++seq;
+                                turn = (turn == "white") ? "black" : "white";
+                                last_move = from + "->" + to;
+                                net_resp.set("status", JsonValue(200));
+                                net_resp.set("headers", JsonValue::object());
+                                net_resp.set("body", JsonValue(build_state_json(color)));
+                            }
+                        } else {
+                            throw std::runtime_error("Unexpected HTTP method in chess runner: " + req.method);
+                        }
+                        host.resolve_net_response(req.req_id, cap_status::OK, net_resp.dump(false));
+                    }
+                }
+            };
+
+            auto find_btn_by_a11y = [](const CappHost& host, const std::string& a11y_or_label) -> uint32_t {
+                for (const auto& d : host.view_model.descriptors()) {
+                    if (d.kind != node_kind::BUTTON) continue;
+                    if ((d.accessibility_label.has_value() && *d.accessibility_label == a11y_or_label) ||
+                        (d.label.has_value() && *d.label == a11y_or_label)) {
+                        return d.node_id;
+                    }
+                }
+                throw std::runtime_error("Button not found: " + a11y_or_label);
+            };
+
+            HostLaunchConfig w_cfg;
+            w_cfg.instance_id = "chess-w";
+            w_cfg.user_id = "user-white";
+            w_cfg.display_name = "Alice";
+            w_cfg.channel_id = "chan-chess";
+            w_cfg.viewport_width = 480.0f;
+            w_cfg.viewport_height = 800.0f;
+            w_cfg.auth_private_key_hex = auth_kp.private_key_hex;
+            w_cfg.auth_public_key_hex = auth_kp.public_key_hex;
+
+            HostLaunchConfig b_cfg = w_cfg;
+            b_cfg.instance_id = "chess-b";
+            b_cfg.user_id = "user-black";
+            b_cfg.display_name = "Bob";
+
+            auto white_host = CappHost::from_mza_bytes(mza_bytes.data(), mza_bytes.size(), w_cfg);
+            auto black_host = CappHost::from_mza_bytes(mza_bytes.data(), mza_bytes.size(), b_cfg);
+
+            pump_net(*white_host);
+            pump_net(*black_host);
+
+            RemoteVideoTracksSnapshot cam_snap;
+            cam_snap.call_active = true;
+            RemoteVideoTrack cam;
+            cam.track_id = "cam-black";
+            cam.participant_scoped_id = "peer-black";
+            cam.display_name = "Bob";
+            cam.source = RemoteVideoTrackSource::Camera;
+            cam.enabled = true;
+            cam.muted = false;
+            cam_snap.tracks.push_back(std::move(cam));
+            white_host->set_remote_video_tracks(std::move(cam_snap));
+
+            // Turn 1: White moves e2 -> e4
+            white_host->press_button(find_btn_by_a11y(*white_host, "square-e2"));
+            white_host->press_button(find_btn_by_a11y(*white_host, "square-e4"));
+            pump_net(*white_host);
+
+            // Black interval timer fires at 1500ms -> polls seq 2 and renders White's move
+            black_host->tick_timers(1500);
+            pump_net(*black_host);
+
+            // Turn 2: Black moves e7 -> e5
+            black_host->press_button(find_btn_by_a11y(*black_host, "square-e7"));
+            black_host->press_button(find_btn_by_a11y(*black_host, "square-e5"));
+            pump_net(*black_host);
+
+            // White interval timer fires at 1500ms -> polls seq 3 and renders Black's move
+            white_host->tick_timers(1500);
+            pump_net(*white_host);
+
+            // White shares move card to chat
+            white_host->press_button(find_btn_by_a11y(*white_host, "Share Move"));
+
+            JsonValue cards = JsonValue::array();
+            for (const auto& c : white_host->posted_cards) cards.push_back(c);
+            JsonValue commits_arr = JsonValue::array();
+            for (const auto& c : white_host->applied_commits) {
+                commits_arr.push_back(JsonValue(base64_encode(c.data(), c.size())));
+            }
+
+            JsonValue out = JsonValue::object();
+            out.set("manifest_id", JsonValue(white_host->manifest.id));
+            out.set("final_seq", JsonValue(seq));
+            out.set("final_turn", JsonValue(turn));
+            out.set("last_move", JsonValue(last_move));
+            out.set("white_commit_seq", JsonValue(white_host->view_model.tree.commit_seq()));
+            out.set("black_commit_seq", JsonValue(black_host->view_model.tree.commit_seq()));
+            out.set("white_node_count", JsonValue(static_cast<uint64_t>(white_host->view_model.tree.node_count())));
+            out.set("white_posted_cards", std::move(cards));
+            out.set("white_video_bindings", white_host->active_video_tile_bindings_json());
+            out.set("white_commits_b64", std::move(commits_arr));
+            std::cout << out.dump(false) << "\n";
+            return 0;
+        }
+
         if (argc < 3) {
             std::cerr << "Usage: conformance_runner <mza_path> <keys_json_path>\n";
             return 1;

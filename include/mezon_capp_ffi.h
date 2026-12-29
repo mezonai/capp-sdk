@@ -78,6 +78,16 @@ int32_t mza_host_set_remote_video_tracks_json(MzaHostHandle *handle, const char 
 char *mza_host_video_tile_bindings_json(MzaHostHandle *handle);
 int32_t mza_host_submit_surface2d(MzaHostHandle *handle, const uint8_t *packet_ptr, size_t packet_len);
 char *mza_host_take_surface2d_json(MzaHostHandle *handle);
+char *mza_host_take_pending_net_requests_json(MzaHostHandle *handle);
+int32_t mza_host_resolve_net_response(
+    MzaHostHandle *handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char *response_json
+);
+int32_t mza_host_tick_timers(MzaHostHandle *handle, uint64_t elapsed_ms);
+int64_t mza_host_next_timer_delay_ms(const MzaHostHandle *handle);
+uint64_t mza_host_state_version(const MzaHostHandle *handle);
 uint8_t *mza_host_invoke_wasm(
     MzaHostHandle *handle,
     const char *fn_name,

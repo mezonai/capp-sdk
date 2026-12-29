@@ -81,6 +81,16 @@ internal interface MezonCappCffi : Library {
         packet_len: NativeLong
     ): Int
     fun mza_host_take_surface2d_json(handle: Pointer?): Pointer?
+    fun mza_host_take_pending_net_requests_json(handle: Pointer?): Pointer?
+    fun mza_host_resolve_net_response(
+        handle: Pointer?,
+        req_id: Int,
+        cap_status: Short,
+        response_json: String
+    ): Int
+    fun mza_host_tick_timers(handle: Pointer?, elapsed_ms: Long): Int
+    fun mza_host_next_timer_delay_ms(handle: Pointer?): Long
+    fun mza_host_state_version(handle: Pointer?): Long
     fun mza_host_invoke_wasm(
         handle: Pointer?,
         fn_name: String,
@@ -225,6 +235,25 @@ object MezonCappNativeBridge {
 
     fun hostTakeSurface2dJson(handle: MzaHostHandle): String =
         readAndFreeString(cffi.mza_host_take_surface2d_json(handle), "[]")
+
+    fun hostTakePendingNetRequestsJson(handle: MzaHostHandle): String =
+        readAndFreeString(cffi.mza_host_take_pending_net_requests_json(handle), "[]")
+
+    fun hostResolveNetResponse(
+        handle: MzaHostHandle,
+        reqId: Int,
+        capStatus: Int,
+        responseJson: String
+    ): Int = cffi.mza_host_resolve_net_response(handle, reqId, capStatus.toShort(), responseJson)
+
+    fun hostTickTimers(handle: MzaHostHandle, elapsedMs: Long): Int =
+        cffi.mza_host_tick_timers(handle, elapsedMs)
+
+    fun hostNextTimerDelayMs(handle: MzaHostHandle): Long =
+        cffi.mza_host_next_timer_delay_ms(handle)
+
+    fun hostStateVersion(handle: MzaHostHandle): Long =
+        cffi.mza_host_state_version(handle)
 
     fun hostInvokeWasm(handle: MzaHostHandle, fnName: String, input: ByteArray): ByteArray? {
         val outLen = NativeLongByReference()

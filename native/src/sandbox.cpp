@@ -10,6 +10,20 @@
 
 namespace mezon::capp {
 
+struct TimerFireHook {
+    JSContext* ctx = nullptr;
+    JSValue fn = JS_UNDEFINED;
+
+    TimerFireHook(JSContext* c, JSValue f) : ctx(c), fn(JS_DupValue(c, f)) {}
+    ~TimerFireHook() {
+        if (ctx && !JS_IsUndefined(fn)) {
+            JS_FreeValue(ctx, fn);
+        }
+    }
+    TimerFireHook(const TimerFireHook&) = delete;
+    TimerFireHook& operator=(const TimerFireHook&) = delete;
+};
+
 namespace {
 
 constexpr const char* kBootstrapShim = R"JS(
@@ -42,19 +56,71 @@ constexpr const char* kBootstrapShim = R"JS(
   if (!g.queueMicrotask) {
     g.queueMicrotask = (fn) => Promise.resolve().then(fn);
   }
+  const _sched = g.__mezon_schedule_timer;
+  const _cancel = g.__mezon_cancel_timer;
+  const _regFire = g.__mezon_register_timer_fire;
+  delete g.__mezon_schedule_timer;
+  delete g.__mezon_cancel_timer;
+  delete g.__mezon_register_timer_fire;
+
   let nextTimerId = 1;
-  const activeTimers = new Set();
+  let microBurstCount = 0;
+  const activeMicroTimers = new Set();
+  const scheduledTimers = new Map();
+  const _runMicroTimer = (id, fn, args) => {
+    if (!activeMicroTimers.delete(id)) return;
+    try {
+      fn(...args);
+    } finally {
+      if (activeMicroTimers.size === 0) {
+        microBurstCount = 0;
+      }
+    }
+  };
   if (!g.setTimeout) {
-    g.setTimeout = (fn) => {
+    g.setTimeout = (fn, delay = 0, ...args) => {
+      if (typeof fn !== "function") throw new TypeError("Timer callback must be a function");
       const id = nextTimerId++;
-      activeTimers.add(id);
-      Promise.resolve().then(() => {
-        if (activeTimers.delete(id)) fn();
-      });
+      const ms = Number(delay) || 0;
+      if (ms <= 0 && microBurstCount < 16 && activeMicroTimers.size < 64) {
+        activeMicroTimers.add(id);
+        microBurstCount++;
+        Promise.resolve().then(() => _runMicroTimer(id, fn, args));
+      } else {
+        const clamped = Math.max(1, Math.min(3600000, Math.floor(ms)));
+        if (_sched(id, clamped, false)) {
+          scheduledTimers.set(id, { fn, args, repeat: false });
+        }
+      }
       return id;
     };
-    g.clearTimeout = (id) => { activeTimers.delete(id); };
+    g.clearTimeout = (id) => {
+      activeMicroTimers.delete(id);
+      if (activeMicroTimers.size === 0) microBurstCount = 0;
+      if (scheduledTimers.delete(id)) {
+        _cancel(id);
+      }
+    };
   }
+  if (!g.setInterval) {
+    g.setInterval = (fn, delay = 50, ...args) => {
+      if (typeof fn !== "function") throw new TypeError("Timer callback must be a function");
+      const id = nextTimerId++;
+      const clamped = Math.max(50, Math.min(3600000, Math.floor(Number(delay) || 0)));
+      if (_sched(id, clamped, true)) {
+        scheduledTimers.set(id, { fn, args, repeat: true });
+      }
+      return id;
+    };
+    g.clearInterval = g.clearTimeout;
+  }
+  _regFire((id) => {
+    microBurstCount = 0;
+    const entry = scheduledTimers.get(id);
+    if (!entry) return;
+    if (!entry.repeat) scheduledTimers.delete(id);
+    entry.fn(...entry.args);
+  });
   if (!g.crypto) {
     g.crypto = {
       getRandomValues(arr) {
@@ -217,6 +283,51 @@ JSValue js_random_bytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     return JS_NewUint8ArrayCopy(ctx, buf.data(), n);
 }
 
+JSValue js_schedule_timer(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 3) return JS_NewBool(ctx, 0);
+    uint32_t id = 0;
+    int64_t delay_ms = 0;
+    if (JS_ToUint32(ctx, &id, argv[0]) != 0 || JS_ToInt64(ctx, &delay_ms, argv[1]) != 0) {
+        return JS_EXCEPTION;
+    }
+    int rep = JS_ToBool(ctx, argv[2]);
+    if (rep < 0) return JS_EXCEPTION;
+    bool ok = false;
+    if (auto* sb = get_sandbox(ctx)) {
+        ok = sb->schedule_timer(id, delay_ms > 0 ? static_cast<uint64_t>(delay_ms) : 0ULL, rep != 0);
+    }
+    return JS_NewBool(ctx, ok ? 1 : 0);
+}
+
+JSValue js_cancel_timer(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1) return JS_UNDEFINED;
+    uint32_t id = 0;
+    if (JS_ToUint32(ctx, &id, argv[0]) != 0) return JS_EXCEPTION;
+    if (auto* sb = get_sandbox(ctx)) sb->cancel_timer(id);
+    return JS_UNDEFINED;
+}
+
+JSValue js_register_timer_fire(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+    if (argc < 1 || !JS_IsFunction(ctx, argv[0])) {
+        return JS_ThrowTypeError(ctx, "Expected fire callback function");
+    }
+    if (auto* sb = get_sandbox(ctx)) {
+        sb->set_timer_hook(std::make_unique<TimerFireHook>(ctx, argv[0]));
+    }
+    return JS_UNDEFINED;
+}
+
+struct DeadlineGuard {
+    QuickJsSandbox& sb;
+    void (QuickJsSandbox::*arm)();
+    void (QuickJsSandbox::*disarm)();
+    DeadlineGuard(QuickJsSandbox& s, void (QuickJsSandbox::*a)(), void (QuickJsSandbox::*d)())
+        : sb(s), arm(a), disarm(d) {
+        (sb.*arm)();
+    }
+    ~DeadlineGuard() { (sb.*disarm)(); }
+};
+
 void bind_global_fn(JSContext* ctx, JSValue global, const char* name, JSCFunction* fn, int argc) {
     JSValue f = JS_NewCFunction(ctx, fn, name, argc);
     if (JS_IsException(f)) {
@@ -255,6 +366,9 @@ QuickJsSandbox::QuickJsSandbox(size_t max_heap_bytes, uint64_t tick_timeout_ms)
             bind_global_fn(ctx_, g, "__mezon_utf8_encode", js_utf8_encode, 1);
             bind_global_fn(ctx_, g, "__mezon_utf8_decode", js_utf8_decode, 1);
             bind_global_fn(ctx_, g, "__mezon_random_bytes", js_random_bytes, 1);
+            bind_global_fn(ctx_, g, "__mezon_schedule_timer", js_schedule_timer, 3);
+            bind_global_fn(ctx_, g, "__mezon_cancel_timer", js_cancel_timer, 1);
+            bind_global_fn(ctx_, g, "__mezon_register_timer_fire", js_register_timer_fire, 1);
         } catch (...) {
             JS_FreeValue(ctx_, g);
             throw;
@@ -263,6 +377,7 @@ QuickJsSandbox::QuickJsSandbox(size_t max_heap_bytes, uint64_t tick_timeout_ms)
 
         eval_script(kBootstrapShim, "<bootstrap>");
     } catch (...) {
+        timer_hook_.reset();
         JS_SetInterruptHandler(rt_, nullptr, nullptr);
         JS_FreeContext(ctx_);
         ctx_ = nullptr;
@@ -273,6 +388,7 @@ QuickJsSandbox::QuickJsSandbox(size_t max_heap_bytes, uint64_t tick_timeout_ms)
 }
 
 QuickJsSandbox::~QuickJsSandbox() {
+    timer_hook_.reset();
     if (rt_) JS_SetInterruptHandler(rt_, nullptr, nullptr);
     if (ctx_) JS_FreeContext(ctx_);
     if (rt_) JS_FreeRuntime(rt_);
@@ -505,6 +621,120 @@ std::vector<std::vector<uint8_t>> QuickJsSandbox::drain_surface_frames() {
 std::vector<std::pair<std::string, std::string>> QuickJsSandbox::logs() const {
     std::lock_guard<std::mutex> lock(mu_);
     return logs_;
+}
+
+void QuickJsSandbox::set_timer_hook(std::unique_ptr<TimerFireHook> hook) {
+    timer_hook_ = std::move(hook);
+}
+
+bool QuickJsSandbox::schedule_timer(uint32_t id, uint64_t delay_ms, bool repeat) {
+    static constexpr size_t kMaxTimers = 64;
+    static constexpr uint64_t kMaxDelayMs = 3'600'000ULL;
+    uint64_t clamped = std::min(delay_ms, kMaxDelayMs);
+    if (repeat) clamped = std::max<uint64_t>(clamped, 50ULL);
+    std::lock_guard<std::mutex> lock(mu_);
+    if (timers_.size() >= kMaxTimers && timers_.count(id) == 0) {
+        return false;
+    }
+    timers_[id] = ScheduledTimer{id, clock_ms_ + clamped, clamped, repeat};
+    return true;
+}
+
+void QuickJsSandbox::cancel_timer(uint32_t id) {
+    std::lock_guard<std::mutex> lock(mu_);
+    timers_.erase(id);
+}
+
+int64_t QuickJsSandbox::next_timer_delay_ms() const {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (timers_.empty()) return -1;
+    uint64_t min_due = UINT64_MAX;
+    for (const auto& kv : timers_) {
+        if (kv.second.due_ms < min_due) min_due = kv.second.due_ms;
+    }
+    if (min_due <= clock_ms_) return 0;
+    uint64_t delta = min_due - clock_ms_;
+    return static_cast<int64_t>(std::min<uint64_t>(delta, static_cast<uint64_t>(INT64_MAX)));
+}
+
+int32_t QuickJsSandbox::tick_timers(uint64_t elapsed_ms) {
+    static constexpr int32_t kMaxFiresPerTick = 64;
+    std::vector<uint32_t> due_ids;
+    {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (elapsed_ms > clock_ms_) clock_ms_ = elapsed_ms;
+        std::vector<std::pair<uint64_t, uint32_t>> due;
+        for (const auto& kv : timers_) {
+            if (kv.second.due_ms <= clock_ms_) {
+                due.emplace_back(kv.second.due_ms, kv.first);
+            }
+        }
+        std::sort(due.begin(), due.end());
+        for (const auto& item : due) {
+            if (static_cast<int32_t>(due_ids.size()) >= kMaxFiresPerTick) break;
+            uint32_t id = item.second;
+            auto it = timers_.find(id);
+            if (it == timers_.end()) continue;
+            due_ids.push_back(id);
+            if (it->second.repeat) {
+                uint64_t iv = std::max<uint64_t>(it->second.interval_ms, 50ULL);
+                it->second.due_ms = clock_ms_ + iv;
+            } else {
+                timers_.erase(it);
+            }
+        }
+    }
+
+    if (due_ids.empty() || !timer_hook_ || JS_IsUndefined(timer_hook_->fn)) return 0;
+
+    arm_deadline();
+    int32_t fired = 0;
+    try {
+        for (uint32_t id : due_ids) {
+            JSValue arg = JS_NewUint32(ctx_, id);
+            JSValue argv[1] = {arg};
+            JSValue ret = JS_Call(ctx_, timer_hook_->fn, JS_UNDEFINED, 1, argv);
+            JS_FreeValue(ctx_, arg);
+
+            bool is_exc = JS_IsException(ret);
+            std::string exc_msg;
+            if (is_exc) {
+                exc_msg = consume_exception_message(ctx_);
+            } else {
+                JS_FreeValue(ctx_, ret);
+            }
+
+            if (timed_out_.load(std::memory_order_relaxed)) {
+                throw SandboxError(SandboxError::Kind::Timeout,
+                                   "Execution timed out after " + std::to_string(tick_timeout_ms_) + " ms",
+                                   tick_timeout_ms_);
+            }
+            if (is_exc) {
+                push_log("error", exc_msg);
+                continue;
+            }
+
+            try {
+                pump_jobs();
+            } catch (const SandboxError& e) {
+                if (e.kind == SandboxError::Kind::Timeout || timed_out_.load(std::memory_order_relaxed)) {
+                    throw;
+                }
+                push_log("error", e.what());
+            }
+            if (timed_out_.load(std::memory_order_relaxed)) {
+                throw SandboxError(SandboxError::Kind::Timeout,
+                                   "Execution timed out after " + std::to_string(tick_timeout_ms_) + " ms",
+                                   tick_timeout_ms_);
+            }
+            ++fired;
+        }
+    } catch (...) {
+        disarm_deadline();
+        throw;
+    }
+    disarm_deadline();
+    return fired;
 }
 
 }  // namespace mezon::capp

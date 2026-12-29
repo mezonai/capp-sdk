@@ -29,9 +29,9 @@ std::pair<std::string, std::string> extract_https_origin(std::string_view raw_ur
 
 class NetPolicyChecker {
 public:
-    explicit NetPolicyChecker(std::vector<std::string> allowlist)
-        : allowlist_(std::move(allowlist)) {}
+    explicit NetPolicyChecker(std::vector<std::string> allowlist);
 
+    std::pair<std::string, std::string> validate_url_preflight(std::string_view raw_url) const;
     void validate_target(std::string_view raw_url, const std::vector<std::string>& resolved_ips) const;
 
 private:

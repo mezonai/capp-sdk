@@ -316,8 +316,11 @@ void test_encrypted_kv_and_quota() {
 }
 
 void test_ssrf_auth_jwt_and_gesture_guard() {
-    NetPolicyChecker checker({"https://api.example.com"});
+    NetPolicyChecker checker({"https://API.EXAMPLE.COM:443/"});
     checker.validate_target("https://api.example.com/v1", {"93.184.216.34"});
+    checker.validate_target("https://API.EXAMPLE.COM:443/v1", {"93.184.216.34"});
+    NetPolicyChecker chess_checker({"https://chess.example.com"});
+    chess_checker.validate_target("https://CHESS.EXAMPLE.COM:443/v1", {"93.184.216.34"});
     require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"127.0.0.1"}); }, "loopback");
     require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"169.254.169.254"}); }, "metadata");
     require_throws([&]() { checker.validate_target("https://api.example.com/v1", {"::1"}); }, "ipv6 loopback");
@@ -661,6 +664,264 @@ void test_ffi_load_bundle_with_kv_persistence() {
     std::remove(tmp_kv.c_str());
 }
 
+void test_ffi_async_net_fetch_and_policy_enforcement() {
+    auto net_ok = encode_control_message(ControlMessage::cap_call(
+        10, cap_id::NET, 1, 0,
+        R"({"url":"https://api.example.com/v1/turn","init":{"method":"POST","headers":{"Authorization":"Bearer tok","Host":"evil.com"},"body":"{\"move\":\"e2e4\"}","timeoutMs":5000}})"));
+    auto net_evil_origin = encode_control_message(ControlMessage::cap_call(
+        11, cap_id::NET, 1, 0,
+        R"({"url":"https://evil.example.org/steal"})"));
+    auto net_ssrf = encode_control_message(ControlMessage::cap_call(
+        12, cap_id::NET, 1, 0,
+        R"({"url":"https://127.0.0.1/admin"})"));
+
+    auto commit_initial = encode_commit(
+        1, 0,
+        {PatchOp::create_node(1, node_kind::TEXT, 0, 0)});
+    auto commit_after_net = encode_commit(
+        2, 0,
+        {PatchOp::set_text(1, 0, "move-confirmed", 0)});
+
+    std::string js =
+        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
+        "  runtime: {\n"
+        "    triggerMount() {\n"
+        "      cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit_initial) + "));\n"
+        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_evil_origin) + "));\n"
+        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_ssrf) + "));\n"
+        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_ok) + "));\n"
+        "    },\n"
+        "    flushNow() {},\n"
+        "    receiveHostMessage(u8) {\n"
+        "      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
+        "      if (dv.getUint8(4) === 0x21) {\n"
+        "        const reqId = dv.getUint32(5, true);\n"
+        "        const st = dv.getUint16(9, true);\n"
+        "        const len = dv.getUint32(11, true);\n"
+        "        const pay = new TextDecoder().decode(u8.subarray(15, 15 + len));\n"
+        "        console.log('NET_RES:' + reqId + ':' + st + ':' + pay);\n"
+        "        if (reqId === 10 && st === 0) {\n"
+        "          cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit_after_net) + "));\n"
+        "        }\n"
+        "      }\n"
+        "    },\n"
+        "  },\n"
+        "  dispose() {},\n"
+        "});\n";
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.ffi-net";
+    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "net-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+
+    // Only allowlisted req 10 should be queued; blocked ones failed immediately.
+    char* pending_ptr = mza_host_take_pending_net_requests_json(h);
+    REQUIRE(pending_ptr != nullptr);
+    JsonValue pending = parse_json(pending_ptr);
+    mza_host_string_free(pending_ptr);
+
+    REQUIRE(pending.as_array().size() == 1);
+    const auto& req = pending.as_array().at(0);
+    REQUIRE(req.get("reqId")->as_u64() == 10);
+    REQUIRE(req.get("url")->as_string() == "https://api.example.com/v1/turn");
+    REQUIRE(req.get("method")->as_string() == "POST");
+    REQUIRE(req.get("timeoutMs")->as_u64() == 5000);
+    REQUIRE(req.get("headers")->contains("Authorization"));
+    REQUIRE(!req.get("headers")->contains("Host"));
+    REQUIRE(req.get("body")->as_string() == R"({"move":"e2e4"})");
+
+    // Second drain is empty.
+    char* pending_ptr2 = mza_host_take_pending_net_requests_json(h);
+    REQUIRE(std::string(pending_ptr2) == "[]");
+    mza_host_string_free(pending_ptr2);
+
+    // Resolve request 10 -> triggers commit_after_net.
+    REQUIRE(mza_host_resolve_net_response(
+        h, 10, cap_status::OK, R"({"status":200,"headers":{},"body":"{\"turn\":\"black\"}"})") == 0);
+
+    char* snap_ptr = mza_host_tree_snapshot_json(h);
+    JsonValue snap = parse_json(snap_ptr);
+    mza_host_string_free(snap_ptr);
+    REQUIRE(snap.get("commit_seq")->as_u64() == 2);
+    REQUIRE(snap.get("nodes")->as_array().at(1).get("text")->as_string() == "move-confirmed");
+
+    mza_host_destroy(h);
+}
+
+void test_ffi_host_driven_timers_timeout_and_interval() {
+    auto commit1 = encode_commit(1, 0, {PatchOp::create_node(1, node_kind::TEXT, 0, 0)});
+    auto commit2 = encode_commit(2, 0, {PatchOp::set_text(1, 0, "tick-1", 0)});
+    auto commit3 = encode_commit(3, 0, {PatchOp::set_text(1, 0, "timeout-fired", 0)});
+    auto commit4 = encode_commit(4, 0, {PatchOp::set_text(1, 0, "tick-2-done", 0)});
+
+    std::string js =
+        "let ticks = 0;\n"
+        "let ivId = 0;\n"
+        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
+        "  runtime: {\n"
+        "    triggerMount() {\n"
+        "      cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit1) + "));\n"
+        "      ivId = setInterval(() => {\n"
+        "        ticks++;\n"
+        "        if (ticks === 1) cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit2) + "));\n"
+        "        if (ticks === 2) {\n"
+        "          cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit4) + "));\n"
+        "          clearInterval(ivId);\n"
+        "        }\n"
+        "      }, 1000);\n"
+        "      setTimeout(() => {\n"
+        "        cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit3) + "));\n"
+        "      }, 1500);\n"
+        "    },\n"
+        "    flushNow() {},\n"
+        "    receiveHostMessage() {},\n"
+        "  },\n"
+        "  dispose() {},\n"
+        "});\n";
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.ffi-timers";
+    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "tmr-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+
+    REQUIRE(mza_host_next_timer_delay_ms(h) == 1000);
+    // At 500ms nothing is due yet.
+    REQUIRE(mza_host_tick_timers(h, 500) == 0);
+    REQUIRE(mza_host_next_timer_delay_ms(h) == 500);
+
+    // At 1000ms interval tick 1 fires -> timeout still due in 500ms.
+    REQUIRE(mza_host_tick_timers(h, 1000) == 1);
+    REQUIRE(mza_host_next_timer_delay_ms(h) == 500);
+
+    // At 1500ms one-shot setTimeout fires -> next interval due at 2000ms (delta 500ms).
+    REQUIRE(mza_host_tick_timers(h, 1500) == 1);
+    REQUIRE(mza_host_next_timer_delay_ms(h) == 500);
+
+    // At 2000ms interval tick 2 fires & calls clearInterval -> no timers remain (-1).
+    REQUIRE(mza_host_tick_timers(h, 2000) == 1);
+    REQUIRE(mza_host_next_timer_delay_ms(h) == -1);
+
+    char* snap_ptr = mza_host_tree_snapshot_json(h);
+    JsonValue snap = parse_json(snap_ptr);
+    mza_host_string_free(snap_ptr);
+    REQUIRE(snap.get("commit_seq")->as_u64() == 4);
+    REQUIRE(snap.get("nodes")->as_array().at(1).get("text")->as_string() == "tick-2-done");
+
+    mza_host_destroy(h);
+}
+
+void test_ffi_security_hardening_and_state_version() {
+    auto commit1 = encode_commit(1, 0, {PatchOp::create_node(1, node_kind::TEXT, 0, 0)});
+    auto commit2 = encode_commit(2, 0, {PatchOp::set_text(1, 0, "updated", 0)});
+
+    auto net_headers = encode_control_message(ControlMessage::cap_call(
+        52, cap_id::NET, 1, 0,
+        R"({"url":"https://api.example.com/turn","init":{"method":"POST","headers":{"Authorization":"Bearer ok","Cookie":"session=secret","Proxy-Authorization":"Basic x","X-Bad":"a\u0001b"},"body":"{}"}})"));
+
+    std::string js =
+        "let loopCount = 0;\n"
+        "function loop() {\n"
+        "  loopCount++;\n"
+        "  if (loopCount < 30) setTimeout(loop, 0);\n"
+        "}\n"
+        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
+        "  runtime: {\n"
+        "    triggerMount() {\n"
+        "      cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit1) + "));\n"
+        "      console.log('HOOKS_HIDDEN:' +\n"
+        "        (typeof globalThis.__mezon_schedule_timer === 'undefined') + ',' +\n"
+        "        (typeof globalThis.__mezon_cancel_timer === 'undefined') + ',' +\n"
+        "        (typeof globalThis.__mezon_fire_timer === 'undefined') + ',' +\n"
+        "        (typeof globalThis.__mezon_register_timer_fire === 'undefined'));\n"
+        "      // Oversized body (> 1 MiB) encoded at runtime with 25-byte CAP_CALL header -> INVALID_ARGS (6)\n"
+        "      const p = JSON.stringify({ url: 'https://api.example.com/up', init: { method: 'POST', body: 'x'.repeat(1048600) } });\n"
+        "      const enc = new TextEncoder().encode(p);\n"
+        "      const b = new Uint8Array(25 + enc.length);\n"
+        "      const dv = new DataView(b.buffer);\n"
+        "      dv.setUint32(0, 0x4D5A4D53, true); dv.setUint8(4, 0x20);\n"
+        "      dv.setUint32(5, 51, true); dv.setUint16(9, 3, true); dv.setUint16(11, 1, true);\n"
+        "      dv.setUint32(21, enc.length, true); b.set(enc, 25);\n"
+        "      cfg.bridge.sendCapCall(b);\n"
+        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_headers) + "));\n"
+        "      setTimeout(loop, 0);\n"
+        "      setInterval(() => {}, 100);\n"
+        "    },\n"
+        "    flushNow() {},\n"
+        "    receiveHostMessage(u8) {\n"
+        "      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
+        "      if (dv.getUint8(4) === 0x21) {\n"
+        "        console.log('RES:' + dv.getUint32(5, true) + ':' + dv.getUint16(9, true));\n"
+        "        if (dv.getUint32(5, true) === 52) {\n"
+        "          cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit2) + "));\n"
+        "        }\n"
+        "      }\n"
+        "    },\n"
+        "  },\n"
+        "  dispose() {},\n"
+        "});\n";
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.ffi-hardening";
+    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "sec-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+
+    uint64_t v_mount = mza_host_state_version(h);
+    REQUIRE(v_mount >= 1);
+
+    // Zero-delay loop yielded after 16 micro-turns; host tick fires remaining + 100ms interval cleanly with no DOM mutations.
+    REQUIRE(mza_host_tick_timers(h, 100) >= 1);
+    REQUIRE(mza_host_state_version(h) == v_mount);
+
+    char* pending_ptr = mza_host_take_pending_net_requests_json(h);
+    JsonValue pending = parse_json(pending_ptr);
+    mza_host_string_free(pending_ptr);
+    REQUIRE(pending.as_array().size() == 1);
+    const auto& req = pending.as_array().at(0);
+    REQUIRE(req.get("reqId")->as_u64() == 52);
+    REQUIRE(req.get("headers")->contains("Authorization"));
+    REQUIRE(!req.get("headers")->contains("Cookie"));
+    REQUIRE(!req.get("headers")->contains("Proxy-Authorization"));
+    REQUIRE(!req.get("headers")->contains("X-Bad"));
+
+    // Invalid UTF-8 to resolve_net_response must return -1 AND free slot 52 without leaking it.
+    const char bad_utf8[3] = {static_cast<char>(0xFF), static_cast<char>(0xFE), '\0'};
+    REQUIRE(mza_host_resolve_net_response(h, 52, cap_status::OK, bad_utf8) == -1);
+    // State version incremented because JS received failure and emitted commit2? Check: req 52 resolved with HOST_ERROR (7) -> did NOT emit commit2? Wait JS emits commit2 on ANY req 52 CAP_RESULT, incrementing state_version!
+    REQUIRE(mza_host_state_version(h) > v_mount);
+
+    // Subsequent resolve on same reqId 52 must be ignored because slot was already released.
+    uint64_t v_before_dup = mza_host_state_version(h);
+    REQUIRE(mza_host_resolve_net_response(h, 52, cap_status::OK, R"({"status":200,"headers":{},"body":"ok"})") == 0);
+    REQUIRE(mza_host_state_version(h) == v_before_dup);
+
+    // Verify hooks hidden & huge request returned INVALID_ARGS (6).
+    // (Read from sandbox directly not exposed on C-FFI; verify via host->sandbox if we test C++ directly, or test logs below.)
+    mza_host_destroy(h);
+
+    // Direct CappHost check for logs (HOOKS_HIDDEN + RES:51:6 + RES:52:7).
+    HostLaunchConfig cfg{};
+    cfg.instance_id = "sec-direct";
+    cfg.user_id = "u1";
+    cfg.display_name = "User";
+    cfg.channel_id = "c1";
+    cfg.viewport_width = 400.0f;
+    cfg.viewport_height = 600.0f;
+    auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
+    bool saw_hidden = false, saw_huge_rejected = false;
+    for (const auto& entry : host->sandbox->logs()) {
+        if (entry.second == "HOOKS_HIDDEN:true,true,true,true") saw_hidden = true;
+        if (entry.second == "RES:51:6") saw_huge_rejected = true;
+    }
+    REQUIRE(saw_hidden);
+    REQUIRE(saw_huge_rejected);
+}
+
 }  // namespace
 
 int main() {
@@ -683,6 +944,9 @@ int main() {
         {"ffi_create_destroy_and_error_reporting", test_ffi_create_destroy_and_error_reporting},
         {"ffi_remote_video_tracks_and_bindings", test_ffi_remote_video_tracks_and_bindings},
         {"ffi_load_bundle_with_kv_persistence", test_ffi_load_bundle_with_kv_persistence},
+        {"ffi_async_net_fetch_and_policy_enforcement", test_ffi_async_net_fetch_and_policy_enforcement},
+        {"ffi_host_driven_timers_timeout_and_interval", test_ffi_host_driven_timers_timeout_and_interval},
+        {"ffi_security_hardening_and_state_version", test_ffi_security_hardening_and_state_version},
     };
 
     int passed = 0;

@@ -3,6 +3,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -14,6 +16,8 @@ struct JSRuntime;
 struct JSContext;
 
 namespace mezon::capp {
+
+struct TimerFireHook;
 
 class SandboxError : public std::runtime_error {
 public:
@@ -58,14 +62,27 @@ public:
     std::vector<std::vector<uint8_t>> drain_surface_frames();
     std::vector<std::pair<std::string, std::string>> logs() const;
 
+    int32_t tick_timers(uint64_t elapsed_ms);
+    int64_t next_timer_delay_ms() const;
+
     // Internal callbacks used by C hooks
     bool on_interrupt();
     void push_commit(std::vector<uint8_t> bytes);
     void push_cap_call(std::vector<uint8_t> bytes);
     void push_surface_frame(std::vector<uint8_t> bytes);
     void push_log(std::string level, std::string msg);
+    bool schedule_timer(uint32_t id, uint64_t delay_ms, bool repeat);
+    void cancel_timer(uint32_t id);
+    void set_timer_hook(std::unique_ptr<TimerFireHook> hook);
 
 private:
+    struct ScheduledTimer {
+        uint32_t id = 0;
+        uint64_t due_ms = 0;
+        uint64_t interval_ms = 0;
+        bool repeat = false;
+    };
+
     JSRuntime* rt_ = nullptr;
     JSContext* ctx_ = nullptr;
     std::chrono::steady_clock::time_point start_time_;
@@ -78,6 +95,9 @@ private:
     std::vector<std::vector<uint8_t>> cap_calls_;
     std::vector<std::vector<uint8_t>> surface_frames_;
     std::vector<std::pair<std::string, std::string>> logs_;
+    uint64_t clock_ms_ = 0;
+    std::map<uint32_t, ScheduledTimer> timers_;
+    std::unique_ptr<TimerFireHook> timer_hook_;
 
     void arm_deadline();
     void disarm_deadline();

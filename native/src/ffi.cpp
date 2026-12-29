@@ -385,6 +385,68 @@ char* mza_host_take_surface2d_json(MzaHostHandle* handle) {
     }
 }
 
+char* mza_host_take_pending_net_requests_json(MzaHostHandle* handle) {
+    if (!handle || !handle->host) return nullptr;
+    try {
+        return alloc_c_string(handle->host->take_pending_net_requests_json().dump(false));
+    } catch (...) {
+        return alloc_c_string("[]");
+    }
+}
+
+int32_t mza_host_resolve_net_response(
+    MzaHostHandle* handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char* response_json) {
+    if (!handle) return -1;
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = response_json ? response_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid response_json UTF-8";
+        try {
+            handle->host->resolve_net_response(
+                req_id,
+                mezon::capp::cap_status::HOST_ERROR,
+                R"({"error":"invalid_response_encoding"})");
+        } catch (...) {
+        }
+        return -1;
+    }
+    try {
+        handle->host->resolve_net_response(req_id, cap_status, raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+int32_t mza_host_tick_timers(MzaHostHandle* handle, uint64_t elapsed_ms) {
+    if (!handle) return -1;
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    try {
+        return handle->host->tick_timers(elapsed_ms);
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+int64_t mza_host_next_timer_delay_ms(const MzaHostHandle* handle) {
+    if (!handle || !handle->host) return -1;
+    try {
+        return handle->host->next_timer_delay_ms();
+    } catch (...) {
+        return -1;
+    }
+}
+
+uint64_t mza_host_state_version(const MzaHostHandle* handle) {
+    if (!handle || !handle->host) return 0;
+    return handle->host->state_version();
+}
+
 uint8_t* mza_host_invoke_wasm(
     MzaHostHandle* handle,
     const char* fn_name,

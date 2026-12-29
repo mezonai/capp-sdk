@@ -1,0 +1,27 @@
+{
+  "id": "ai.mezon.chess-match",
+  "version": "1.0.0",
+  "version_code": 1,
+  "sdk_api_version": 1,
+  "min_host_version": "2.4.0",
+  "ui_mode": "retained",
+  "entry": "dist/logic.bundle.js",
+  "requested_tier": "standard",
+  "capabilities": {
+    "kv_local_quota_mb": 2,
+    "auth_audiences": ["https://chess.example.com"],
+    "network_allowlist": ["https://chess.example.com"],
+    "image_proxy_allowlist": [],
+    "chat_card_post": true,
+    "sfu_audio_meter": false,
+    "sfu_remote_video": true,
+    "payments": false
+  },
+  "assets": {
+    "icon": "assets/icon.png"
+  },
+  "integrity": {
+    "hash_algorithm": "sha256",
+    "wasm_compute": null
+  }
+}

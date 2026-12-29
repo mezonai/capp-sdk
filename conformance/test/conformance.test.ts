@@ -373,3 +373,78 @@ export default defineApp({
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("Cross-Platform Turn-Based Chess Conformance: 2x Native C/C++ QuickJS-ng (Auth + Async Net + Timers + Video) -> Web Shadow DOM", async () => {
+  const chessDir = path.join(repoRoot, "examples/chess-match");
+  const doctor = runDoctor(chessDir);
+  assert.equal(doctor.ok, true, JSON.stringify(doctor.findings));
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-conf-chess-"));
+  try {
+    const built = await buildProject(chessDir, path.join(tmpDir, "chess.mza"));
+    const rawOut = execFileSync(
+      conformanceRunnerBin,
+      ["--verify-chess-turns", built.mzaPath],
+      { cwd: repoRoot, encoding: "utf8" }
+    );
+    const res = JSON.parse(rawOut) as {
+      manifest_id: string;
+      final_seq: number;
+      final_turn: string;
+      last_move: string;
+      white_commit_seq: number;
+      black_commit_seq: number;
+      white_node_count: number;
+      white_posted_cards: Array<{ title: string; subtitle: string; body?: string }>;
+      white_video_bindings: Array<{ nodeId: number; trackId: string | null; authorized: boolean }>;
+      white_commits_b64: string[];
+    };
+
+    assert.equal(res.manifest_id, "ai.mezon.chess-match");
+    assert.equal(res.final_seq, 3);
+    assert.equal(res.final_turn, "white");
+    assert.equal(res.last_move, "e7->e5");
+    assert.ok(res.white_commit_seq >= 4);
+    assert.ok(res.black_commit_seq >= 4);
+    assert.equal(res.white_posted_cards.length, 1);
+    assert.equal(res.white_posted_cards[0]?.title, "Chess Match (#3)");
+    assert.equal(res.white_posted_cards[0]?.body, "Last move: e7->e5");
+    assert.equal(res.white_video_bindings.length, 1);
+    assert.equal(res.white_video_bindings[0]?.trackId, "cam-black");
+    assert.equal(res.white_video_bindings[0]?.authorized, true);
+
+    const win = new Window();
+    const doc = win.document as unknown as Document;
+    const mountEl = doc.createElement("div");
+    doc.body.appendChild(mountEl);
+
+    const streamObj = new win.MediaStream();
+    const renderer = new ShadowDomRenderer(mountEl, {
+      sendControlMessage: () => {},
+      limits: STANDARD_LIMITS,
+      sfuRemoteVideoEnabled: true,
+      resolveRemoteVideoStream: (tid) => (tid === "cam-black" ? streamObj : null),
+    });
+    renderer.setAuthorizedRemoteVideoTracks(["cam-black"]);
+
+    for (const b64 of res.white_commits_b64) {
+      renderer.applyCommit(new Uint8Array(Buffer.from(b64, "base64")));
+    }
+
+    assert.equal(renderer.getHostTree().commitSeq, res.white_commit_seq);
+    assert.equal(renderer.getHostTree().nodeCount, res.white_node_count);
+
+    const buttons = Array.from(renderer.getShadowRoot().querySelectorAll("button")) as unknown as HTMLButtonElement[];
+    const sqE4 = buttons.find((b) => b.getAttribute("aria-label") === "square-e4");
+    const sqE5 = buttons.find((b) => b.getAttribute("aria-label") === "square-e5");
+    assert.equal(sqE4?.textContent, "e4:wP");
+    assert.equal(sqE5?.textContent, "e5:bP");
+
+    const videos = Array.from(renderer.getShadowRoot().querySelectorAll("video")) as unknown as HTMLVideoElement[];
+    assert.equal(videos.length, 1);
+    assert.equal(videos[0]?.dataset.trackId, "cam-black");
+    assert.equal(videos[0]?.muted, true);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
