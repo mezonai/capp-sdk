@@ -760,3 +760,54 @@ test("ShadowDomRenderer, CapabilityBroker, and BrowserCappHost enforce sfu_remot
   assert.equal(hostVideo.srcObject, browserStream);
   assert.equal(hostOutbound.length, 4); // ACK_COMMIT + CAP_RESULT + seq 1 + seq 2
 });
+
+test("CapabilityBroker CapId.AUTH method 2 returns signed HostSessionAssertion and enforces auth_audiences", async () => {
+  const manifest = makeManifest();
+  const broker = new CapabilityBroker({
+    manifest,
+    userId: "u-host-1",
+    channelId: "chan-1",
+    authPrivateKeyHex: "",
+    authPublicKeyHex: "",
+    hostSessionAppToken: "host-web-secret",
+  });
+
+  const okRes = await broker.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 31,
+      capId: CapId.AUTH,
+      methodId: 2,
+      userGestureToken: 0n,
+      payload: JSON.stringify({ forceRefresh: true }),
+    })
+  );
+  const okMsg = decodeControlMessage(okRes!);
+  assert.ok(okMsg.type === ControlMsgType.CAP_RESULT && okMsg.status === CapStatus.OK);
+  const assertion = JSON.parse(okMsg.payload) as { webAppData: string; user: { id: string } };
+  assert.equal(assertion.user.id, "u-host-1");
+  assert.ok(assertion.webAppData.includes("hash="));
+
+  const emptyAuthManifest = makeManifest();
+  emptyAuthManifest.capabilities.auth_audiences = [];
+  const deniedBroker = new CapabilityBroker({
+    manifest: emptyAuthManifest,
+    userId: "u-host-1",
+    channelId: "chan-1",
+    authPrivateKeyHex: "",
+    authPublicKeyHex: "",
+    hostSessionAppToken: "host-web-secret",
+  });
+  const deniedRes = await deniedBroker.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 32,
+      capId: CapId.AUTH,
+      methodId: 2,
+      userGestureToken: 0n,
+      payload: "{}",
+    })
+  );
+  const deniedMsg = decodeControlMessage(deniedRes!);
+  assert.ok(deniedMsg.type === ControlMsgType.CAP_RESULT && deniedMsg.status === CapStatus.PERMISSION_DENIED);
+});

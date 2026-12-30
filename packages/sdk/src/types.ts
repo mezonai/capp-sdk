@@ -1,3 +1,5 @@
+import type { HostSessionAssertion } from "@mezon/capp-wire";
+
 export type HostPlatform = "web" | "desktop" | "android" | "ios";
 export type ViewportClass = "compact" | "regular";
 export type HostTheme = "light" | "dark" | "high-contrast";
@@ -42,8 +44,38 @@ export interface KvCapability {
   usageBytes(): Promise<number>;
 }
 
+export type AutoSessionStatus = "idle" | "authenticating" | "authenticated" | "error";
+
+export interface AutoSessionOptions {
+  /** Allowlisted backend login endpoint to exchange host `webAppData` for an app session token. */
+  loginUrl?: string;
+  /** HTTP method used for `loginUrl` (default `"POST"`). */
+  method?: "POST" | "PUT";
+  /** Custom JSON request body builder (defaults to `JSON.stringify({ webAppData })`). */
+  buildBody?: (session: HostSessionAssertion) => string;
+  /** Custom token extractor (defaults to parsing `{ accessToken | token, expiresInSec | expiresIn }`). */
+  parseResponse?: (res: NetResponse) => { accessToken: string; expiresInSec?: number };
+  /** Header name added by `ctx.auth.fetch` (default `"Authorization"`). */
+  authHeaderName?: string;
+  /** Scheme prefix added by `ctx.auth.fetch` (default `"Bearer"` with `loginUrl`, `"MezonWebApp"` without). */
+  authScheme?: string;
+  /** Refresh before token expiry in ms (default `30_000`). */
+  refreshBufferMs?: number;
+}
+
+export interface AutoSessionClient {
+  readonly status: () => AutoSessionStatus;
+  readonly error: () => string | null;
+  readonly hostSession: () => HostSessionAssertion | null;
+  ensureLoggedIn(options?: { forceRefresh?: boolean }): Promise<string>;
+  fetch(url: string, init?: NetRequestInit): Promise<NetResponse>;
+  logout(): void;
+}
+
 export interface AuthCapability {
   getToken(options: { audience: string }): Promise<string>;
+  getHostSession(options?: { forceRefresh?: boolean }): Promise<HostSessionAssertion>;
+  createAutoSession(options?: AutoSessionOptions): AutoSessionClient;
 }
 
 export interface NetRequestInit {
@@ -179,6 +211,7 @@ export interface AppContext {
   readonly channel: ScopedChannel;
   readonly host: HostInfo;
   readonly caps: Capabilities;
+  readonly auth?: AutoSessionClient;
   readonly compute: ComputeCapability;
   readonly log: Logger;
   onMount(cb: () => void | Promise<void>): void;

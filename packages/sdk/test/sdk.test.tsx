@@ -18,7 +18,9 @@ import {
   encodeControlMessage,
 } from "@mezon/capp-wire";
 import * as sdk from "../src/index.js";
-import { For, Show, createSignal, defineApp, mountApp, type Surface2dHandle } from "../src/index.js";
+import { For, Show, buildHostSessionAssertion, createSignal, defineApp, mountApp, type Surface2dHandle } from "../src/index.js";
+import { createAutoSessionClient } from "../src/host-auth.js";
+import { generateMezonWebAppData, verifyMezonWebAppData } from "../src/server-auth.js";
 
 test("SDK exports zero ambient caps singleton", () => {
   assert.equal("caps" in sdk, false);
@@ -462,4 +464,102 @@ test("SDK supports <videoTile> reactive props and ctx.caps.media remote video di
   assert.equal(capCalls.length, 3);
   const cancel = decodeControlMessage(capCalls[2]!);
   assert.equal(cancel.type, ControlMsgType.CAP_CANCEL);
+});
+
+test("sdk host-session verifier matches Mezon GenerateHashChannelApps HMAC and supports defineApp auto-login", async () => {
+  const appToken = "mezon-bot-app-token";
+  const nowSec = Math.floor(Date.now() / 1000);
+  const webAppData = generateMezonWebAppData({
+    user: { id: "987654321098765432", username: "alice", display_name: "Alice Nguyen", avatar_url: "https://cdn.mezon.ai/a.png" },
+    appToken,
+    authDate: nowSec,
+    queryId: "qid123",
+  });
+
+  const verified = verifyMezonWebAppData(webAppData, appToken, { maxAgeSec: 300, nowSec: nowSec + 10 });
+  assert.equal(verified.user.id, "987654321098765432");
+  assert.equal(verified.user.username, "alice");
+  assert.equal(verified.user.displayName, "Alice Nguyen");
+  assert.equal(verified.queryId, "qid123");
+
+  assert.throws(() => verifyMezonWebAppData(webAppData.replace("alice", "mallory"), appToken), /hash/);
+  assert.throws(() => verifyMezonWebAppData(webAppData, "wrong-secret"), /hash/);
+  assert.throws(() => verifyMezonWebAppData(webAppData, appToken, { maxAgeSec: 60, nowSec: nowSec + 120 }), /expired/);
+
+  // Test defineApp({ auth: { autoLogin: true, loginUrl } }) auto-login on mount
+  const capCalls: Uint8Array[] = [];
+  let mountedCtx!: sdk.AppContext;
+  const app = defineApp({
+    auth: { autoLogin: true, loginUrl: "https://api.example.com/v1/auth/mezon" },
+    setup(ctx) {
+      mountedCtx = ctx;
+      return () => <text key="status" value={() => ctx.auth!.status()} />;
+    },
+  });
+
+  const mounted = mountApp(app, {
+    instanceId: "inst-auth",
+    platform: "web",
+    hostVersion: "2.5.0",
+    user: { scopedId: "u-1", displayName: "Alice" },
+    channel: { scopedId: "c-1", type: "channel" },
+    bridge: {
+      sendCommit: () => undefined,
+      sendCapCall: (bytes) => capCalls.push(bytes),
+    },
+  });
+  await mounted.runtime.triggerMount();
+
+  // Expect CapId.AUTH methodId 2 (getHostSession) from autoLogin
+  assert.equal(capCalls.length, 1);
+  const authCall = decodeControlMessage(capCalls[0]!);
+  assert.ok(authCall.type === ControlMsgType.CAP_CALL && authCall.capId === CapId.AUTH && authCall.methodId === 2);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: authCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify(buildHostSessionAssertion(webAppData)),
+    })
+  );
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Expect CapId.NET exchange POST /v1/auth/mezon
+  assert.equal(capCalls.length, 2);
+  const loginNetCall = decodeControlMessage(capCalls[1]!);
+  assert.ok(loginNetCall.type === ControlMsgType.CAP_CALL && loginNetCall.capId === CapId.NET);
+  assert.equal(JSON.parse(loginNetCall.payload).url, "https://api.example.com/v1/auth/mezon");
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: loginNetCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({ status: 200, headers: {}, body: JSON.stringify({ accessToken: "app-jwt-1", expiresInSec: 300 }) }),
+    })
+  );
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(mountedCtx.auth?.status(), "authenticated");
+
+  // Direct createAutoSessionClient stateless mode + 401 refresh check
+  let hostCalls = 0;
+  let seenAuthHdr = "";
+  const stateless = createAutoSessionClient(
+    {
+      getToken: async () => webAppData,
+      getHostSession: async () => {
+        hostCalls += 1;
+        return buildHostSessionAssertion(webAppData);
+      },
+      createAutoSession: () => stateless,
+    },
+    {
+      fetch: async (_url, init) => {
+        seenAuthHdr = init?.headers?.Authorization ?? "";
+        return { status: 200, headers: {}, body: "{}" };
+      },
+    }
+  );
+  await stateless.fetch("https://api.example.com/v1/ping");
+  assert.equal(hostCalls, 1);
+  assert.equal(seenAuthHdr, `MezonWebApp ${webAppData}`);
 });

@@ -39,6 +39,7 @@ struct HostLaunchConfig {
     std::optional<std::string> auth_public_key_hex;
     std::optional<std::string> kv_db_path;
     std::optional<std::array<uint8_t, 32>> kv_dek;
+    std::optional<std::string> initial_web_app_data;
 };
 
 struct ActiveVideoTileBinding {
@@ -60,8 +61,16 @@ struct PendingNetRequest {
     uint32_t timeout_ms = 10000;
 };
 
+struct PendingAuthRequest {
+    uint32_t req_id = 0;
+    uint16_t method_id = 2;
+    std::string audience;
+    bool force_refresh = false;
+};
+
 JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b);
 JsonValue pending_net_request_to_json(const PendingNetRequest& r);
+JsonValue pending_auth_request_to_json(const PendingAuthRequest& r);
 
 class CappHost {
 public:
@@ -114,6 +123,10 @@ public:
     std::vector<PendingNetRequest> take_pending_net_requests();
     JsonValue take_pending_net_requests_json();
     void resolve_net_response(uint32_t req_id, uint16_t status, const std::string& response_json);
+    void set_host_session_web_app_data(std::string web_app_data);
+    std::vector<PendingAuthRequest> take_pending_auth_requests();
+    JsonValue take_pending_auth_requests_json();
+    void resolve_auth_response(uint32_t req_id, uint16_t status, const std::string& response_utf8);
     int32_t tick_timers(uint64_t elapsed_ms);
     int64_t next_timer_delay_ms() const;
     uint64_t state_version() const { return state_version_; }
@@ -130,6 +143,9 @@ private:
         NetPolicyChecker net_in,
         std::optional<WasmComputeEngine> wasm_in,
         std::string auth_pub_in,
+        std::string user_id_in,
+        std::string display_name_in,
+        std::optional<std::string> initial_web_app_data_in,
         std::vector<uint8_t> mza_copy)
         : manifest(std::move(manifest_in)),
           sandbox(std::move(sandbox_in)),
@@ -142,14 +158,22 @@ private:
           payments(manifest.capabilities.payments, HostPlatformKind::Desktop),
           wasm_engine(std::move(wasm_in)),
           auth_public_key_hex(std::move(auth_pub_in)),
+          host_user_id_(std::move(user_id_in)),
+          host_display_name_(std::move(display_name_in)),
+          host_session_web_app_data_(std::move(initial_web_app_data_in)),
           mza_bytes_(std::move(mza_copy)) {}
 
     std::vector<std::vector<uint8_t>> handle_cap_call(const uint8_t* bytes, size_t len);
 
+    std::string host_user_id_;
+    std::string host_display_name_;
+    std::optional<std::string> host_session_web_app_data_;
     RemoteVideoTracksSnapshot remote_video_snapshot_;
     std::unordered_map<uint32_t, uint32_t> remote_video_subscriptions_;
     std::vector<PendingNetRequest> pending_net_requests_;
     std::unordered_set<uint32_t> in_flight_net_reqs_;
+    std::vector<PendingAuthRequest> pending_auth_requests_;
+    std::unordered_map<uint32_t, uint16_t> in_flight_auth_reqs_;
     std::vector<uint8_t> mza_bytes_;
     uint32_t event_seq_ = 1;
     uint64_t state_version_ = 0;

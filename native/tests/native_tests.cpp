@@ -922,6 +922,140 @@ void test_ffi_security_hardening_and_state_version() {
     REQUIRE(saw_huge_rejected);
 }
 
+void test_ffi_host_session_auth_and_async_refresh() {
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.authffi";
+    m.capabilities.auth_audiences = {"https://chess.example.com"};
+    m.capabilities.network_allowlist = {"https://chess.example.com"};
+    const char* js = R"JS(
+globalThis.__authEvents = [];
+function sendAuthCall(reqId, methodId, payloadObj) {
+  const payload = JSON.stringify(payloadObj);
+  const enc = new TextEncoder().encode(payload);
+  const buf = new Uint8Array(25 + enc.length);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, 0x4d5a4d53, true);
+  buf[4] = 0x20;
+  dv.setUint32(5, reqId, true);
+  dv.setUint16(9, 2, true);
+  dv.setUint16(11, methodId, true);
+  dv.setUint32(21, enc.length, true);
+  buf.set(enc, 25);
+  ctx.bridge.sendCapCall(buf);
+}
+let ctx = null;
+globalThis.__MEZON_MOUNT__ = (c) => ({
+  runtime: {
+    triggerMount() {
+      ctx = c;
+      sendAuthCall(100, 2, { forceRefresh: true });
+    },
+    receiveHostMessage(u8) {
+      if (u8[4] === 0x21) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const rid = dv.getUint32(5, true);
+        const st = dv.getUint16(9, true);
+        const len = dv.getUint32(11, true);
+        const payload = new TextDecoder().decode(u8.slice(15, 15 + len));
+        globalThis.__authEvents.push(rid + ':' + st + ':' + payload);
+        if (rid === 100 && st === 0) {
+          sendAuthCall(101, 2, { forceRefresh: false });
+        }
+      }
+    },
+    flushNow() {}
+  }
+});
+)JS";
+    auto mza = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js), false}});
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(h != nullptr);
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "inst-auth", "42", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+
+    // Mount enqueued async CapId.AUTH request 100 (forceRefresh=true).
+    char* pending_raw = mza_host_take_pending_auth_requests_json(h);
+    REQUIRE(pending_raw != nullptr);
+    JsonValue pending = parse_json(pending_raw);
+    mza_host_string_free(pending_raw);
+    REQUIRE(pending.as_array().size() == 1);
+    REQUIRE(pending.as_array()[0].get("reqId")->as_u64() == 100);
+    REQUIRE(pending.as_array()[0].get("forceRefresh")->as_bool() == true);
+
+    std::string web_app_data =
+        "query_id=q99&user=%7B%22id%22%3A%2242%22%2C%22username%22%3A%22alice%22%2C%22display_name%22%3A%22Alice+N%22%7D&auth_date=1767000000&signature=c2ln&hash=abcd";
+    REQUIRE(mza_host_resolve_auth_response(h, 100, cap_status::OK, web_app_data.c_str()) == 0);
+
+    // Request 101 (forceRefresh=false) should have resolved synchronously from the updated cache!
+    char* empty_pending = mza_host_take_pending_auth_requests_json(h);
+    REQUIRE(empty_pending != nullptr);
+    REQUIRE(parse_json(empty_pending).as_array().empty());
+    mza_host_string_free(empty_pending);
+    REQUIRE(mza_host_set_host_session_data(h, web_app_data.c_str()) == 0);
+    mza_host_destroy(h);
+
+    // Also test direct CappHost launch config pre-seeded with initial_web_app_data.
+    HostLaunchConfig cfg{};
+    cfg.instance_id = "auth-direct";
+    cfg.user_id = "42";
+    cfg.display_name = "Alice";
+    cfg.channel_id = "c1";
+    cfg.viewport_width = 400.0f;
+    cfg.viewport_height = 600.0f;
+    cfg.initial_web_app_data = web_app_data;
+    auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
+    REQUIRE(host->take_pending_auth_requests().size() == 1);
+    host->resolve_auth_response(100, cap_status::OK, web_app_data);
+    host->sandbox->eval_script(
+        "if (globalThis.__authEvents.length !== 2) throw new Error('expected 2 auth events'); "
+        "const a = JSON.parse(globalThis.__authEvents[1].slice(6)); "
+        "if (a.user.id !== '42' || a.user.displayName !== 'Alice N' || a.queryId !== 'q99') "
+        "throw new Error('bad assertion: ' + JSON.stringify(a));",
+        "check_auth.js");
+
+    // Pre-seeding via mza_host_set_host_session_data BEFORE mza_host_load_bundle must satisfy forceRefresh=false synchronously.
+    std::string js_preseed = R"JS(
+globalThis.__preseedEvents = [];
+globalThis.__MEZON_MOUNT__ = (c) => ({
+  runtime: {
+    triggerMount() {
+      const enc = new TextEncoder().encode('{"forceRefresh":false}');
+      const buf = new Uint8Array(25 + enc.length);
+      const dv = new DataView(buf.buffer);
+      dv.setUint32(0, 0x4d5a4d53, true);
+      buf[4] = 0x20;
+      dv.setUint32(5, 200, true);
+      dv.setUint16(9, 2, true);
+      dv.setUint16(11, 2, true);
+      dv.setUint32(21, enc.length, true);
+      buf.set(enc, 25);
+      c.bridge.sendCapCall(buf);
+    },
+    receiveHostMessage(u8) {
+      if (u8[4] === 0x21) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const rid = dv.getUint32(5, true);
+        const st = dv.getUint16(9, true);
+        const len = dv.getUint32(11, true);
+        const payload = new TextDecoder().decode(u8.slice(15, 15 + len));
+        globalThis.__preseedEvents.push(rid + ':' + st + ':' + payload);
+      }
+    },
+    flushNow() {}
+  }
+});
+)JS";
+    auto mza_preseed = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js_preseed), false}});
+    MzaHostHandle* h2 = mza_host_create();
+    REQUIRE(h2 != nullptr);
+    REQUIRE(mza_host_set_host_session_data(h2, web_app_data.c_str()) == 0);
+    REQUIRE(mza_host_load_bundle(h2, mza_preseed.data(), mza_preseed.size(), "inst-preseed", "42", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+    char* no_pending = mza_host_take_pending_auth_requests_json(h2);
+    REQUIRE(no_pending != nullptr);
+    REQUIRE(parse_json(no_pending).as_array().empty());
+    mza_host_string_free(no_pending);
+    mza_host_destroy(h2);
+}
+
 }  // namespace
 
 int main() {
@@ -947,6 +1081,7 @@ int main() {
         {"ffi_async_net_fetch_and_policy_enforcement", test_ffi_async_net_fetch_and_policy_enforcement},
         {"ffi_host_driven_timers_timeout_and_interval", test_ffi_host_driven_timers_timeout_and_interval},
         {"ffi_security_hardening_and_state_version", test_ffi_security_hardening_and_state_version},
+        {"ffi_host_session_auth_and_async_refresh", test_ffi_host_session_auth_and_async_refresh},
     };
 
     int passed = 0;

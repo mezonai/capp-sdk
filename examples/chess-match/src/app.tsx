@@ -42,6 +42,10 @@ export function squareIndex(name: string): number {
 }
 
 export default defineApp({
+  auth: {
+    autoLogin: true,
+    loginUrl: `${CHESS_API_ORIGIN}/v1/auth/mezon`,
+  },
   setup(ctx) {
     const [game, setGame] = createSignal<ChessGameState>({
       seq: 0,
@@ -57,21 +61,10 @@ export default defineApp({
 
     let syncInFlight = false;
     let suspended = false;
-    let cachedToken: string | null = null;
-    let cachedTokenExpMs = 0;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
     let stopVideoSub: (() => void) | undefined;
 
-    const getAuthToken = async (): Promise<string> => {
-      const now = Date.now();
-      if (cachedToken && now < cachedTokenExpMs) {
-        return cachedToken;
-      }
-      const token = await ctx.caps.auth.getToken({ audience: CHESS_API_ORIGIN });
-      cachedToken = token;
-      cachedTokenExpMs = now + 240_000;
-      return token;
-    };
+    const authedNet = ctx.auth!;
 
     const stopPoll = () => {
       if (pollTimer !== undefined) {
@@ -105,12 +98,8 @@ export default defineApp({
       if (syncInFlight) return;
       syncInFlight = true;
       try {
-        const token = await getAuthToken();
         const qs = sinceSeq !== undefined ? `?sinceSeq=${sinceSeq}` : "";
-        const res = await ctx.caps.net.fetch(gameUrl(qs), {
-          method: "GET",
-          headers: { Authorization: `Bearer ${token}` },
-        });
+        const res = await authedNet.fetch(gameUrl(qs), { method: "GET" });
         if (res.status >= 200 && res.status < 300 && res.body) {
           const next = JSON.parse(res.body) as ChessGameState;
           if (next.seq > game().seq || game().seq === 0) {
@@ -129,11 +118,9 @@ export default defineApp({
       setBusy(true);
       try {
         const st = game();
-        const token = await getAuthToken();
-        const res = await ctx.caps.net.fetch(gameUrl("/move"), {
+        const res = await authedNet.fetch(gameUrl("/move"), {
           method: "POST",
           headers: {
-            Authorization: `Bearer ${token}`,
             "Content-Type": "application/json",
           },
           body: JSON.stringify({ from, to, expectedSeq: st.seq }),

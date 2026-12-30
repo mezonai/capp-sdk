@@ -5,8 +5,10 @@ import {
   CapId,
   CapStatus,
   ControlMsgType,
+  buildHostSessionAssertion,
   decodeControlMessage,
   encodeControlMessage,
+  type HostSessionAssertion,
 } from "@mezon/capp-wire";
 import {
   clampHostBudgets,
@@ -204,6 +206,8 @@ export interface CapabilityBrokerOptions {
   channelId: string;
   authPrivateKeyHex: string;
   authPublicKeyHex: string;
+  hostSessionAppToken?: string;
+  getHostSession?: (opts: { forceRefresh: boolean }) => Promise<string | HostSessionAssertion> | string | HostSessionAssertion;
   netDeps?: NetProxyDeps;
   wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
   onPostCard?: (card: Record<string, unknown>) => void;
@@ -382,6 +386,56 @@ export class CapabilityBroker {
           break;
         }
         case CapId.AUTH: {
+          if (this.opts.manifest.capabilities.auth_audiences.length === 0) {
+            throw Object.assign(new Error("auth_audiences is empty in manifest"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (msg.methodId === 2) {
+            const forceRefresh = Boolean(payload.forceRefresh);
+            if (this.opts.getHostSession) {
+              const raw = await this.opts.getHostSession({ forceRefresh });
+              result =
+                typeof raw === "string"
+                  ? buildHostSessionAssertion(raw, { id: this.opts.userId })
+                  : raw;
+              break;
+            }
+            if (this.opts.hostSessionAppToken) {
+              const authDate = String(Math.floor(Date.now() / 1000));
+              const queryId = crypto.randomBytes(8).toString("hex");
+              const userJson = JSON.stringify({
+                id: this.opts.userId,
+                username: this.opts.userId,
+                avatar_url: "",
+                display_name: this.opts.userId,
+              });
+              const sigKey = crypto
+                .createHmac("sha256", this.opts.hostSessionAppToken)
+                .update("WebAppSignature")
+                .digest();
+              const sigHex = crypto.createHmac("sha256", sigKey).update(authDate).digest("hex");
+              const sig = Buffer.from(sigHex, "utf8").toString("base64");
+              const strWebAppData = [
+                `query_id=${queryId}`,
+                `user=${encodeURIComponent(userJson).replace(/%20/g, "+")}`,
+                `auth_date=${authDate}`,
+                `signature=${encodeURIComponent(sig).replace(/%20/g, "+")}`,
+              ].join("&");
+              const dataKey = crypto
+                .createHmac("sha256", this.opts.hostSessionAppToken)
+                .update("WebAppData")
+                .digest();
+              const hash = crypto.createHmac("sha256", dataKey).update(strWebAppData).digest("hex");
+              result = buildHostSessionAssertion(`${strWebAppData}&hash=${hash}`, {
+                id: this.opts.userId,
+              });
+              break;
+            }
+            throw Object.assign(new Error("Host session auth delegate unavailable"), {
+              statusCode: CapStatus.HOST_ERROR,
+            });
+          }
           result = this.mintAuthJwt(String(payload.audience ?? ""));
           break;
         }

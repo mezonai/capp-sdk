@@ -4,3 +4,4 @@ export * from "./decoder.js";
 export * from "./host-tree.js";
 export * from "./credits.js";
 export * from "./surface2d.js";
+export * from "./host-auth.js";

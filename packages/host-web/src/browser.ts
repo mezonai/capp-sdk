@@ -4,8 +4,10 @@ import {
   ControlMsgType,
   ELEVATED_LIMITS,
   STANDARD_LIMITS,
+  buildHostSessionAssertion,
   decodeControlMessage,
   encodeControlMessage,
+  type HostSessionAssertion,
   type WireLimits,
 } from "@mezon/capp-wire";
 import type { CappManifest, MzaReader } from "@mezon/capp-bundle";
@@ -245,6 +247,7 @@ export function parseMzaBrowser(
 
 export interface BrowserCapabilityDelegates {
   getAuthToken?: (audience: string) => Promise<string>;
+  getHostSession?: (opts: { forceRefresh: boolean }) => Promise<string | HostSessionAssertion>;
   netFetch?: (url: string, init: Record<string, unknown>) => Promise<{ status: number; headers: Record<string, string>; body: string }>;
   postChatCard?: (card: Record<string, unknown>, gestureToken: string) => Promise<void>;
   onPickMedia?: (req: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -389,19 +392,41 @@ export class BrowserCappHost {
           break;
         }
         case CapId.AUTH: {
+          if (this.manifest.capabilities.auth_audiences.length === 0) {
+            throw Object.assign(new Error("auth_audiences is empty in manifest"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (msg.methodId === 2) {
+            if (!this.delegates.getHostSession) {
+              throw Object.assign(new Error("Host session auth delegate unavailable"), {
+                statusCode: CapStatus.HOST_ERROR,
+              });
+            }
+            const raw = await this.delegates.getHostSession({
+              forceRefresh: Boolean(payload.forceRefresh),
+            });
+            result = typeof raw === "string" ? buildHostSessionAssertion(raw) : raw;
+            break;
+          }
           const aud = String(payload.audience ?? "");
           if (!this.manifest.capabilities.auth_audiences.includes(aud)) {
             throw Object.assign(new Error(`Audience not allowlisted: ${aud}`), {
               statusCode: CapStatus.PERMISSION_DENIED,
             });
           }
-          if (!this.delegates.getAuthToken) {
-            throw Object.assign(new Error("Auth delegate unavailable"), {
-              statusCode: CapStatus.HOST_ERROR,
-            });
+          if (this.delegates.getAuthToken) {
+            result = await this.delegates.getAuthToken(aud);
+            break;
           }
-          result = await this.delegates.getAuthToken(aud);
-          break;
+          if (this.delegates.getHostSession) {
+            const raw = await this.delegates.getHostSession({ forceRefresh: false });
+            result = typeof raw === "string" ? raw : raw.webAppData;
+            break;
+          }
+          throw Object.assign(new Error("Auth delegate unavailable"), {
+            statusCode: CapStatus.HOST_ERROR,
+          });
         }
         case CapId.NET: {
           const rawUrl = String(payload.url ?? "");

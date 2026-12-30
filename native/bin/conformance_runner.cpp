@@ -109,13 +109,12 @@ int main(int argc, char** argv) {
             auto mza_bytes = read_file_bytes(argv[2]);
             auto auth_kp = generate_keypair();
 
-            auto make_sub = [](const std::string& app_id, const std::string& uid) {
-                std::string s = app_id + ":" + uid;
-                auto h = sha256_bytes(reinterpret_cast<const uint8_t*>(s.data()), s.size());
-                return hex_encode(h.data(), h.size());
-            };
-            const std::string white_sub = make_sub("ai.mezon.chess-match", "user-white");
-            const std::string black_sub = make_sub("ai.mezon.chess-match", "user-black");
+            const std::string white_web_app_data =
+                "query_id=q-w&user=%7B%22id%22%3A%22user-white%22%2C%22username%22%3A%22alice%22%2C%22display_name%22%3A%22Alice%22%7D&auth_date=1767000000&signature=c2ln&hash=abcd";
+            const std::string black_web_app_data =
+                "query_id=q-b&user=%7B%22id%22%3A%22user-black%22%2C%22username%22%3A%22bob%22%2C%22display_name%22%3A%22Bob%22%7D&auth_date=1767000000&signature=c2ln&hash=ef01";
+            std::map<std::string, std::string> session_token_to_color;
+            uint64_t session_seq = 0;
 
             // Authoritative turn-based chess backend state
             std::vector<std::string> board(64, "");
@@ -157,17 +156,44 @@ int main(int argc, char** argv) {
                     auto reqs = host.take_pending_net_requests();
                     if (reqs.empty()) break;
                     for (const auto& req : reqs) {
+                        JsonValue net_resp = JsonValue::object();
+                        if (req.method == "POST" && req.url.find("/v1/auth/mezon") != std::string::npos) {
+                            JsonValue login_body = req.body.has_value() ? parse_json(*req.body) : JsonValue::object();
+                            const auto* wad_val = login_body.get("webAppData");
+                            const std::string wad = (wad_val && wad_val->is_string()) ? wad_val->as_string() : "";
+                            std::string color;
+                            if (wad == white_web_app_data) color = "white";
+                            else if (wad == black_web_app_data) color = "black";
+                            if (color.empty()) {
+                                net_resp.set("status", JsonValue(401));
+                                net_resp.set("headers", JsonValue::object());
+                                net_resp.set("body", JsonValue(R"({"error":"invalid_web_app_data"})"));
+                            } else {
+                                std::string token = "chess-sess-" + color + "-" + std::to_string(++session_seq);
+                                session_token_to_color[token] = color;
+                                JsonValue tok_body = JsonValue::object();
+                                tok_body.set("accessToken", JsonValue(token));
+                                tok_body.set("expiresInSec", JsonValue(300));
+                                net_resp.set("status", JsonValue(200));
+                                JsonValue hdrs = JsonValue::object();
+                                hdrs.set("content-type", JsonValue("application/json"));
+                                net_resp.set("headers", std::move(hdrs));
+                                net_resp.set("body", JsonValue(tok_body.dump(false)));
+                            }
+                            host.resolve_net_response(req.req_id, cap_status::OK, net_resp.dump(false));
+                            continue;
+                        }
+
                         auto it_auth = req.headers.find("Authorization");
                         if (it_auth == req.headers.end() || it_auth->second.rfind("Bearer ", 0) != 0) {
                             throw std::runtime_error("Missing Bearer token on chess API call");
                         }
-                        JsonValue claims = verify_jwt_ed25519(
-                            it_auth->second.substr(7), auth_kp.public_key_hex, "https://chess.example.com");
-                        std::string sub = claims.get("sub")->as_string();
-                        std::string color = (sub == white_sub) ? "white" : (sub == black_sub ? "black" : "");
-                        if (color.empty()) throw std::runtime_error("Unknown JWT sub in chess runner");
+                        auto it_tok = session_token_to_color.find(it_auth->second.substr(7));
+                        if (it_tok == session_token_to_color.end()) {
+                            throw std::runtime_error("Unknown session token in chess runner");
+                        }
+                        const std::string color = it_tok->second;
 
-                        JsonValue net_resp = JsonValue::object();
                         if (req.method == "GET") {
                             net_resp.set("status", JsonValue(200));
                             net_resp.set("headers", JsonValue::object());
@@ -219,13 +245,13 @@ int main(int argc, char** argv) {
             w_cfg.channel_id = "chan-chess";
             w_cfg.viewport_width = 480.0f;
             w_cfg.viewport_height = 800.0f;
-            w_cfg.auth_private_key_hex = auth_kp.private_key_hex;
-            w_cfg.auth_public_key_hex = auth_kp.public_key_hex;
+            w_cfg.initial_web_app_data = white_web_app_data;
 
             HostLaunchConfig b_cfg = w_cfg;
             b_cfg.instance_id = "chess-b";
             b_cfg.user_id = "user-black";
             b_cfg.display_name = "Bob";
+            b_cfg.initial_web_app_data = black_web_app_data;
 
             auto white_host = CappHost::from_mza_bytes(mza_bytes.data(), mza_bytes.size(), w_cfg);
             auto black_host = CappHost::from_mza_bytes(mza_bytes.data(), mza_bytes.size(), b_cfg);

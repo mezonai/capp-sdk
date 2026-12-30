@@ -3,9 +3,139 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
+#include <cstdlib>
 #include <utility>
 
 namespace mezon::capp {
+
+namespace {
+
+std::string percent_decode_form(std::string_view raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (size_t i = 0; i < raw.size(); ++i) {
+        char c = raw[i];
+        if (c == '+') {
+            out.push_back(' ');
+        } else if (c == '%' && i + 2 < raw.size()) {
+            auto hex_val = [](char ch) -> int {
+                if (ch >= '0' && ch <= '9') return ch - '0';
+                if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+                if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+                return -1;
+            };
+            int hi = hex_val(raw[i + 1]);
+            int lo = hex_val(raw[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+            out.push_back(c);
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+JsonValue parse_web_app_data_assertion_json(
+    const std::string& web_app_data,
+    const std::string& fallback_user_id,
+    const std::string& fallback_display_name) {
+    std::string query_id;
+    int64_t auth_date = 0;
+    std::string uid;
+    std::string username;
+    std::string display_name;
+    std::string avatar_url;
+
+    size_t pos = 0;
+    while (pos <= web_app_data.size()) {
+        size_t amp = web_app_data.find('&', pos);
+        std::string_view part = (amp == std::string::npos)
+            ? std::string_view(web_app_data).substr(pos)
+            : std::string_view(web_app_data).substr(pos, amp - pos);
+        size_t eq = part.find('=');
+        std::string key = percent_decode_form(eq == std::string_view::npos ? part : part.substr(0, eq));
+        std::string val = percent_decode_form(eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1));
+        if (key == "query_id") {
+            query_id = std::move(val);
+        } else if (key == "auth_date" && !val.empty()) {
+            char* endp = nullptr;
+            long long parsed_sec = std::strtoll(val.c_str(), &endp, 10);
+            if (endp && *endp == '\0' && parsed_sec > 0) {
+                auth_date = static_cast<int64_t>(parsed_sec);
+            }
+        } else if (key == "user" && !val.empty()) {
+            try {
+                JsonValue u = parse_json(val);
+                if (u.is_object()) {
+                    if (const auto* v = u.get("id")) {
+                        if (v->is_string()) uid = v->as_string();
+                        else if (v->is_number()) uid = std::to_string(v->as_i64());
+                    }
+                    if (const auto* v = u.get("username"); v && v->is_string()) {
+                        username = v->as_string();
+                    }
+                    if (const auto* v = u.get("display_name"); v && v->is_string()) {
+                        display_name = v->as_string();
+                    } else if (const auto* v2 = u.get("displayName"); v2 && v2->is_string()) {
+                        display_name = v2->as_string();
+                    }
+                    if (const auto* v = u.get("avatar_url"); v && v->is_string()) {
+                        avatar_url = v->as_string();
+                    } else if (const auto* v2 = u.get("avatarUrl"); v2 && v2->is_string()) {
+                        avatar_url = v2->as_string();
+                    }
+                }
+            } catch (...) {
+            }
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+
+    if (uid.empty()) uid = fallback_user_id;
+    if (display_name.empty()) {
+        display_name = !fallback_display_name.empty()
+            ? fallback_display_name
+            : (!username.empty() ? username : uid);
+    }
+
+    int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                         std::chrono::system_clock::now().time_since_epoch())
+                         .count();
+    int64_t expires_at_ms = (auth_date > 0) ? (auth_date * 1000LL + 240000LL) : (now_ms + 240000LL);
+
+    JsonValue user_obj = JsonValue::object();
+    user_obj.set("id", JsonValue(uid));
+    user_obj.set("username", JsonValue(username));
+    user_obj.set("displayName", JsonValue(display_name));
+    if (!avatar_url.empty()) {
+        user_obj.set("avatarUrl", JsonValue(avatar_url));
+    }
+
+    JsonValue out = JsonValue::object();
+    out.set("webAppData", JsonValue(web_app_data));
+    out.set("queryId", JsonValue(query_id));
+    out.set("authDate", JsonValue(auth_date));
+    out.set("expiresAtMs", JsonValue(expires_at_ms));
+    out.set("user", std::move(user_obj));
+    return out;
+}
+
+}  // namespace
+
+JsonValue pending_auth_request_to_json(const PendingAuthRequest& r) {
+    JsonValue obj = JsonValue::object();
+    obj.set("reqId", JsonValue(r.req_id));
+    obj.set("methodId", JsonValue(static_cast<uint32_t>(r.method_id)));
+    obj.set("audience", JsonValue(r.audience));
+    obj.set("forceRefresh", JsonValue(r.force_refresh));
+    return obj;
+}
 
 JsonValue pending_net_request_to_json(const PendingNetRequest& r) {
     JsonValue obj = JsonValue::object();
@@ -115,6 +245,9 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
         std::move(net),
         std::move(wasm_engine),
         std::move(auth_pub),
+        cfg.user_id,
+        cfg.display_name,
+        cfg.initial_web_app_data,
         std::move(mza_copy)));
     host->pump_outbound();
     return host;
@@ -168,6 +301,11 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             std::remove_if(pending_net_requests_.begin(), pending_net_requests_.end(),
                            [&](const PendingNetRequest& r) { return r.req_id == decoded.req_id; }),
             pending_net_requests_.end());
+        in_flight_auth_reqs_.erase(decoded.req_id);
+        pending_auth_requests_.erase(
+            std::remove_if(pending_auth_requests_.begin(), pending_auth_requests_.end(),
+                           [&](const PendingAuthRequest& r) { return r.req_id == decoded.req_id; }),
+            pending_auth_requests_.end());
         return {};
     }
     if (decoded.kind != ControlMessage::Kind::CapCall) {
@@ -263,7 +401,45 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             break;
         }
         case cap_id::AUTH: {
+            if (manifest.capabilities.auth_audiences.empty()) {
+                status = cap_status::PERMISSION_DENIED;
+                body = err_json("auth_audiences is empty in manifest");
+                break;
+            }
+            if (mid == 2) {
+                bool force_refresh = args.get("forceRefresh") ? args.get("forceRefresh")->as_bool(false) : false;
+                if (!force_refresh && host_session_web_app_data_.has_value() &&
+                    !host_session_web_app_data_->empty()) {
+                    status = cap_status::OK;
+                    body = parse_web_app_data_assertion_json(
+                               *host_session_web_app_data_, host_user_id_, host_display_name_)
+                               .dump(false);
+                    break;
+                }
+                if (in_flight_auth_reqs_.size() >= 8) {
+                    status = cap_status::RATE_LIMITED;
+                    body = err_json("Too many concurrent auth requests");
+                    break;
+                }
+                in_flight_auth_reqs_[req_id] = 2;
+                pending_auth_requests_.push_back(PendingAuthRequest{req_id, 2, "", force_refresh});
+                return {};
+            }
             std::string aud = args.get("audience") ? args.get("audience")->as_string() : "";
+            bool allowed = std::any_of(
+                manifest.capabilities.auth_audiences.begin(),
+                manifest.capabilities.auth_audiences.end(),
+                [&](const std::string& a) { return a == aud; });
+            if (!allowed) {
+                status = cap_status::PERMISSION_DENIED;
+                body = err_json("Audience not allowlisted");
+                break;
+            }
+            if (host_session_web_app_data_.has_value() && !host_session_web_app_data_->empty()) {
+                status = cap_status::OK;
+                body = JsonValue(*host_session_web_app_data_).dump(false);
+                break;
+            }
             try {
                 std::string jwt = auth.mint_jwt(aud);
                 status = cap_status::OK;
@@ -782,6 +958,63 @@ void CappHost::resolve_net_response(
     }
     auto msg = encode_control_message(
         ControlMessage::cap_result(req_id, status, response_json));
+    sandbox->receive_host_message(msg);
+    pump_outbound();
+}
+
+void CappHost::set_host_session_web_app_data(std::string web_app_data) {
+    if (web_app_data.empty()) {
+        host_session_web_app_data_.reset();
+    } else {
+        host_session_web_app_data_ = std::move(web_app_data);
+    }
+}
+
+std::vector<PendingAuthRequest> CappHost::take_pending_auth_requests() {
+    std::vector<PendingAuthRequest> out;
+    out.swap(pending_auth_requests_);
+    return out;
+}
+
+JsonValue CappHost::take_pending_auth_requests_json() {
+    JsonValue arr = JsonValue::array();
+    for (const auto& r : take_pending_auth_requests()) {
+        arr.push_back(pending_auth_request_to_json(r));
+    }
+    return arr;
+}
+
+void CappHost::resolve_auth_response(
+    uint32_t req_id, uint16_t status, const std::string& response_utf8) {
+    auto it = in_flight_auth_reqs_.find(req_id);
+    if (it == in_flight_auth_reqs_.end()) {
+        return;
+    }
+    uint16_t method_id = it->second;
+    in_flight_auth_reqs_.erase(it);
+
+    std::string payload;
+    if (status == cap_status::OK) {
+        if (!response_utf8.empty()) {
+            host_session_web_app_data_ = response_utf8;
+            payload = (method_id == 2)
+                ? parse_web_app_data_assertion_json(
+                      response_utf8, host_user_id_, host_display_name_)
+                      .dump(false)
+                : JsonValue(response_utf8).dump(false);
+        } else {
+            status = cap_status::HOST_ERROR;
+            payload = R"({"error":"Empty host session assertion"})";
+        }
+    } else if (!response_utf8.empty() && response_utf8.front() == '{') {
+        payload = response_utf8;
+    } else {
+        JsonValue err = JsonValue::object();
+        err.set("error", JsonValue(response_utf8.empty() ? "Host auth failed" : response_utf8));
+        payload = err.dump(false);
+    }
+
+    auto msg = encode_control_message(ControlMessage::cap_result(req_id, status, payload));
     sandbox->receive_host_message(msg);
     pump_outbound();
 }

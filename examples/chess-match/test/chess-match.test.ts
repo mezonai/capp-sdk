@@ -8,8 +8,9 @@ import { Window } from "happy-dom";
 import { ControlMsgType, decodeControlMessage } from "@mezon/capp-wire";
 import { generateEd25519KeyPair, openMza } from "@mezon/capp-bundle";
 import { buildProject, keygenCommand, runDoctor, signCommand } from "@mezon/capp-cli";
-import { CapabilityBroker, ShadowDomRenderer, verifyJwtEd25519 } from "@mezon/capp-host-web";
+import { CapabilityBroker, ShadowDomRenderer } from "@mezon/capp-host-web";
 import { mountApp } from "@mezon/capp-sdk";
+import { generateMezonWebAppData, verifyMezonWebAppData } from "@mezon/capp-sdk/auth";
 import chessApp, { createInitialBoard, squareIndex, type ChessColor } from "../src/app.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -59,24 +60,46 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       requireRegistrySig: false,
     });
 
-    const authKeys = generateEd25519KeyPair();
-    // Authoritative turn-based Chess backend
+    const appToken = "mezon-chess-app-secret";
+    // Authoritative turn-based Chess backend with automatic host-session login
     let serverSeq = 1;
     let serverTurn: ChessColor = "white";
     let serverLastMove: string | null = null;
     const serverBoard = createInitialBoard();
-    const colorBySub = new Map<string, ChessColor>();
+    const colorByUserId = new Map<string, ChessColor>([
+      ["user-white", "white"],
+      ["user-black", "black"],
+    ]);
+    const sessionTokenToColor = new Map<string, ChessColor>();
+    let loginCount = 0;
 
     const handleChessApi = async (
-      _url: string,
+      url: string,
       init: { method?: string; headers?: Record<string, string>; body?: string }
     ): Promise<{ status: number; headers: Record<string, string>; body: string }> => {
+      if (url.endsWith("/v1/auth/mezon") && (init.method ?? "GET") === "POST") {
+        const body = JSON.parse(init.body ?? "{}") as { webAppData?: string };
+        const verified = verifyMezonWebAppData(body.webAppData ?? "", appToken, { maxAgeSec: 300 });
+        const assignedColor = colorByUserId.get(verified.user.id);
+        assert.ok(assignedColor, `Unknown Mezon user ${verified.user.id}`);
+        loginCount += 1;
+        const sessionToken = `chess-sess-${verified.user.id}-${loginCount}`;
+        sessionTokenToColor.set(sessionToken, assignedColor);
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ accessToken: sessionToken, expiresInSec: 300 }),
+        };
+      }
+
       const authHdr = init.headers?.Authorization ?? init.headers?.authorization ?? "";
-      assert.ok(authHdr.startsWith("Bearer "), "Missing Bearer JWT");
-      const claims = verifyJwtEd25519(authHdr.slice(7), authKeys.publicKeyHex, "https://chess.example.com");
-      const sub = String(claims.sub);
-      const yourColor = colorBySub.get(sub);
-      assert.ok(yourColor, "Unknown player sub");
+      if (!authHdr.startsWith("Bearer ")) {
+        return { status: 401, headers: {}, body: JSON.stringify({ error: "Missing session token" }) };
+      }
+      const yourColor = sessionTokenToColor.get(authHdr.slice(7));
+      if (!yourColor) {
+        return { status: 401, headers: {}, body: JSON.stringify({ error: "Expired session token" }) };
+      }
 
       if ((init.method ?? "GET") === "GET") {
         return {
@@ -128,18 +151,19 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
         manifest: built.manifest,
         userId,
         channelId: "chan-chess",
-        authPrivateKeyHex: authKeys.privateKeyHex,
-        authPublicKeyHex: authKeys.publicKeyHex,
+        authPrivateKeyHex: "",
+        authPublicKeyHex: "",
+        getHostSession: () =>
+          generateMezonWebAppData({
+            user: { id: userId, username: displayName.toLowerCase(), display_name: displayName },
+            appToken,
+          }),
         onPostCard: (c) => postedCards.push(c),
         netDeps: {
           dnsLookup: async () => ["93.184.216.34"],
           fetcher: (url, init) => handleChessApi(url, init),
         },
       });
-      // Discover player's pairwise sub from minted JWT
-      const probeJwt = broker.mintAuthJwt("https://chess.example.com");
-      const probeClaims = verifyJwtEd25519(probeJwt, authKeys.publicKeyHex, "https://chess.example.com");
-      colorBySub.set(String(probeClaims.sub), color);
 
       const win = new Window();
       const doc = win.document as unknown as Document;
@@ -217,6 +241,9 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
     const black = await bootPlayer("user-black", "Bob", "black");
 
     try {
+      // Automatic login ran on mount for both players without any manual login prompt
+      assert.equal(loginCount, 2);
+
       // Opponent camera videoTile bound live on White's Shadow DOM
       const videos = Array.from(white.renderer.getShadowRoot().querySelectorAll("video")) as unknown as HTMLVideoElement[];
       assert.equal(videos.length, 1);
@@ -244,9 +271,13 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       assert.equal(serverSeq, 3);
       assert.equal(serverTurn, "white");
 
-      // White refreshes and shares last move to chat
+      // Simulate backend session invalidation -> Sync Turn auto-refreshes via host session and retries
+      for (const [tok, col] of sessionTokenToColor.entries()) {
+        if (col === "white") sessionTokenToColor.delete(tok);
+      }
       white.findButtonByAria("Sync Turn").click();
       await white.flush();
+      assert.equal(loginCount, 3);
       assert.equal(white.findButtonByAria("square-e5").textContent, "e5:bP");
 
       white.findButtonByAria("Share Move").click();

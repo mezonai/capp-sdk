@@ -1,10 +1,12 @@
 import { CapId } from "@mezon/capp-wire";
 import { CappRuntime, type HostBridge, type HostSnapshot } from "@mezon/capp-runtime";
+import { createAutoSessionClient, type HostSessionAssertion } from "./host-auth.js";
 import { RetainedReconciler } from "./reconciler.js";
 import type { VNode } from "./jsx-runtime.js";
 import type {
   AppContext,
   AudioMeterSample,
+  AutoSessionOptions,
   Capabilities,
   ComputeCapability,
   HostInfo,
@@ -18,7 +20,13 @@ import type {
   ScopedUser,
 } from "./types.js";
 
+export interface AppAuthConfig extends AutoSessionOptions {
+  /** Automatically authenticate using the Mezon host session when the app mounts (default `true` when `auth` is provided). */
+  autoLogin?: boolean;
+}
+
 export interface AppDefinition {
+  auth?: AppAuthConfig;
   setup(ctx: AppContext): () => VNode;
 }
 
@@ -75,6 +83,45 @@ function decodeBase64(b64: string): Uint8Array {
 }
 
 function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>): Capabilities {
+  let cachedHostSession: HostSessionAssertion | null = null;
+  let inFlightHostSession: Promise<HostSessionAssertion> | null = null;
+
+  const net: Capabilities["net"] = {
+    fetch: (url: string, init?: NetRequestInit) =>
+      runtime.callCapability<NetResponse>(CapId.NET, 1, { url, init }),
+  };
+
+  const auth: Capabilities["auth"] = {
+    getToken: (options) => runtime.callCapability<string>(CapId.AUTH, 1, options),
+    getHostSession: async (options) => {
+      const forceRefresh = Boolean(options?.forceRefresh);
+      const nowMs = Date.now();
+      if (!forceRefresh && cachedHostSession && nowMs < cachedHostSession.expiresAtMs - 15_000) {
+        return cachedHostSession;
+      }
+      if (!forceRefresh && inFlightHostSession) {
+        return inFlightHostSession;
+      }
+      if (forceRefresh && inFlightHostSession) {
+        await inFlightHostSession.catch(() => undefined);
+      }
+      const pending = runtime
+        .callCapability<HostSessionAssertion>(CapId.AUTH, 2, { forceRefresh })
+        .then((res) => {
+          cachedHostSession = res;
+          return res;
+        })
+        .finally(() => {
+          if (inFlightHostSession === pending) {
+            inFlightHostSession = null;
+          }
+        });
+      inFlightHostSession = pending;
+      return pending;
+    },
+    createAutoSession: (options) => createAutoSessionClient(auth, net, options),
+  };
+
   return {
     kv: {
       get: (key) => runtime.callCapability<string | null>(CapId.KV, 1, { key }),
@@ -83,13 +130,8 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
       listKeys: (prefix) => runtime.callCapability<string[]>(CapId.KV, 4, { prefix }),
       usageBytes: () => runtime.callCapability<number>(CapId.KV, 5, {}),
     },
-    auth: {
-      getToken: (options) => runtime.callCapability<string>(CapId.AUTH, 1, options),
-    },
-    net: {
-      fetch: (url: string, init?: NetRequestInit) =>
-        runtime.callCapability<NetResponse>(CapId.NET, 1, { url, init }),
-    },
+    auth,
+    net,
     chat: {
       canPostCard: () => true,
       postCard: (card, options) =>
@@ -171,6 +213,7 @@ export function mountApp(app: AppDefinition, config: HostMountConfig): MountedCa
   const runtime = new CappRuntime(config.bridge, config.initialHost);
   const features = new Set(config.supportedFeatures ?? []);
   const caps = createCapabilities(runtime, features);
+  const autoAuth = app.auth ? caps.auth.createAutoSession(app.auth) : undefined;
   const compute = createComputeCapability(runtime, features);
 
   let hostInfo = toHostInfo(runtime.host, config.platform, config.hostVersion, features);
@@ -183,6 +226,7 @@ export function mountApp(app: AppDefinition, config: HostMountConfig): MountedCa
       return hostInfo;
     },
     caps,
+    ...(autoAuth ? { auth: autoAuth } : {}),
     compute,
     log: {
       debug: (m, meta) => runtime.log("debug", m, meta),
@@ -205,6 +249,12 @@ export function mountApp(app: AppDefinition, config: HostMountConfig): MountedCa
   runtime.onHostUpdate((snap) => {
     hostInfo = toHostInfo(snap, config.platform, config.hostVersion, features);
   });
+
+  if (autoAuth && app.auth?.autoLogin !== false) {
+    runtime.onMount(() => {
+      void autoAuth.ensureLoggedIn().catch(() => undefined);
+    });
+  }
 
   const renderFn = app.setup(ctx);
   const reconciler = new RetainedReconciler(runtime);

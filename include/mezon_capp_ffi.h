@@ -85,6 +85,18 @@ int32_t mza_host_resolve_net_response(
     uint16_t cap_status,
     const char *response_json
 );
+/* Sets or clears cached Mezon web_app_data; may be called before or after mza_host_load_bundle(_with_kv). */
+int32_t mza_host_set_host_session_data(
+    MzaHostHandle *handle,
+    const char *web_app_data_utf8
+);
+char *mza_host_take_pending_auth_requests_json(MzaHostHandle *handle);
+int32_t mza_host_resolve_auth_response(
+    MzaHostHandle *handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char *response_utf8
+);
 int32_t mza_host_tick_timers(MzaHostHandle *handle, uint64_t elapsed_ms);
 int64_t mza_host_next_timer_delay_ms(const MzaHostHandle *handle);
 uint64_t mza_host_state_version(const MzaHostHandle *handle);

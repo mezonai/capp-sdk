@@ -21,6 +21,10 @@
     "./jsx-dev-runtime": {
       "types": "./dist/src/jsx-runtime.d.ts",
       "default": "./dist/src/jsx-runtime.js"
+    },
+    "./auth": {
+      "types": "./dist/src/server-auth.d.ts",
+      "default": "./dist/src/server-auth.js"
     }
   },
   "engines": {

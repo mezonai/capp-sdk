@@ -14,6 +14,7 @@
 
 struct MzaHostHandle {
     std::unique_ptr<mezon::capp::CappHost> host;
+    std::optional<std::string> initial_web_app_data;
     std::string last_error;
 };
 
@@ -110,6 +111,7 @@ int32_t load_bundle_impl(
     cfg.require_registry_sig = req_sig;
     cfg.trusted_developer_keys = req_sig ? &dev_keys : nullptr;
     cfg.trusted_registry_keys = req_sig ? &reg_keys : nullptr;
+    cfg.initial_web_app_data = handle->initial_web_app_data;
 
     if (kv_db_path && *kv_db_path) {
         if (!kv_dek_ptr || kv_dek_len != 32) {
@@ -415,6 +417,66 @@ int32_t mza_host_resolve_net_response(
     }
     try {
         handle->host->resolve_net_response(req_id, cap_status, raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+int32_t mza_host_set_host_session_data(MzaHostHandle* handle, const char* web_app_data_utf8) {
+    if (!handle) return -1;
+    const char* raw = web_app_data_utf8 ? web_app_data_utf8 : "";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid web_app_data UTF-8";
+        return -1;
+    }
+    try {
+        if (*raw != '\0') {
+            handle->initial_web_app_data = std::string(raw);
+        } else {
+            handle->initial_web_app_data.reset();
+        }
+        if (handle->host) {
+            handle->host->set_host_session_web_app_data(raw);
+        }
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+char* mza_host_take_pending_auth_requests_json(MzaHostHandle* handle) {
+    if (!handle || !handle->host) return nullptr;
+    try {
+        return alloc_c_string(handle->host->take_pending_auth_requests_json().dump(false));
+    } catch (...) {
+        return alloc_c_string("[]");
+    }
+}
+
+int32_t mza_host_resolve_auth_response(
+    MzaHostHandle* handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char* response_utf8) {
+    if (!handle) return -1;
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = response_utf8 ? response_utf8 : "";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid response_utf8";
+        try {
+            handle->host->resolve_auth_response(
+                req_id,
+                mezon::capp::cap_status::HOST_ERROR,
+                "Invalid response UTF-8");
+        } catch (...) {
+        }
+        return -1;
+    }
+    try {
+        handle->host->resolve_auth_response(req_id, cap_status, raw);
         return 0;
     } catch (const std::exception& e) {
         handle->last_error = e.what();
