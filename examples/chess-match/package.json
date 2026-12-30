@@ -5,6 +5,8 @@
   "type": "module",
   "scripts": {
     "build": "tsc -b",
+    "build:mza": "node dist/server/build-mza.js",
+    "dev:play": "node dist/server/dev-play.js",
     "test": "node --test dist/test/*.test.js",
     "test:web-local": "node --test dist/test/web-local.test.js"
   },

@@ -437,8 +437,8 @@ test("Cross-Platform Turn-Based Chess Conformance: 2x Native C/C++ QuickJS-ng (A
     const buttons = Array.from(renderer.getShadowRoot().querySelectorAll("button")) as unknown as HTMLButtonElement[];
     const sqE4 = buttons.find((b) => b.getAttribute("aria-label") === "square-e4");
     const sqE5 = buttons.find((b) => b.getAttribute("aria-label") === "square-e5");
-    assert.equal(sqE4?.textContent, "e4:wP");
-    assert.equal(sqE5?.textContent, "e5:bP");
+    assert.equal(sqE4?.textContent, "\u2659");
+    assert.equal(sqE5?.textContent, "\u265F");
 
     const videos = Array.from(renderer.getShadowRoot().querySelectorAll("video")) as unknown as HTMLVideoElement[];
     assert.equal(videos.length, 1);

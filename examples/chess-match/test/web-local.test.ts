@@ -39,7 +39,7 @@ interface RoomMemberState {
   screenEnabled: boolean;
 }
 
-test("Web local E2E: headless Chrome runs built Chess .mza with auto-login, turn moves, and private voice/cam/screen room", async () => {
+test("Web local E2E: headless Chrome runs built Chess .mza through Scholar's Mate, Rematch, Spectator, and Private Voice Room", async () => {
   const chromeBin = findChromeBinary();
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-chess-web-local-"));
   const chromeProfileDir = path.join(tmpDir, "chrome-profile");
@@ -55,7 +55,6 @@ test("Web local E2E: headless Chrome runs built Chess .mza with auto-login, turn
   });
 
   // In-memory private Capp SFU room router scoped by "capp:<appId>:<roomKey>".
-  // Completely isolated from public/clan voice channels; outsiders never see members or tracks.
   const privateRooms = new Map<string, Map<string, RoomMemberState>>();
   const getPrivateRoom = (scopedRoom: string): Map<string, RoomMemberState> => {
     let rm = privateRooms.get(scopedRoom);
@@ -220,7 +219,12 @@ async function mountPlayer(opts) {
     },
     {
       getHostSession: async () => {
-        const resp = await fetch("/api/generate-hash-channel-apps?userId=" + encodeURIComponent(opts.userId));
+        const resp = await fetch(
+          "/api/generate-hash-channel-apps?userId=" +
+            encodeURIComponent(opts.userId) +
+            "&displayName=" +
+            encodeURIComponent(opts.displayName)
+        );
         if (!resp.ok) throw new Error("GenerateHashChannelApps HTTP " + resp.status);
         const json = await resp.json();
         return String(json.web_app_data || "");
@@ -366,6 +370,18 @@ async function mountPlayer(opts) {
   return { iframe, host, playerState, postedCards, findButton, texts, videos, runtimeErrors };
 }
 
+async function makeMove(player, from, to, expectedPieceAfterMove, nextTurnLabel) {
+  player.findButton("square-" + from).click();
+  await waitFor(() => (player.findButton("square-" + from)?.textContent || "").startsWith("["), "select " + from);
+  player.findButton("square-" + to).click();
+  await waitFor(
+    () =>
+      player.findButton("square-" + to)?.textContent === expectedPieceAfterMove &&
+      player.texts().some((t) => t.includes("Turn: " + nextTurnLabel)),
+    from + "->" + to + " committed"
+  );
+}
+
 async function run() {
   const meta = window.__CHESS_HOST_META__;
   const mzaResp = await fetch("/app.mza");
@@ -394,33 +410,88 @@ async function run() {
     userId: "user-black",
     displayName: "Bob",
   });
+  const spectator = await mountPlayer({
+    mountEl: document.getElementById("mount-spectator"),
+    bundle,
+    entrySource,
+    sandboxUrl: meta.sandboxUrl,
+    sandboxOrigin: meta.sandboxOrigin,
+    instanceId: "chess-web-spectator",
+    userId: "user-spectator",
+    displayName: "Charlie",
+  });
 
-  // 1. Wait for auto-login AND initial board state (Seq 1)
+  // 1. Wait for auto-login AND initial board state for players + spectator
   await waitFor(() => white.texts().includes("Signed in: Alice (@alice)"), () => "white auth; texts=" + JSON.stringify(white.texts()));
   await waitFor(() => black.texts().includes("Signed in: Bob (@bob)"), () => "black auth; texts=" + JSON.stringify(black.texts()));
-  await waitFor(() => white.texts().some((t) => t.includes("Seq 1 | Turn: white | You: white")), () => "white seq 1; texts=" + JSON.stringify(white.texts()));
-  await waitFor(() => black.texts().some((t) => t.includes("Seq 1 | Turn: white | You: black")), () => "black seq 1; texts=" + JSON.stringify(black.texts()));
+  await waitFor(() => spectator.texts().includes("Signed in: Charlie (@charlie)"), () => "spectator auth; texts=" + JSON.stringify(spectator.texts()));
+  await waitFor(() => white.texts().some((t) => t.includes("Seq 1 | Turn: white | You: white")), () => "white seq 1");
+  await waitFor(() => black.texts().some((t) => t.includes("Seq 1 | Turn: white | You: black")), () => "black seq 1");
+  await waitFor(() => spectator.texts().some((t) => t.includes("Seq 1 | Turn: white | You: spectator")), () => "spectator seq 1");
 
-  // 2. White plays e2 -> e4
+  // 2. Illegal move is rejected before touching server
   white.findButton("square-e2").click();
-  await waitFor(() => white.findButton("square-e2")?.textContent === "[e2:wP]", "white select e2");
-  white.findButton("square-e4").click();
-  await waitFor(() => white.findButton("square-e4")?.textContent === "e4:wP", "white e4 move");
+  await waitFor(() => white.findButton("square-e2")?.textContent === "[♙]", "white select e2");
+  white.findButton("square-e5").click();
+  await waitFor(() => white.texts().includes("Illegal move: e2->e5"), "illegal move e2->e5 error");
 
-  // 3. Black syncs & plays e7 -> e5
+  // 3. Play Scholar's Mate: 1. e4 e5 2. Qh5 Nc6 3. Bc4 Nf6 4. Qxf7#
+  await makeMove(white, "e2", "e4", "♙", "black");
+
   black.findButton("Sync Turn").click();
-  await waitFor(() => black.findButton("square-e4")?.textContent === "e4:wP", "black sync white move");
-  black.findButton("square-e7").click();
-  await waitFor(() => black.findButton("square-e7")?.textContent === "[e7:bP]", "black select e7");
-  black.findButton("square-e5").click();
-  await waitFor(() => black.findButton("square-e5")?.textContent === "e5:bP", "black e5 move");
+  await waitFor(() => black.texts().some((t) => t.includes("Seq 2 |")), "black seq 2");
+  await makeMove(black, "e7", "e5", "♟", "white");
 
-  // 4. Token invalidation triggers automatic 401 refresh + retry
+  // Trigger 401 session expiration on White before syncing so Sync Turn auto-refreshes via host session
   await fetch("/__invalidate/white", { method: "POST" });
   white.findButton("Sync Turn").click();
-  await waitFor(() => white.findButton("square-e5")?.textContent === "e5:bP", "white 401 refresh + sync e5");
+  await waitFor(() => white.findButton("square-e5")?.textContent === "♟", "white 401 refresh + sync e5");
 
-  // 5. Private Voice Room (invisible to outsiders): Alice & Bob join, Alice toggles Cam + Screen Share, Bob sees live videoTiles
+  await makeMove(white, "d1", "h5", "♕", "black");
+
+  black.findButton("Sync Turn").click();
+  await waitFor(() => black.findButton("square-h5")?.textContent === "♕", "black sync Qh5");
+  await makeMove(black, "b8", "c6", "♞", "white");
+
+  white.findButton("Sync Turn").click();
+  await waitFor(() => white.findButton("square-c6")?.textContent === "♞", "white sync Nc6");
+  await makeMove(white, "f1", "c4", "♗", "black");
+
+  black.findButton("Sync Turn").click();
+  await waitFor(() => black.findButton("square-c4")?.textContent === "♗", "black sync Bc4");
+  await makeMove(black, "g8", "f6", "♞", "white");
+
+  white.findButton("Sync Turn").click();
+  await waitFor(() => white.findButton("square-f6")?.textContent === "♞", "white sync Nf6");
+  await makeMove(white, "h5", "f7", "♕", "black");
+
+  await waitFor(() => white.texts().includes("CHECKMATE — White wins!"), "white sees checkmate banner");
+
+  // 4. Spectator Charlie syncs & sees checkmate position read-only
+  spectator.findButton("Sync Turn").click();
+  await waitFor(() => spectator.texts().includes("CHECKMATE — White wins!"), "spectator sees checkmate banner");
+  const spectatorF7 = spectator.findButton("square-f7")?.textContent;
+  spectator.findButton("square-d2").click();
+  await waitFor(() => spectator.texts().includes("Spectating live match — moves are disabled"), "spectator read-only");
+
+  // 5. Share Move card after checkmate
+  white.findButton("Share Move").click();
+  await waitFor(() => white.postedCards.length === 1, "white share move card");
+  const mateCard = white.postedCards[0];
+
+  // 6. Rematch resets board cleanly for both players
+  white.findButton("Rematch").click();
+  await waitFor(
+    () =>
+      white.texts().some((t) => t.includes("Seq 9 |")) &&
+      white.findButton("square-e2")?.textContent === "♙" &&
+      white.findButton("square-f7")?.textContent === "♟",
+    "white rematch reset"
+  );
+  black.findButton("Sync Turn").click();
+  await waitFor(() => black.texts().some((t) => t.includes("Seq 9 |")) && black.findButton("square-e2")?.textContent === "♙", "black rematch sync");
+
+  // 7. Private Voice Room (invisible to outsiders): Alice & Bob join, Alice toggles Cam + Screen Share, Bob sees live videoTiles
   white.findButton("Join Voice").click();
   await waitFor(() => white.texts().includes("Voice: Connected (1 in room)"), () => "white voice join; texts=" + JSON.stringify(white.texts()));
   black.findButton("Join Voice").click();
@@ -444,7 +515,6 @@ async function run() {
   );
   const bobTrackIds = black.videos().map((v) => v.dataset.trackId);
 
-  // Outsider querying another roomKey sees zero participants/tracks
   const outsiderResp = await fetch("/api/private-voice/state?scopedRoom=" + encodeURIComponent("capp:ai.mezon.chess-match:other-room") + "&userId=outsider");
   const outsiderJson = await outsiderResp.json();
 
@@ -452,21 +522,15 @@ async function run() {
   black.findButton("Leave Voice").click();
   await waitFor(() => white.findButton("Join Voice") !== null && black.findButton("Join Voice") !== null, "both left voice");
 
-  // 6. Share Move card
-  white.findButton("Share Move").click();
-  await waitFor(() => white.postedCards.length === 1, "white share move card");
-
   await fetch("/__test_result", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({
       ok: true,
-      whiteCard: white.postedCards[0],
-      whiteE5: white.findButton("square-e5")?.textContent,
-      blackE4: black.findButton("square-e4")?.textContent,
+      mateCard,
+      spectatorF7,
       bobTrackIds,
       outsiderParticipants: outsiderJson.session.participants,
-      scopedRoom: white.playerState.currentScopedRoom,
     }),
   });
 }
@@ -614,6 +678,7 @@ run().catch(async (err) => {
   <body>
     <div id="mount-white"></div>
     <div id="mount-black"></div>
+    <div id="mount-spectator"></div>
     <script>window.__CHESS_HOST_META__ = ${JSON.stringify({ sandboxUrl: sandboxOrigin, sandboxOrigin })};</script>
     <script src="/host-bundle.js"></script>
   </body>
@@ -634,7 +699,9 @@ run().catch(async (err) => {
       }
       if (u.pathname === "/api/generate-hash-channel-apps") {
         const uid = u.searchParams.get("userId") ?? "user-white";
-        const displayName = uid === "user-black" ? "Bob" : "Alice";
+        const displayName =
+          u.searchParams.get("displayName") ??
+          (uid === "user-black" ? "Bob" : uid === "user-spectator" ? "Charlie" : "Alice");
         const webAppData = generateMezonWebAppData({
           user: { id: uid, username: displayName.toLowerCase(), display_name: displayName },
           appToken,
@@ -762,32 +829,31 @@ run().catch(async (err) => {
       new Promise<never>((_, reject) =>
         setTimeout(
           () => reject(new Error(`Timed out waiting for headless Chrome test result. Logs:\n${chromeLogs.join("")}`)),
-          20_000
+          25_000
         )
       ),
     ]);
 
     assert.equal(result.ok, true, `Browser E2E failed: ${JSON.stringify(result)}`);
     assert.deepEqual(sawCleanBundleRequests, ["/app.mza"]);
-    assert.equal(result.blackE4, "e4:wP");
-    assert.equal(result.whiteE5, "e5:bP");
+    assert.equal(result.spectatorF7, "♕");
     assert.deepEqual(result.bobTrackIds, ["cam-user-white", "screen-user-white"]);
     assert.deepEqual(result.outsiderParticipants, []);
     assert.equal(joinedScopedRooms.size, 1);
     const [scopedRoomName] = Array.from(joinedScopedRooms);
     assert.match(scopedRoomName!, /^capp:ai\.mezon\.chess-match:match-[a-f0-9]+$/);
-    assert.deepEqual(result.whiteCard, {
-      title: "Chess Match (#3)",
-      subtitle: "Turn: white · Alice (white)",
-      body: "Last move: e7->e5",
+    assert.deepEqual(result.mateCard, {
+      title: "Chess Match (#8)",
+      subtitle: "Turn: black · Alice (white)",
+      body: "CHECKMATE — White wins! · Last move: h5->f7",
     });
 
     const stats = chessServer.getStats();
-    assert.equal(stats.loginCount, 3);
+    assert.equal(stats.loginCount, 4);
     const room = stats.getGame("chan-web-local");
-    assert.equal(room?.seq, 3);
+    assert.equal(room?.seq, 9);
     assert.equal(room?.turn, "white");
-    assert.equal(room?.lastMove, "e7->e5");
+    assert.equal(room?.outcome, "playing");
   } finally {
     if (chromeProc && chromeProc.exitCode === null && chromeProc.signalCode === null) {
       const exitPromise = new Promise<void>((resolve) => chromeProc!.once("exit", () => resolve()));

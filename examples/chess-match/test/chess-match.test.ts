@@ -5,13 +5,20 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Window } from "happy-dom";
-import { ControlMsgType, decodeControlMessage } from "@mezon/capp-wire";
-import { generateEd25519KeyPair, openMza } from "@mezon/capp-bundle";
+import { openMza } from "@mezon/capp-bundle";
 import { buildProject, keygenCommand, runDoctor, signCommand } from "@mezon/capp-cli";
 import { CapabilityBroker, ShadowDomRenderer } from "@mezon/capp-host-web";
 import { mountApp } from "@mezon/capp-sdk";
 import { generateMezonWebAppData, verifyMezonWebAppData } from "@mezon/capp-sdk/auth";
-import chessApp, { createInitialBoard, squareIndex, type ChessColor } from "../src/app.js";
+import chessApp, {
+  applyChessMove,
+  type ChessColor,
+  type ChessMoveRecord,
+  type ChessSeat,
+  type GameOutcome,
+  type PromotionPiece,
+} from "../src/app.js";
+import { createInitialPosition, oppositeColor } from "../src/chess-engine.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const exampleDir = path.resolve(here, "../..");
@@ -51,7 +58,7 @@ test("examples/chess-match passes doctor, builds, and signs cleanly", async () =
   }
 });
 
-test("examples/chess-match 2-player turn-based API flow + remote video on Web Shadow DOM", async () => {
+test("examples/chess-match full rules, spectator, resign/rematch, and private voice on Web Shadow DOM", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-chess-e2e-"));
   try {
     const mzaPath = path.join(tmpDir, "chess.mza");
@@ -62,17 +69,51 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
     });
 
     const appToken = "mezon-chess-app-secret";
-    // Authoritative turn-based Chess backend with automatic host-session login
     let serverSeq = 1;
-    let serverTurn: ChessColor = "white";
+    let serverPos = createInitialPosition();
     let serverLastMove: string | null = null;
-    const serverBoard = createInitialBoard();
-    const colorByUserId = new Map<string, ChessColor>([
+    let serverLastMoveSan: string | null = null;
+    let serverOutcome: GameOutcome = "playing";
+    let serverWinner: ChessColor | null = null;
+    let serverInCheck: ChessColor | null = null;
+    let serverHistory: ChessMoveRecord[] = [];
+
+    const seatByUserId = new Map<string, ChessSeat>([
       ["user-white", "white"],
       ["user-black", "black"],
+      ["user-spectator", "spectator"],
     ]);
-    const sessionTokenToColor = new Map<string, ChessColor>();
+    const sessionTokenToSeat = new Map<string, ChessSeat>();
     let loginCount = 0;
+
+    const buildPayload = (yourColor: ChessSeat) => ({
+      seq: serverSeq,
+      turn: serverPos.turn,
+      yourColor,
+      lastMove: serverLastMove,
+      lastMoveSan: serverLastMoveSan,
+      status:
+        serverOutcome === "resigned" && serverWinner
+          ? `${oppositeColor(serverWinner)} resigned`
+          : serverPos.turn === yourColor
+            ? "Your turn"
+            : yourColor === "spectator"
+              ? `Spectating — ${serverPos.turn} to move`
+              : "Waiting",
+      board: [...serverPos.board],
+      castling: { ...serverPos.castling },
+      enPassant: serverPos.enPassant,
+      halfMoveClock: serverPos.halfMoveClock,
+      fullMoveNumber: serverPos.fullMoveNumber,
+      outcome: serverOutcome,
+      winner: serverWinner,
+      inCheck: serverInCheck,
+      history: serverHistory.map((h) => ({ ...h })),
+      players: {
+        white: { userId: "user-white", displayName: "Alice" },
+        black: { userId: "user-black", displayName: "Bob" },
+      },
+    });
 
     const handleChessApi = async (
       url: string,
@@ -81,11 +122,11 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       if (url.endsWith("/v1/auth/mezon") && (init.method ?? "GET") === "POST") {
         const body = JSON.parse(init.body ?? "{}") as { webAppData?: string };
         const verified = verifyMezonWebAppData(body.webAppData ?? "", appToken, { maxAgeSec: 300 });
-        const assignedColor = colorByUserId.get(verified.user.id);
-        assert.ok(assignedColor, `Unknown Mezon user ${verified.user.id}`);
+        const assignedSeat = seatByUserId.get(verified.user.id);
+        assert.ok(assignedSeat, `Unknown Mezon user ${verified.user.id}`);
         loginCount += 1;
         const sessionToken = `chess-sess-${verified.user.id}-${loginCount}`;
-        sessionTokenToColor.set(sessionToken, assignedColor);
+        sessionTokenToSeat.set(sessionToken, assignedSeat);
         return {
           status: 200,
           headers: { "content-type": "application/json" },
@@ -97,7 +138,7 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       if (!authHdr.startsWith("Bearer ")) {
         return { status: 401, headers: {}, body: JSON.stringify({ error: "Missing session token" }) };
       }
-      const yourColor = sessionTokenToColor.get(authHdr.slice(7));
+      const yourColor = sessionTokenToSeat.get(authHdr.slice(7));
       if (!yourColor) {
         return { status: 401, headers: {}, body: JSON.stringify({ error: "Expired session token" }) };
       }
@@ -106,43 +147,79 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
         return {
           status: 200,
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            seq: serverSeq,
-            turn: serverTurn,
-            yourColor,
-            lastMove: serverLastMove,
-            status: serverTurn === yourColor ? "Your turn" : "Waiting",
-            board: serverBoard,
-          }),
+          body: JSON.stringify(buildPayload(yourColor)),
         };
       }
 
-      const body = JSON.parse(init.body ?? "{}") as { from: string; to: string; expectedSeq: number };
-      if (yourColor !== serverTurn || body.expectedSeq !== serverSeq) {
+      if (url.endsWith("/resign")) {
+        if (yourColor === "spectator") {
+          return { status: 403, headers: {}, body: JSON.stringify({ error: "Spectator read-only" }) };
+        }
+        serverOutcome = "resigned";
+        serverWinner = oppositeColor(yourColor);
+        serverInCheck = null;
+        serverSeq += 1;
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(buildPayload(yourColor)),
+        };
+      }
+
+      if (url.endsWith("/rematch")) {
+        assert.notEqual(yourColor, "spectator");
+        serverPos = createInitialPosition();
+        serverLastMove = null;
+        serverLastMoveSan = null;
+        serverOutcome = "playing";
+        serverWinner = null;
+        serverInCheck = null;
+        serverHistory = [];
+        serverSeq += 1;
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(buildPayload(yourColor)),
+        };
+      }
+
+      if (yourColor === "spectator") {
+        return { status: 403, headers: {}, body: JSON.stringify({ error: "Spectator read-only" }) };
+      }
+
+      const body = JSON.parse(init.body ?? "{}") as {
+        from: string;
+        to: string;
+        expectedSeq: number;
+        promotion?: PromotionPiece;
+      };
+      if (yourColor !== serverPos.turn || body.expectedSeq !== serverSeq || serverOutcome !== "playing") {
         return { status: 409, headers: {}, body: JSON.stringify({ error: "Not your turn or stale seq" }) };
       }
-      const fromIdx = squareIndex(body.from);
-      const toIdx = squareIndex(body.to);
-      assert.ok(fromIdx >= 0 && toIdx >= 0);
-      const piece = serverBoard[fromIdx];
-      assert.ok(piece && piece.startsWith(yourColor === "white" ? "w" : "b"));
-      serverBoard[fromIdx] = "";
-      serverBoard[toIdx] = piece;
+      const applied = applyChessMove(serverPos, body.from, body.to, body.promotion);
+      if ("error" in applied) {
+        return { status: 400, headers: {}, body: JSON.stringify({ error: applied.error }) };
+      }
+      serverPos = applied.position;
       serverSeq += 1;
-      serverTurn = serverTurn === "white" ? "black" : "white";
-      serverLastMove = `${body.from}->${body.to}`;
+      serverLastMove = applied.notation;
+      serverLastMoveSan = applied.san;
+      serverOutcome = applied.outcome;
+      serverWinner = applied.winner;
+      serverInCheck = applied.inCheck;
+      serverHistory.push({
+        seq: serverSeq,
+        color: yourColor,
+        from: applied.move.from,
+        to: applied.move.to,
+        piece: applied.move.piece,
+        san: applied.san,
+      });
 
       return {
         status: 200,
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({
-          seq: serverSeq,
-          turn: serverTurn,
-          yourColor,
-          lastMove: serverLastMove,
-          status: "Move accepted",
-          board: serverBoard,
-        }),
+        body: JSON.stringify(buildPayload(yourColor)),
       };
     };
 
@@ -169,7 +246,7 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
     };
     const voiceJoinedKeys: string[] = [];
 
-    const bootPlayer = async (userId: string, displayName: string, color: ChessColor, camTrackId?: string) => {
+    const bootPlayer = async (userId: string, displayName: string, seat: ChessSeat, camTrackId?: string) => {
       const postedCards: Array<Record<string, unknown>> = [];
       let mountedRef!: ReturnType<typeof mountApp>;
       const broker = new CapabilityBroker({
@@ -261,7 +338,7 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
         },
       });
       mountedRef = mountApp(chessApp, {
-        instanceId: `chess-${color}`,
+        instanceId: `chess-${seat}`,
         platform: "web",
         hostVersion: "2.4.0",
         supportedFeatures: ["surface2d", "sfu_remote_video", "sfu_voice_room"],
@@ -284,6 +361,8 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
         assert.ok(found, `Missing button ${aria}`);
         return found;
       };
+      const allSpans = (): string[] =>
+        Array.from(renderer.getShadowRoot().querySelectorAll("span")).map((el) => el.textContent ?? "");
       const flush = async () => {
         for (let i = 0; i < 6; i++) {
           await new Promise((r) => setTimeout(r, 10));
@@ -321,25 +400,19 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
         await flush();
       }
 
-      return { renderer, mountedRef, postedCards, findButtonByAria, flush };
+      return { renderer, mountedRef, postedCards, findButtonByAria, allSpans, flush };
     };
 
     const white = await bootPlayer("user-white", "Alice", "white", "cam-black");
     const black = await bootPlayer("user-black", "Bob", "black");
+    const spectator = await bootPlayer("user-spectator", "Charlie", "spectator");
 
     try {
-      // Automatic login ran on mount for both players without any manual login prompt
-      assert.equal(loginCount, 2);
-      const whiteSpans = Array.from(white.renderer.getShadowRoot().querySelectorAll("span")).map(
-        (el) => el.textContent
-      );
-      const blackSpans = Array.from(black.renderer.getShadowRoot().querySelectorAll("span")).map(
-        (el) => el.textContent
-      );
-      assert.ok(whiteSpans.includes("Signed in: Alice (@alice)"));
-      assert.ok(blackSpans.includes("Signed in: Bob (@bob)"));
+      assert.equal(loginCount, 3);
+      assert.ok(white.allSpans().includes("Signed in: Alice (@alice)"));
+      assert.ok(black.allSpans().includes("Signed in: Bob (@bob)"));
+      assert.ok(spectator.allSpans().includes("Signed in: Charlie (@charlie)"));
 
-      // Opponent camera & screen share videoTiles bound live on White's Shadow DOM
       const videos = Array.from(white.renderer.getShadowRoot().querySelectorAll("video")) as unknown as HTMLVideoElement[];
       assert.equal(videos.length, 2);
       assert.equal(videos[0]?.muted, true);
@@ -347,7 +420,6 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       assert.equal(videos[1]?.muted, true);
       assert.equal(videos[1]?.dataset.trackId, "screen-black");
 
-      // White joins private Capp voice room, turns camera ON and shares screen, then leaves
       white.findButtonByAria("Join Voice").click();
       await white.flush();
       assert.equal(voiceJoinedKeys[0], "chan-chess");
@@ -361,46 +433,87 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       await white.flush();
       assert.equal(white.findButtonByAria("Join Voice").textContent, "Join Voice");
 
-      // White selects e2 -> e4
+      // White selects e2 -> legal target bullets shown on e3 and e4, then moves e2 -> e4
       white.findButtonByAria("square-e2").click();
+      await white.flush();
+      assert.equal(white.findButtonByAria("square-e2").textContent, "[♙]");
+      assert.equal(white.findButtonByAria("square-e3").textContent, "•");
+      assert.equal(white.findButtonByAria("square-e4").textContent, "•");
+
       white.findButtonByAria("square-e4").click();
       await white.flush();
-
       assert.equal(serverSeq, 2);
-      assert.equal(serverTurn, "black");
-      assert.equal(white.findButtonByAria("square-e4").textContent, "e4:wP");
-      assert.equal(white.findButtonByAria("square-e2").textContent, "e2");
+      assert.equal(serverPos.turn, "black");
+      assert.equal(white.findButtonByAria("square-e4").textContent, "♙");
+      assert.equal(white.findButtonByAria("square-e2").textContent, "");
 
-      // Black taps Sync Turn -> receives White's e2->e4 move and plays e7->e5
+      // Black syncs and plays e7 -> e5
       black.findButtonByAria("Sync Turn").click();
       await black.flush();
-      assert.equal(black.findButtonByAria("square-e4").textContent, "e4:wP");
+      assert.equal(black.findButtonByAria("square-e4").textContent, "♙");
 
       black.findButtonByAria("square-e7").click();
       black.findButtonByAria("square-e5").click();
       await black.flush();
       assert.equal(serverSeq, 3);
-      assert.equal(serverTurn, "white");
+      assert.equal(serverPos.turn, "white");
 
-      // Simulate backend session invalidation -> Sync Turn auto-refreshes via host session and retries
-      for (const [tok, col] of sessionTokenToColor.entries()) {
-        if (col === "white") sessionTokenToColor.delete(tok);
+      // Client-side rules block clicking piece with 0 moves (e4 blocked by e5) and reject illegal jump d1 -> e7
+      white.findButtonByAria("Sync Turn").click();
+      await white.flush();
+      white.findButtonByAria("square-e4").click();
+      await white.flush();
+      assert.ok(white.allSpans().includes("No legal moves from e4"));
+
+      white.findButtonByAria("square-d1").click();
+      await white.flush();
+      white.findButtonByAria("square-e7").click();
+      await white.flush();
+      assert.equal(serverSeq, 3);
+      assert.ok(white.allSpans().includes("Illegal move: d1->e7"));
+
+      // Spectator Charlie syncs live board and cannot submit moves
+      spectator.findButtonByAria("Sync Turn").click();
+      await spectator.flush();
+      assert.equal(spectator.findButtonByAria("square-e4").textContent, "♙");
+      assert.equal(spectator.findButtonByAria("square-e5").textContent, "♟");
+      spectator.findButtonByAria("square-d2").click();
+      await spectator.flush();
+      assert.ok(spectator.allSpans().includes("Spectating live match — moves are disabled"));
+
+      // Invalidate White's session token; Share Move / Sync Turn auto-refreshes via host session
+      for (const [tok, seat] of sessionTokenToSeat.entries()) {
+        if (seat === "white") sessionTokenToSeat.delete(tok);
       }
       white.findButtonByAria("Sync Turn").click();
       await white.flush();
-      assert.equal(loginCount, 3);
-      assert.equal(white.findButtonByAria("square-e5").textContent, "e5:bP");
+      assert.equal(loginCount, 4);
 
       white.findButtonByAria("Share Move").click();
       await white.flush();
       assert.equal(white.postedCards.length, 1);
       assert.equal(white.postedCards[0]?.title, "Chess Match (#3)");
       assert.equal(white.postedCards[0]?.body, "Last move: e7->e5");
+
+      // White resigns -> outcome banner updates, then Rematch resets the board
+      white.findButtonByAria("Resign").click();
+      await white.flush();
+      assert.equal(serverOutcome, "resigned");
+      assert.equal(serverWinner, "black");
+      assert.ok(white.allSpans().some((t) => t.includes("RESIGNED")));
+
+      white.findButtonByAria("Rematch").click();
+      await white.flush();
+      assert.equal(serverOutcome, "playing");
+      assert.equal(white.findButtonByAria("square-e2").textContent, "♙");
+      assert.equal(white.findButtonByAria("square-e4").textContent, "");
     } finally {
       await white.mountedRef.runtime.triggerUnmount();
       await black.mountedRef.runtime.triggerUnmount();
+      await spectator.mountedRef.runtime.triggerUnmount();
       white.mountedRef.dispose();
       black.mountedRef.dispose();
+      spectator.mountedRef.dispose();
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

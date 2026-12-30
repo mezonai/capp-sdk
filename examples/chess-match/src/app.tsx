@@ -1,6 +1,5 @@
 import {
   EMPTY_VOICE_SESSION_SNAPSHOT,
-  For,
   Show,
   batch,
   createMemo,
@@ -8,47 +7,107 @@ import {
   defineApp,
   type VoiceSessionSnapshot,
 } from "@mezon/capp-sdk";
+import {
+  FILES,
+  applyChessMove,
+  computeCapturedAndMaterial,
+  createInitialBoard,
+  findKingIndex,
+  getLegalMovesFrom,
+  isInCheck,
+  oppositeColor,
+  pieceColor,
+  pieceSymbol,
+  squareIndex,
+  squareName,
+  type ChessColor,
+  type ChessGameState,
+  type ChessMoveRecord,
+  type ChessPosition,
+  type ChessSeat,
+  type GameOutcome,
+  type PromotionPiece,
+} from "./chess-engine.js";
 
-export type ChessColor = "white" | "black";
-
-export interface ChessGameState {
-  seq: number;
-  turn: ChessColor;
-  yourColor: ChessColor;
-  lastMove: string | null;
-  status: string;
-  board: string[]; // 64 squares: a8..h8 (0..7) down to a1..h1 (56..63)
-  voiceRoomKey?: string;
-}
+export {
+  applyChessMove,
+  createInitialBoard,
+  pieceSymbol,
+  squareIndex,
+  type ChessColor,
+  type ChessGameState,
+  type ChessMoveRecord,
+  type ChessSeat,
+  type GameOutcome,
+  type PromotionPiece,
+};
 
 const CHESS_API_ORIGIN = "https://chess.example.com";
-const FILES = ["a", "b", "c", "d", "e", "f", "g", "h"] as const;
-const RANKS = [8, 7, 6, 5, 4, 3, 2, 1] as const;
+const DISPLAY_INDICES = [0, 1, 2, 3, 4, 5, 6, 7] as const;
 
-export function createInitialBoard(): string[] {
-  const b = new Array<string>(64).fill("");
-  const backWhite = ["wR", "wN", "wB", "wQ", "wK", "wB", "wN", "wR"];
-  const backBlack = ["bR", "bN", "bB", "bQ", "bK", "bB", "bN", "bR"];
-  for (let c = 0; c < 8; c++) {
-    b[c] = backBlack[c]!;
-    b[8 + c] = "bP";
-    b[48 + c] = "wP";
-    b[56 + c] = backWhite[c]!;
+function toChessPosition(st: ChessGameState): ChessPosition {
+  return {
+    board: st.board,
+    turn: st.turn,
+    castling: st.castling ?? { wK: true, wQ: true, bK: true, bQ: true },
+    enPassant: st.enPassant ?? null,
+    halfMoveClock: st.halfMoveClock ?? 0,
+    fullMoveNumber: st.fullMoveNumber ?? 1,
+  };
+}
+
+function parseLastMoveSquares(lastMove: string | null): [string, string] | null {
+  if (!lastMove) return null;
+  const parts = lastMove.split("->");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  return [parts[0], parts[1]];
+}
+
+function outcomeBannerText(st: ChessGameState, checkedColor: ChessColor | null): string | null {
+  const outcome = st.outcome ?? "playing";
+  if (outcome === "checkmate") {
+    const winLabel = st.winner === "black" ? "Black" : "White";
+    return `CHECKMATE — ${winLabel} wins!`;
   }
-  return b;
+  if (outcome === "stalemate") {
+    return "STALEMATE — Draw";
+  }
+  if (outcome === "draw_insufficient") {
+    return "DRAW — Insufficient material";
+  }
+  if (outcome === "draw_50move") {
+    return "DRAW — 50-move rule";
+  }
+  if (outcome === "resigned") {
+    const winLabel = st.winner === "black" ? "Black" : "White";
+    const loseLabel = oppositeColor(st.winner ?? "white") === "black" ? "Black" : "White";
+    return `RESIGNED — ${loseLabel} resigned, ${winLabel} wins!`;
+  }
+  if (checkedColor) {
+    const kingSide = checkedColor === "white" ? "White" : "Black";
+    return `CHECK! ${kingSide} king is under attack`;
+  }
+  return null;
 }
 
-export function squareName(idx: number): string {
-  const rank = 8 - Math.floor(idx / 8);
-  const file = FILES[idx % 8] ?? "a";
-  return `${file}${rank}`;
+function formatMoveHistoryLine(history: readonly ChessMoveRecord[]): string {
+  if (history.length === 0) return "";
+  const pairs: string[] = [];
+  for (let i = 0; i < history.length; i += 2) {
+    const w = history[i];
+    const b = history[i + 1];
+    const moveNum = Math.floor(i / 2) + 1;
+    if (w && b) pairs.push(`${moveNum}. ${w.san} ${b.san}`);
+    else if (w) pairs.push(`${moveNum}. ${w.san}`);
+  }
+  const visible = pairs.slice(-8);
+  const prefix = pairs.length > visible.length ? "... " : "";
+  return `${prefix}${visible.join("  ")}`;
 }
 
-export function squareIndex(name: string): number {
-  const file = FILES.indexOf(name[0] as (typeof FILES)[number]);
-  const rank = Number(name[1]);
-  if (file < 0 || !Number.isInteger(rank) || rank < 1 || rank > 8) return -1;
-  return (8 - rank) * 8 + file;
+function formatCapturedGlyphs(pieces: readonly string[]): string {
+  if (pieces.length === 0) return "-";
+  return pieces.map((p) => pieceSymbol(p)).join("");
 }
 
 export default defineApp({
@@ -66,7 +125,10 @@ export default defineApp({
       board: createInitialBoard(),
     });
     const [selectedSq, setSelectedSq] = createSignal<string | null>(null);
+    const [pendingPromotion, setPendingPromotion] = createSignal<{ from: string; to: string } | null>(null);
+    const [flipOverride, setFlipOverride] = createSignal<boolean | null>(null);
     const [busy, setBusy] = createSignal(false);
+    const [errorMsg, setErrorMsg] = createSignal<string | null>(null);
     const [opponentTrackId, setOpponentTrackId] = createSignal<string | null>(null);
     const [opponentScreenTrackId, setOpponentScreenTrackId] = createSignal<string | null>(null);
     const [voiceSession, setVoiceSession] = createSignal<VoiceSessionSnapshot>({
@@ -82,6 +144,37 @@ export default defineApp({
 
     const authedNet = ctx.auth!;
 
+    const isFlipped = createMemo(() => {
+      const ov = flipOverride();
+      if (ov !== null) return ov;
+      return game().yourColor === "black";
+    });
+
+    const isPlaying = createMemo(() => (game().outcome ?? "playing") === "playing");
+
+    const isMyTurn = createMemo(() => {
+      const st = game();
+      return st.seq > 0 && isPlaying() && st.yourColor !== "spectator" && st.turn === st.yourColor;
+    });
+
+    const checkedColor = createMemo<ChessColor | null>(() => {
+      const st = game();
+      if (st.seq === 0) return null;
+      if (st.inCheck !== undefined) return st.inCheck;
+      return isInCheck(st.board, st.turn) ? st.turn : null;
+    });
+
+    const legalTargetSquares = createMemo(() => {
+      const sel = selectedSq();
+      const set = new Set<string>();
+      if (!sel || !isMyTurn()) return set;
+      const legal = getLegalMovesFrom(toChessPosition(game()), sel);
+      for (const mv of legal) {
+        set.add(mv.to);
+      }
+      return set;
+    });
+
     const stopPoll = () => {
       if (pollTimer !== undefined) {
         clearInterval(pollTimer);
@@ -94,7 +187,7 @@ export default defineApp({
       pollTimer = setInterval(() => {
         if (suspended) return;
         const st = game();
-        if (st.seq === 0 || st.turn !== st.yourColor) {
+        if (st.seq === 0 || st.yourColor === "spectator" || st.turn !== st.yourColor || !isPlaying()) {
           void syncGameState(st.seq);
         }
       }, 1500);
@@ -107,6 +200,8 @@ export default defineApp({
       batch(() => {
         setGame(next);
         setSelectedSq(null);
+        setPendingPromotion(null);
+        setErrorMsg(null);
       });
     };
 
@@ -129,7 +224,16 @@ export default defineApp({
       }
     };
 
-    const submitMove = async (from: string, to: string) => {
+    const parseErrorFromBody = (body: string, fallback: string): string => {
+      try {
+        const parsed = JSON.parse(body) as { error?: string };
+        return parsed.error ? String(parsed.error) : fallback;
+      } catch {
+        return fallback;
+      }
+    };
+
+    const submitMove = async (from: string, to: string, promotion?: PromotionPiece) => {
       if (busy()) return;
       setBusy(true);
       try {
@@ -139,20 +243,49 @@ export default defineApp({
           headers: {
             "Content-Type": "application/json",
           },
-          body: JSON.stringify({ from, to, expectedSeq: st.seq }),
+          body: JSON.stringify({
+            from,
+            to,
+            expectedSeq: st.seq,
+            ...(promotion ? { promotion } : {}),
+          }),
         });
         if (res.status >= 200 && res.status < 300 && res.body) {
           const next = JSON.parse(res.body) as ChessGameState;
           applyServerState(next);
         } else {
-          setGame({
-            ...st,
-            status: `Move rejected (${res.status})`,
+          batch(() => {
+            setErrorMsg(parseErrorFromBody(res.body, `Move rejected (${res.status})`));
+            setSelectedSq(null);
+            setPendingPromotion(null);
           });
-          setSelectedSq(null);
         }
       } catch (err) {
         ctx.log.warn("chess move error", { message: String(err) });
+        setErrorMsg(String(err));
+      } finally {
+        setBusy(false);
+      }
+    };
+
+    const submitAction = async (suffix: "/resign" | "/rematch", payload: Record<string, unknown> = {}) => {
+      if (busy()) return;
+      setBusy(true);
+      try {
+        const res = await authedNet.fetch(gameUrl(suffix), {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (res.status >= 200 && res.status < 300 && res.body) {
+          const next = JSON.parse(res.body) as ChessGameState;
+          applyServerState(next);
+        } else {
+          setErrorMsg(parseErrorFromBody(res.body, `Action failed (${res.status})`));
+        }
+      } catch (err) {
+        ctx.log.warn("chess action error", { message: String(err) });
+        setErrorMsg(String(err));
       } finally {
         setBusy(false);
       }
@@ -160,25 +293,73 @@ export default defineApp({
 
     const handleSquarePress = (sq: string) => {
       const st = game();
-      if (busy() || st.seq === 0 || st.turn !== st.yourColor) {
-        setGame({ ...st, status: `Waiting for ${st.turn}` });
+      setErrorMsg(null);
+      if (pendingPromotion()) {
+        setPendingPromotion(null);
+      }
+      if (st.seq === 0 || busy()) return;
+      if (st.yourColor === "spectator") {
+        setErrorMsg("Spectating live match — moves are disabled");
         return;
       }
+      if (!isPlaying()) {
+        setErrorMsg("Game over — press Rematch to play again");
+        return;
+      }
+      if (st.turn !== st.yourColor) {
+        setErrorMsg(`Wait for ${st.turn} to move`);
+        return;
+      }
+
+      const pos = toChessPosition(st);
       const curSel = selectedSq();
       const idx = squareIndex(sq);
       const piece = idx >= 0 ? st.board[idx] ?? "" : "";
+      const clickedColor = pieceColor(piece);
 
       if (!curSel) {
-        const prefix = st.yourColor === "white" ? "w" : "b";
-        if (piece.startsWith(prefix)) {
-          setSelectedSq(sq);
+        if (clickedColor === st.yourColor) {
+          const legal = getLegalMovesFrom(pos, sq);
+          if (legal.length === 0) {
+            setErrorMsg(`No legal moves from ${sq}`);
+          } else {
+            setSelectedSq(sq);
+          }
         }
         return;
       }
+
       if (curSel === sq) {
         setSelectedSq(null);
         return;
       }
+
+      if (clickedColor === st.yourColor) {
+        const legal = getLegalMovesFrom(pos, sq);
+        if (legal.length === 0) {
+          setErrorMsg(`No legal moves from ${sq}`);
+          setSelectedSq(null);
+        } else {
+          setSelectedSq(sq);
+        }
+        return;
+      }
+
+      const candidates = getLegalMovesFrom(pos, curSel).filter((m) => m.to === sq);
+      if (candidates.length === 0) {
+        setErrorMsg(`Illegal move: ${curSel}->${sq}`);
+        setSelectedSq(null);
+        return;
+      }
+
+      if (candidates.some((m) => m.promotion !== undefined)) {
+        batch(() => {
+          setSelectedSq(null);
+          setPendingPromotion({ from: curSel, to: sq });
+        });
+        return;
+      }
+
       void submitMove(curSel, sq);
     };
 
@@ -186,11 +367,16 @@ export default defineApp({
       if (!ctx.caps.chat.canPostCard()) return;
       const st = game();
       const speaker = authedNet.hostSession()?.user.displayName ?? ctx.user.displayName;
+      const banner =
+        st.outcome && st.outcome !== "playing"
+          ? outcomeBannerText(st, checkedColor())
+          : null;
+      const lastSummary = st.lastMove ? `Last move: ${st.lastMove}` : "Game started";
       await ctx.caps.chat.postCard(
         {
           title: `Chess Match (#${st.seq})`,
           subtitle: `Turn: ${st.turn} · ${speaker} (${st.yourColor})`,
-          body: st.lastMove ? `Last move: ${st.lastMove}` : "Game started",
+          body: banner ? `${banner} · ${lastSummary}` : lastSummary,
         },
         { gestureToken }
       );
@@ -229,7 +415,7 @@ export default defineApp({
       suspended = false;
       startPoll();
       const st = game();
-      if (st.seq === 0 || st.turn !== st.yourColor) {
+      if (st.seq === 0 || st.yourColor === "spectator" || st.turn !== st.yourColor || !isPlaying()) {
         void syncGameState(st.seq);
       }
     });
@@ -242,32 +428,19 @@ export default defineApp({
       stopVoiceSub = undefined;
     });
 
-    const rankRows = createMemo(() =>
-      RANKS.map((rank, rIdx) => ({
-        key: `rank-${rank}`,
-        cells: FILES.map((file, fIdx) => {
-          const idx = rIdx * 8 + fIdx;
-          const sq = `${file}${rank}`;
-          const piece = game().board[idx] ?? "";
-          const isSel = selectedSq() === sq;
-          const label = isSel
-            ? `[${sq}${piece ? `:${piece}` : ""}]`
-            : piece
-              ? `${sq}:${piece}`
-              : sq;
-          return { key: `sq_${sq}`, sq, label };
-        }),
-      }))
-    );
-
     return () => {
       const st = game();
       const sel = selectedSq();
+      const promo = pendingPromotion();
+      const flipped = isFlipped();
+      const targets = legalTargetSquares();
+      const checked = checkedColor();
+      const kingCheckSq = checked ? squareName(findKingIndex(st.board, checked)) : "";
+      const lastPair = parseLastMoveSquares(st.lastMove);
       const trackId = opponentTrackId();
       const screenTrackId = opponentScreenTrackId();
       const voice = voiceSession();
       const voiceEnabled = ctx.caps.media.isVoiceRoomEnabled();
-      const rows = rankRows();
       const authUser = authedNet.hostSession()?.user;
       const authStatus = authedNet.status();
       const authError = authedNet.error();
@@ -278,24 +451,66 @@ export default defineApp({
           : authError
             ? `Auth error: ${authError}`
             : "Connecting...";
+
       const voiceStatusText =
         voice.state === "connected"
           ? `Voice: Connected (${Math.max(1, voice.participants.length)} in room)`
           : voice.state === "connecting"
             ? "Voice: Connecting..."
             : "Voice: Private room idle";
+
+      const lastLabel = st.lastMoveSan
+        ? `${st.lastMoveSan} (${st.lastMove})`
+        : (st.lastMove ?? "none");
       const turnText =
         st.seq === 0
           ? st.status
-          : `Seq ${st.seq} | Turn: ${st.turn} | You: ${st.yourColor} | Last: ${st.lastMove ?? "none"}`;
+          : `Seq ${st.seq} | Turn: ${st.turn} | You: ${st.yourColor} | Last: ${lastLabel}`;
+
+      const bannerText = outcomeBannerText(st, checked);
+      const err = errorMsg();
+      const captured = computeCapturedAndMaterial(st.board, st.history);
+      const whiteName = st.players?.white?.displayName ?? "White";
+      const blackName = st.players?.black?.displayName ?? "Black";
+      const whiteLead = captured.materialDiff > 0 ? ` (+${captured.materialDiff})` : "";
+      const blackLead = captured.materialDiff < 0 ? ` (+${Math.abs(captured.materialDiff)})` : "";
+      const capturedLine = `W ${whiteName}: [${formatCapturedGlyphs(captured.capturedByWhite)}]${whiteLead}  |  B ${blackName}: [${formatCapturedGlyphs(captured.capturedByBlack)}]${blackLead}`;
+      const historyLine = formatMoveHistoryLine(st.history ?? []);
 
       return (
-        <column gap="sm" padding="md" surface="card" radius="lg" width="fill">
-          <row justify="space-between" align="center" width="fill">
+        <column key="root_col" gap="sm" padding="md" surface="card" radius="lg" width="fill">
+          <row key="hdr_row" justify="space-between" align="center" width="fill">
             <text key="chess_title" value="Mezon Chess" variant="title" tone="primary" />
             <text key="chess_auth" value={authText} variant="caption" tone="secondary" />
           </row>
-          <text key="chess_turn" value={turnText} variant="caption" tone="secondary" />
+
+          <row key="status_row" justify="space-between" align="center" width="fill">
+            <text key="chess_turn" value={turnText} variant="caption" tone="secondary" />
+            <text key="chess_status" value={st.status} variant="caption" tone="primary" />
+          </row>
+
+          <text key="chess_captured" value={capturedLine} variant="caption" tone="muted" />
+
+          <Show when={bannerText}>
+            {(msg) => (
+              <row key="outcome_banner" padding="xs" surface="elevated" border="strong" radius="sm" width="fill" justify="center">
+                <text
+                  key="outcome_banner_text"
+                  value={msg}
+                  variant="subtitle"
+                  tone={!isPlaying() ? "danger" : "status.warning"}
+                />
+              </row>
+            )}
+          </Show>
+
+          <Show when={err}>
+            {(msg) => (
+              <row key="error_banner" padding="xs" surface="elevated" border="subtle" radius="sm" width="fill">
+                <text key="error_banner_text" value={msg} variant="caption" tone="danger" />
+              </row>
+            )}
+          </Show>
 
           <Show when={voiceEnabled}>
             <column key="voice_panel" gap="xs" surface="subtle" padding="xs" radius="md" width="fill">
@@ -403,41 +618,174 @@ export default defineApp({
             )}
           </Show>
 
-          <column key="board" gap="xs" surface="subtle" padding="xs" radius="md" width="fill">
-            <For each={rows}>
-              {(row) => (
-                <row key={row.key} gap="xs" width="fill">
-                  <For each={row.cells}>
-                    {(cell) => (
+          <column key="board" gap="xs" surface="subtle" padding="xs" radius="md" width="fill" align="center">
+            {DISPLAY_INDICES.map((dRow) => {
+              const bRow = flipped ? 7 - dRow : dRow;
+              const rankNum = 8 - bRow;
+              return (
+                <row key={`row-${dRow}`} gap="xs" align="center">
+                  <text key={`rank-${dRow}`} value={String(rankNum)} width={16} variant="caption" tone="muted" />
+                  {DISPLAY_INDICES.map((dCol) => {
+                    const bCol = flipped ? 7 - dCol : dCol;
+                    const idx = bRow * 8 + bCol;
+                    const sq = squareName(idx);
+                    const piece = st.board[idx] ?? "";
+                    const glyph = pieceSymbol(piece);
+                    const isSelected = sel === sq;
+                    const isLegalTarget = targets.has(sq);
+                    const isCheckKing = Boolean(kingCheckSq && kingCheckSq === sq);
+                    const isLastSq = Boolean(lastPair && (lastPair[0] === sq || lastPair[1] === sq));
+                    const isDark = (bRow + bCol) % 2 === 1;
+
+                    const label = isSelected
+                      ? `[${glyph}]`
+                      : isLegalTarget
+                        ? glyph
+                          ? `×${glyph}`
+                          : "•"
+                        : glyph;
+
+                    const variant = isSelected
+                      ? "primary"
+                      : isCheckKing
+                        ? "danger"
+                        : isDark
+                          ? "secondary"
+                          : "ghost";
+
+                    const border = isLegalTarget
+                      ? "focus"
+                      : isLastSq
+                        ? "strong"
+                        : "subtle";
+
+                    return (
                       <button
-                        key={cell.key}
-                        label={cell.label}
-                        accessibilityLabel={`square-${cell.sq}`}
-                        variant={sel === cell.sq ? "primary" : "secondary"}
-                        weight={1}
-                        onPress={() => handleSquarePress(cell.sq)}
+                        key={`cell-${dRow}-${dCol}`}
+                        label={label}
+                        accessibilityLabel={`square-${sq}`}
+                        variant={variant}
+                        border={border}
+                        width={44}
+                        height={44}
+                        padding={0}
+                        radius={4}
+                        onPress={() => handleSquarePress(sq)}
                       />
-                    )}
-                  </For>
+                    );
+                  })}
                 </row>
-              )}
-            </For>
+              );
+            })}
+            <row key="files-row" gap="xs" align="center">
+              <spacer key="file-pad" width={16} height={14} />
+              {DISPLAY_INDICES.map((dCol) => {
+                const bCol = flipped ? 7 - dCol : dCol;
+                const fileLetter = FILES[bCol] ?? "a";
+                return (
+                  <text
+                    key={`file-${dCol}`}
+                    value={fileLetter}
+                    width={44}
+                    variant="caption"
+                    tone="muted"
+                  />
+                );
+              })}
+            </row>
           </column>
 
-          <row gap="sm" justify="space-between" width="fill">
-            <button
-              key="btn_refresh"
-              label="Sync Turn"
-              variant="secondary"
-              onPress={() => void syncGameState(st.seq)}
-            />
-            <button
-              key="btn_share_move"
-              label="Share Move"
-              variant="primary"
-              onPress={(ev) => void shareLastMove(ev.gestureToken)}
-            />
+          <Show when={promo}>
+            {(p) => (
+              <row key="promo_bar" gap="xs" padding="xs" surface="elevated" border="focus" radius="md" align="center" width="fill">
+                <text key="promo_label" value={`Promote (${p.from}->${p.to}):`} variant="caption" tone="primary" />
+                <button
+                  key="promo_q"
+                  label="♕ Queen"
+                  accessibilityLabel="promote-Q"
+                  variant="primary"
+                  onPress={() => void submitMove(p.from, p.to, "Q")}
+                />
+                <button
+                  key="promo_r"
+                  label="♖ Rook"
+                  accessibilityLabel="promote-R"
+                  variant="secondary"
+                  onPress={() => void submitMove(p.from, p.to, "R")}
+                />
+                <button
+                  key="promo_b"
+                  label="♗ Bishop"
+                  accessibilityLabel="promote-B"
+                  variant="secondary"
+                  onPress={() => void submitMove(p.from, p.to, "B")}
+                />
+                <button
+                  key="promo_n"
+                  label="♘ Knight"
+                  accessibilityLabel="promote-N"
+                  variant="secondary"
+                  onPress={() => void submitMove(p.from, p.to, "N")}
+                />
+                <button
+                  key="promo_cancel"
+                  label="Cancel"
+                  accessibilityLabel="promote-cancel"
+                  variant="ghost"
+                  onPress={() => setPendingPromotion(null)}
+                />
+              </row>
+            )}
+          </Show>
+
+          <row key="actions_row" gap="xs" justify="space-between" width="fill">
+            <row key="actions_left" gap="xs">
+              <button
+                key="btn_refresh"
+                label="Sync Turn"
+                variant="secondary"
+                onPress={() => void syncGameState(st.seq)}
+              />
+              <button
+                key="btn_flip"
+                label="Flip Board"
+                variant="ghost"
+                onPress={() => setFlipOverride(!flipped)}
+              />
+            </row>
+            <row key="actions_right" gap="xs">
+              <Show when={st.yourColor !== "spectator" && isPlaying()}>
+                <button
+                  key="btn_resign"
+                  label="Resign"
+                  variant="danger"
+                  onPress={() => void submitAction("/resign")}
+                />
+              </Show>
+              <Show when={st.yourColor !== "spectator"}>
+                <button
+                  key="btn_rematch"
+                  label="Rematch"
+                  variant={isPlaying() ? "secondary" : "primary"}
+                  onPress={() => void submitAction("/rematch", { swapColors: false })}
+                />
+              </Show>
+              <button
+                key="btn_share_move"
+                label="Share Move"
+                variant="primary"
+                onPress={(ev) => void shareLastMove(ev.gestureToken)}
+              />
+            </row>
           </row>
+
+          <Show when={historyLine}>
+            {(line) => (
+              <row key="history_box" padding="xs" surface="subtle" radius="sm" width="fill">
+                <text key="history_text" value={`Moves: ${line}`} variant="mono" tone="secondary" />
+              </row>
+            )}
+          </Show>
         </column>
       );
     };
