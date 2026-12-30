@@ -3,11 +3,14 @@ import {
   CapStatus,
   ControlMsgType,
   ELEVATED_LIMITS,
+  EMPTY_VOICE_SESSION_SNAPSHOT,
   STANDARD_LIMITS,
   buildHostSessionAssertion,
   decodeControlMessage,
   encodeControlMessage,
+  normalizeVoiceRoomKey,
   type HostSessionAssertion,
+  type VoiceSessionSnapshot,
   type WireLimits,
 } from "@mezon/capp-wire";
 import type { CappManifest, MzaReader } from "@mezon/capp-bundle";
@@ -245,12 +248,21 @@ export function parseMzaBrowser(
   };
 }
 
+export interface BrowserVoiceRoomDelegate {
+  join(opts: { roomKey: string; audio: boolean; video: boolean }): Promise<VoiceSessionSnapshot> | VoiceSessionSnapshot;
+  leave(): Promise<VoiceSessionSnapshot> | VoiceSessionSnapshot;
+  setMicrophoneEnabled(enabled: boolean): Promise<VoiceSessionSnapshot> | VoiceSessionSnapshot;
+  setCameraEnabled(enabled: boolean): Promise<VoiceSessionSnapshot> | VoiceSessionSnapshot;
+  setScreenShareEnabled(enabled: boolean): Promise<VoiceSessionSnapshot> | VoiceSessionSnapshot;
+}
+
 export interface BrowserCapabilityDelegates {
   getAuthToken?: (audience: string) => Promise<string>;
   getHostSession?: (opts: { forceRefresh: boolean }) => Promise<string | HostSessionAssertion>;
   netFetch?: (url: string, init: Record<string, unknown>) => Promise<{ status: number; headers: Record<string, string>; body: string }>;
   postChatCard?: (card: Record<string, unknown>, gestureToken: string) => Promise<void>;
   onPickMedia?: (req: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
+  voiceRoom?: BrowserVoiceRoomDelegate;
   resolveRemoteVideoStream?: (trackId: string, quality: VideoQualityName) => unknown | null;
   onAttachRemoteVideo?: (videoEl: HTMLVideoElement, binding: RemoteVideoAttachBinding) => void;
   onLog?: (entry: Record<string, unknown>) => void;
@@ -264,7 +276,9 @@ export class BrowserCappHost {
   private readonly gestures = new Map<bigint, number>();
   private readonly audioMeterSubscriptions = new Map<number, number>();
   private readonly remoteVideoSubscriptions = new Map<number, number>();
+  private readonly voiceSessionSubscriptions = new Map<number, number>();
   private remoteVideoSnapshot: RemoteVideoTracksSnapshot = { callActive: false, tracks: [] };
+  private voiceSessionSnapshot: VoiceSessionSnapshot = { ...EMPTY_VOICE_SESSION_SNAPSHOT, participants: [] };
 
   constructor(
     container: HTMLElement,
@@ -277,10 +291,11 @@ export class BrowserCappHost {
     const clampedMb = Math.min(manifest.capabilities.kv_local_quota_mb, tierMaxMb);
     this.kvQuotaBytes = Math.max(0, Math.floor(clampedMb * 1024 * 1024));
 
+    const videoTileCapEnabled = Boolean(manifest.capabilities.sfu_remote_video || manifest.capabilities.sfu_voice_room);
     const tierLimits = manifest.requested_tier === "elevated" ? ELEVATED_LIMITS : STANDARD_LIMITS;
     const limits: WireLimits = {
       ...tierLimits,
-      maxVideoTiles: manifest.capabilities.sfu_remote_video ? tierLimits.maxVideoTiles : 0,
+      maxVideoTiles: videoTileCapEnabled ? tierLimits.maxVideoTiles : 0,
     };
 
     this.renderer = new ShadowDomRenderer(container, {
@@ -293,11 +308,11 @@ export class BrowserCappHost {
       bundleReader,
       imageProxyAllowlist: manifest.capabilities.image_proxy_allowlist,
       limits,
-      sfuRemoteVideoEnabled: Boolean(manifest.capabilities.sfu_remote_video),
+      sfuRemoteVideoEnabled: videoTileCapEnabled,
       resolveRemoteVideoStream: delegates.resolveRemoteVideoStream,
       onAttachRemoteVideo: delegates.onAttachRemoteVideo,
     });
-    if (manifest.capabilities.sfu_remote_video) {
+    if (videoTileCapEnabled) {
       this.renderer.setAuthorizedRemoteVideoTracks([]);
     }
   }
@@ -318,7 +333,7 @@ export class BrowserCappHost {
       callActive: snapshot.callActive,
       tracks: snapshot.tracks.map((t) => ({ ...t })),
     };
-    const enabled = Boolean(this.manifest.capabilities.sfu_remote_video);
+    const enabled = Boolean(this.manifest.capabilities.sfu_remote_video || this.manifest.capabilities.sfu_voice_room);
     const authorizedIds = this.remoteVideoSnapshot.tracks
       .filter((t) => isRemoteVideoTrackAuthorized(this.remoteVideoSnapshot, t.trackId, enabled))
       .map((t) => t.trackId);
@@ -339,11 +354,39 @@ export class BrowserCappHost {
     }
   }
 
+  getVoiceSession(): VoiceSessionSnapshot {
+    return {
+      ...this.voiceSessionSnapshot,
+      participants: this.voiceSessionSnapshot.participants.map((p) => ({ ...p })),
+    };
+  }
+
+  setVoiceSession(snapshot: VoiceSessionSnapshot): void {
+    this.voiceSessionSnapshot = {
+      ...snapshot,
+      participants: snapshot.participants.map((p) => ({ ...p })),
+    };
+    const payload = JSON.stringify(this.voiceSessionSnapshot);
+    for (const [reqId, seq] of this.voiceSessionSubscriptions.entries()) {
+      this.sendToSandbox(
+        encodeControlMessage({
+          type: ControlMsgType.CAP_STREAM_CHUNK,
+          reqId,
+          seq,
+          isFinal: false,
+          payload,
+        })
+      );
+      this.voiceSessionSubscriptions.set(reqId, seq + 1);
+    }
+  }
+
   async handleCapCallBytes(bytes: Uint8Array): Promise<void> {
     const msg = decodeControlMessage(bytes);
     if (msg.type === ControlMsgType.CAP_CANCEL) {
       this.audioMeterSubscriptions.delete(msg.reqId);
       this.remoteVideoSubscriptions.delete(msg.reqId);
+      this.voiceSessionSubscriptions.delete(msg.reqId);
       return;
     }
     if (msg.type !== ControlMsgType.CAP_CALL) return;
@@ -499,7 +542,7 @@ export class BrowserCappHost {
             break;
           }
           if (msg.methodId === 3) {
-            if (!this.manifest.capabilities.sfu_remote_video) {
+            if (!this.manifest.capabilities.sfu_remote_video && !this.manifest.capabilities.sfu_voice_room) {
               throw Object.assign(new Error("sfu_remote_video disabled in manifest"), {
                 statusCode: CapStatus.PERMISSION_DENIED,
               });
@@ -508,13 +551,103 @@ export class BrowserCappHost {
             break;
           }
           if (msg.methodId === 4) {
-            if (!this.manifest.capabilities.sfu_remote_video) {
+            if (!this.manifest.capabilities.sfu_remote_video && !this.manifest.capabilities.sfu_voice_room) {
               throw Object.assign(new Error("sfu_remote_video disabled in manifest"), {
                 statusCode: CapStatus.PERMISSION_DENIED,
               });
             }
             this.remoteVideoSubscriptions.set(msg.reqId, 2);
             result = { subscribed: true, snapshot: this.remoteVideoSnapshot };
+            break;
+          }
+          if (msg.methodId >= 5 && msg.methodId <= 11) {
+            if (!this.manifest.capabilities.sfu_voice_room) {
+              throw Object.assign(new Error("sfu_voice_room disabled in manifest"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            const consumeGesture = () => {
+              const issuedAt = this.gestures.get(msg.userGestureToken);
+              this.gestures.delete(msg.userGestureToken);
+              if (msg.userGestureToken === 0n || issuedAt === undefined || Date.now() - issuedAt > 5_000) {
+                throw Object.assign(new Error("Valid user_gesture_token required for voice room"), {
+                  statusCode: CapStatus.GESTURE_REQUIRED,
+                });
+              }
+            };
+            if (msg.methodId === 5) {
+              consumeGesture();
+              let roomKey: string;
+              try {
+                roomKey = normalizeVoiceRoomKey(String(payload.roomKey ?? ""));
+              } catch (err) {
+                throw Object.assign(err instanceof Error ? err : new Error(String(err)), {
+                  statusCode: CapStatus.INVALID_ARGS,
+                });
+              }
+              const audio = payload.audio !== false;
+              const video = Boolean(payload.video);
+              const next = this.delegates.voiceRoom
+                ? await this.delegates.voiceRoom.join({ roomKey, audio, video })
+                : {
+                    state: "connected" as const,
+                    roomKey,
+                    localMicEnabled: audio,
+                    localCameraEnabled: video,
+                    localScreenEnabled: false,
+                    participants: this.voiceSessionSnapshot.participants,
+                  };
+              this.setVoiceSession(next);
+              result = this.getVoiceSession();
+              break;
+            }
+            if (msg.methodId === 6) {
+              const next = this.delegates.voiceRoom
+                ? await this.delegates.voiceRoom.leave()
+                : { ...EMPTY_VOICE_SESSION_SNAPSHOT, participants: [] };
+              this.setVoiceSession(next);
+              result = this.getVoiceSession();
+              break;
+            }
+            if (msg.methodId === 7 || msg.methodId === 8 || msg.methodId === 9) {
+              if (typeof payload.enabled !== "boolean") {
+                throw Object.assign(new Error("enabled boolean required"), {
+                  statusCode: CapStatus.INVALID_ARGS,
+                });
+              }
+              const enabled = payload.enabled;
+              if (enabled) consumeGesture();
+              if (this.voiceSessionSnapshot.state !== "connected" && enabled) {
+                throw Object.assign(new Error("Must join private voice room first"), {
+                  statusCode: CapStatus.INVALID_ARGS,
+                });
+              }
+              let next: VoiceSessionSnapshot;
+              if (this.delegates.voiceRoom) {
+                next =
+                  msg.methodId === 7
+                    ? await this.delegates.voiceRoom.setMicrophoneEnabled(enabled)
+                    : msg.methodId === 8
+                      ? await this.delegates.voiceRoom.setCameraEnabled(enabled)
+                      : await this.delegates.voiceRoom.setScreenShareEnabled(enabled);
+              } else {
+                next = {
+                  ...this.voiceSessionSnapshot,
+                  localMicEnabled: msg.methodId === 7 ? enabled : this.voiceSessionSnapshot.localMicEnabled,
+                  localCameraEnabled: msg.methodId === 8 ? enabled : this.voiceSessionSnapshot.localCameraEnabled,
+                  localScreenEnabled: msg.methodId === 9 ? enabled : this.voiceSessionSnapshot.localScreenEnabled,
+                };
+              }
+              this.setVoiceSession(next);
+              result = this.getVoiceSession();
+              break;
+            }
+            if (msg.methodId === 10) {
+              this.voiceSessionSubscriptions.set(msg.reqId, 2);
+              result = { subscribed: true, snapshot: this.getVoiceSession() };
+              break;
+            }
+            result = this.getVoiceSession();
             break;
           }
           throw Object.assign(new Error(`Unsupported MEDIA method ${msg.methodId}`), {
@@ -546,6 +679,17 @@ export class BrowserCappHost {
             seq: 1,
             isFinal: false,
             payload: JSON.stringify(this.remoteVideoSnapshot),
+          })
+        );
+      }
+      if (msg.capId === CapId.MEDIA && msg.methodId === 10) {
+        this.sendToSandbox(
+          encodeControlMessage({
+            type: ControlMsgType.CAP_STREAM_CHUNK,
+            reqId: msg.reqId,
+            seq: 1,
+            isFinal: false,
+            payload: JSON.stringify(this.voiceSessionSnapshot),
           })
         );
       }

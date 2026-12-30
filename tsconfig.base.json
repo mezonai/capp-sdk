@@ -14,8 +14,6 @@
     "composite": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
-    "forceConsistentCasingInFileNames": true,
-    "jsx": "react-jsx",
-    "jsxImportSource": "@mezon/capp-sdk"
+    "forceConsistentCasingInFileNames": true
   }
 }

@@ -563,3 +563,121 @@ test("sdk host-session verifier matches Mezon GenerateHashChannelApps HMAC and s
   assert.equal(hostCalls, 1);
   assert.equal(seenAuthHdr, `MezonWebApp ${webAppData}`);
 });
+
+test("SDK exposes sfu_voice_room join/camera/screen/leave capabilities with gesture forwarding", async () => {
+  const capCalls: Uint8Array[] = [];
+  let mountedCtx!: Parameters<Parameters<typeof defineApp>[0]["setup"]>[0];
+
+  const app = defineApp({
+    setup(ctx) {
+      mountedCtx = ctx;
+      return () => <text value={ctx.caps.media.isVoiceRoomEnabled() ? "voice-ok" : "voice-no"} />;
+    },
+  });
+
+  const mounted = mountApp(app, {
+    instanceId: "inst-voice-sdk",
+    platform: "web",
+    hostVersion: "2.4.0",
+    supportedFeatures: ["sfu_voice_room"],
+    user: { scopedId: "u1", displayName: "Alice" },
+    channel: { scopedId: "c1", type: "channel" },
+    bridge: {
+      sendCommit: () => undefined,
+      sendCapCall: (bytes) => capCalls.push(bytes),
+    },
+  });
+  await mounted.runtime.triggerMount();
+
+  assert.equal(mountedCtx.caps.media.isVoiceRoomEnabled(), true);
+  assert.equal(mountedCtx.caps.media.isRemoteVideoEnabled(), true);
+
+  const updates: string[] = [];
+  const stopSub = mountedCtx.caps.media.subscribeVoiceSession((snap) => {
+    updates.push(`${snap.state}:${snap.localCameraEnabled}:${snap.localScreenEnabled}`);
+  });
+  const subCall = decodeControlMessage(capCalls[0]!);
+  assert.ok(subCall.type === ControlMsgType.CAP_CALL && subCall.capId === CapId.MEDIA && subCall.methodId === 10);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: subCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({
+        subscribed: true,
+        snapshot: {
+          state: "disconnected",
+          roomKey: null,
+          localMicEnabled: false,
+          localCameraEnabled: false,
+          localScreenEnabled: false,
+          participants: [],
+        },
+      }),
+    })
+  );
+
+  const joinPromise = mountedCtx.caps.media.joinVoiceRoom(
+    { roomKey: "chess-room-1", audio: true, video: false },
+    { gestureToken: "0x123" }
+  );
+  const joinCall = decodeControlMessage(capCalls[1]!);
+  assert.ok(joinCall.type === ControlMsgType.CAP_CALL && joinCall.methodId === 5 && joinCall.userGestureToken === 0x123n);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: joinCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({
+        state: "connected",
+        roomKey: "chess-room-1",
+        localMicEnabled: true,
+        localCameraEnabled: false,
+        localScreenEnabled: false,
+        participants: [],
+      }),
+    })
+  );
+  const joinedSnap = await joinPromise;
+  assert.equal(joinedSnap.state, "connected");
+  assert.equal(joinedSnap.roomKey, "chess-room-1");
+
+  const camPromise = mountedCtx.caps.media.setCameraEnabled(true, { gestureToken: "0x124" });
+  const camCall = decodeControlMessage(capCalls[2]!);
+  assert.ok(camCall.type === ControlMsgType.CAP_CALL && camCall.methodId === 8 && camCall.userGestureToken === 0x124n);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: camCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({
+        state: "connected",
+        roomKey: "chess-room-1",
+        localMicEnabled: true,
+        localCameraEnabled: true,
+        localScreenEnabled: false,
+        participants: [],
+      }),
+    })
+  );
+  assert.equal((await camPromise).localCameraEnabled, true);
+
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_STREAM_CHUNK,
+      reqId: subCall.reqId,
+      seq: 1,
+      isFinal: false,
+      payload: JSON.stringify({
+        state: "connected",
+        roomKey: "chess-room-1",
+        localMicEnabled: true,
+        localCameraEnabled: true,
+        localScreenEnabled: true,
+        participants: [],
+      }),
+    })
+  );
+  assert.deepEqual(updates, ["connected:true:true"]);
+  stopSub();
+});

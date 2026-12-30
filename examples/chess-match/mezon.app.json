@@ -15,6 +15,7 @@
     "chat_card_post": true,
     "sfu_audio_meter": false,
     "sfu_remote_video": true,
+    "sfu_voice_room": true,
     "payments": false
   },
   "assets": {

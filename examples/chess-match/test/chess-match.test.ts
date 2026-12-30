@@ -44,6 +44,7 @@ test("examples/chess-match passes doctor, builds, and signs cleanly", async () =
     });
     assert.equal(reader.manifest.id, "ai.mezon.chess-match");
     assert.equal(reader.manifest.capabilities.sfu_remote_video, true);
+    assert.equal(reader.manifest.capabilities.sfu_voice_room, true);
     assert.deepEqual(reader.manifest.capabilities.network_allowlist, ["https://chess.example.com"]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -145,8 +146,32 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       };
     };
 
+    let voiceState: {
+      state: "disconnected" | "connecting" | "connected";
+      roomKey: string | null;
+      localMicEnabled: boolean;
+      localCameraEnabled: boolean;
+      localScreenEnabled: boolean;
+      participants: Array<{
+        participantScopedId: string;
+        displayName: string;
+        micEnabled: boolean;
+        cameraEnabled: boolean;
+        screenEnabled: boolean;
+      }>;
+    } = {
+      state: "disconnected",
+      roomKey: null,
+      localMicEnabled: false,
+      localCameraEnabled: false,
+      localScreenEnabled: false,
+      participants: [],
+    };
+    const voiceJoinedKeys: string[] = [];
+
     const bootPlayer = async (userId: string, displayName: string, color: ChessColor, camTrackId?: string) => {
       const postedCards: Array<Record<string, unknown>> = [];
+      let mountedRef!: ReturnType<typeof mountApp>;
       const broker = new CapabilityBroker({
         manifest: built.manifest,
         userId,
@@ -158,7 +183,60 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
             user: { id: userId, username: displayName.toLowerCase(), display_name: displayName },
             appToken,
           }),
+        voiceRoom: {
+          join: ({ roomKey, audio, video }) => {
+            voiceJoinedKeys.push(roomKey);
+            voiceState = {
+              state: "connected",
+              roomKey,
+              localMicEnabled: audio,
+              localCameraEnabled: video,
+              localScreenEnabled: false,
+              participants: [
+                {
+                  participantScopedId: userId,
+                  displayName,
+                  micEnabled: audio,
+                  cameraEnabled: video,
+                  screenEnabled: false,
+                },
+                {
+                  participantScopedId: "opponent",
+                  displayName: "Opponent",
+                  micEnabled: true,
+                  cameraEnabled: Boolean(camTrackId),
+                  screenEnabled: false,
+                },
+              ],
+            };
+            return voiceState;
+          },
+          leave: () => {
+            voiceState = {
+              state: "disconnected",
+              roomKey: null,
+              localMicEnabled: false,
+              localCameraEnabled: false,
+              localScreenEnabled: false,
+              participants: [],
+            };
+            return voiceState;
+          },
+          setMicrophoneEnabled: (enabled) => {
+            voiceState = { ...voiceState, localMicEnabled: enabled };
+            return voiceState;
+          },
+          setCameraEnabled: (enabled) => {
+            voiceState = { ...voiceState, localCameraEnabled: enabled };
+            return voiceState;
+          },
+          setScreenShareEnabled: (enabled) => {
+            voiceState = { ...voiceState, localScreenEnabled: enabled };
+            return voiceState;
+          },
+        },
         onPostCard: (c) => postedCards.push(c),
+        onControlMessage: (msgBytes) => mountedRef.runtime.receiveHostMessage(msgBytes),
         netDeps: {
           dnsLookup: async () => ["93.184.216.34"],
           fetcher: (url, init) => handleChessApi(url, init),
@@ -170,13 +248,14 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       const mountEl = doc.createElement("div");
       doc.body.appendChild(mountEl);
 
-      let mountedRef: ReturnType<typeof mountApp>;
       const streamObj = new win.MediaStream();
+      const screenStreamObj = new win.MediaStream();
       const renderer = new ShadowDomRenderer(mountEl, {
         bundleReader: reader,
         mintGestureToken: () => broker.gestures.mint(),
         sfuRemoteVideoEnabled: true,
-        resolveRemoteVideoStream: (tid) => (tid === camTrackId ? streamObj : null),
+        resolveRemoteVideoStream: (tid) =>
+          tid === camTrackId ? streamObj : tid === "screen-black" ? screenStreamObj : null,
         sendControlMessage: (msgBytes) => {
           mountedRef.runtime.receiveHostMessage(msgBytes);
         },
@@ -185,7 +264,7 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
         instanceId: `chess-${color}`,
         platform: "web",
         hostVersion: "2.4.0",
-        supportedFeatures: ["surface2d", "sfu_remote_video"],
+        supportedFeatures: ["surface2d", "sfu_remote_video", "sfu_voice_room"],
         user: { scopedId: userId, displayName },
         channel: { scopedId: "chan-chess", type: "channel" },
         bridge: {
@@ -214,7 +293,7 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
       await flush();
 
       if (camTrackId) {
-        renderer.setAuthorizedRemoteVideoTracks([camTrackId]);
+        renderer.setAuthorizedRemoteVideoTracks([camTrackId, "screen-black"]);
         const videoChunks = broker.setRemoteVideoTracks({
           callActive: true,
           tracks: [
@@ -223,6 +302,14 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
               participantScopedId: "opponent",
               displayName: "Opponent",
               source: "camera",
+              enabled: true,
+              muted: false,
+            },
+            {
+              trackId: "screen-black",
+              participantScopedId: "opponent",
+              displayName: "Opponent",
+              source: "screen",
               enabled: true,
               muted: false,
             },
@@ -243,12 +330,36 @@ test("examples/chess-match 2-player turn-based API flow + remote video on Web Sh
     try {
       // Automatic login ran on mount for both players without any manual login prompt
       assert.equal(loginCount, 2);
+      const whiteSpans = Array.from(white.renderer.getShadowRoot().querySelectorAll("span")).map(
+        (el) => el.textContent
+      );
+      const blackSpans = Array.from(black.renderer.getShadowRoot().querySelectorAll("span")).map(
+        (el) => el.textContent
+      );
+      assert.ok(whiteSpans.includes("Signed in: Alice (@alice)"));
+      assert.ok(blackSpans.includes("Signed in: Bob (@bob)"));
 
-      // Opponent camera videoTile bound live on White's Shadow DOM
+      // Opponent camera & screen share videoTiles bound live on White's Shadow DOM
       const videos = Array.from(white.renderer.getShadowRoot().querySelectorAll("video")) as unknown as HTMLVideoElement[];
-      assert.equal(videos.length, 1);
+      assert.equal(videos.length, 2);
       assert.equal(videos[0]?.muted, true);
       assert.equal(videos[0]?.dataset.trackId, "cam-black");
+      assert.equal(videos[1]?.muted, true);
+      assert.equal(videos[1]?.dataset.trackId, "screen-black");
+
+      // White joins private Capp voice room, turns camera ON and shares screen, then leaves
+      white.findButtonByAria("Join Voice").click();
+      await white.flush();
+      assert.equal(voiceJoinedKeys[0], "chan-chess");
+      white.findButtonByAria("Cam: Off").click();
+      await white.flush();
+      assert.equal(white.findButtonByAria("Cam: On").textContent, "Cam: On");
+      white.findButtonByAria("Share Screen").click();
+      await white.flush();
+      assert.equal(white.findButtonByAria("Stop Screen").textContent, "Stop Screen");
+      white.findButtonByAria("Leave Voice").click();
+      await white.flush();
+      assert.equal(white.findButtonByAria("Join Voice").textContent, "Join Voice");
 
       // White selects e2 -> e4
       white.findButtonByAria("square-e2").click();

@@ -99,19 +99,27 @@ JsonValue remote_video_snapshot_to_json(const RemoteVideoTracksSnapshot& snap);
 
 class MediaPolicyGuard {
 public:
-    MediaPolicyGuard(bool sfu_audio_meter_enabled, bool sfu_remote_video_enabled)
+    MediaPolicyGuard(
+        bool sfu_audio_meter_enabled,
+        bool sfu_remote_video_enabled,
+        bool sfu_voice_room_enabled = false)
         : sfu_audio_meter_enabled_(sfu_audio_meter_enabled),
-          sfu_remote_video_enabled_(sfu_remote_video_enabled) {}
+          sfu_remote_video_enabled_(sfu_remote_video_enabled),
+          sfu_voice_room_enabled_(sfu_voice_room_enabled) {}
 
     void check_audio_meter_subscribe() const;
     void check_remote_video() const;
-    bool is_remote_video_enabled() const { return sfu_remote_video_enabled_; }
+    bool is_remote_video_enabled() const { return sfu_remote_video_enabled_ || sfu_voice_room_enabled_; }
+    bool is_voice_room_enabled() const { return sfu_voice_room_enabled_; }
+    void check_voice_room() const;
+    void check_voice_room_gesture(uint64_t gesture_token) const;
     bool is_track_authorized(const RemoteVideoTracksSnapshot& snapshot, std::string_view track_id) const;
     void check_media_picker(const ChatGestureGuard& gesture_guard, uint64_t gesture_token) const;
 
 private:
     bool sfu_audio_meter_enabled_;
     bool sfu_remote_video_enabled_;
+    bool sfu_voice_room_enabled_;
 };
 
 enum class HostPlatformKind { Web, Desktop, Android, Ios };

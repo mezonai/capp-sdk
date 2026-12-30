@@ -9,6 +9,7 @@ export interface ManifestCapabilities {
   chat_card_post: boolean;
   sfu_audio_meter: boolean;
   sfu_remote_video?: boolean;
+  sfu_voice_room?: boolean;
   payments: boolean;
 }
 
@@ -195,6 +196,9 @@ export function validateManifest(input: unknown): CappManifest {
   if (caps.sfu_remote_video !== undefined && typeof caps.sfu_remote_video !== "boolean") {
     throw new ManifestValidationError("capabilities.sfu_remote_video must be a boolean");
   }
+  if (caps.sfu_voice_room !== undefined && typeof caps.sfu_voice_room !== "boolean") {
+    throw new ManifestValidationError("capabilities.sfu_voice_room must be a boolean");
+  }
 
   let assets: ManifestAssets | undefined;
   if (m.assets !== undefined) {
@@ -278,6 +282,7 @@ export function validateManifest(input: unknown): CappManifest {
       chat_card_post: caps.chat_card_post as boolean,
       sfu_audio_meter: caps.sfu_audio_meter as boolean,
       sfu_remote_video: (caps.sfu_remote_video as boolean | undefined) ?? false,
+      sfu_voice_room: (caps.sfu_voice_room as boolean | undefined) ?? false,
       payments: caps.payments as boolean,
     },
     assets,

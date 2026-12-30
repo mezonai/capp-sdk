@@ -1,4 +1,13 @@
-import { For, Show, batch, createMemo, createSignal, defineApp } from "@mezon/capp-sdk";
+import {
+  EMPTY_VOICE_SESSION_SNAPSHOT,
+  For,
+  Show,
+  batch,
+  createMemo,
+  createSignal,
+  defineApp,
+  type VoiceSessionSnapshot,
+} from "@mezon/capp-sdk";
 
 export type ChessColor = "white" | "black";
 
@@ -9,6 +18,7 @@ export interface ChessGameState {
   lastMove: string | null;
   status: string;
   board: string[]; // 64 squares: a8..h8 (0..7) down to a1..h1 (56..63)
+  voiceRoomKey?: string;
 }
 
 const CHESS_API_ORIGIN = "https://chess.example.com";
@@ -58,11 +68,17 @@ export default defineApp({
     const [selectedSq, setSelectedSq] = createSignal<string | null>(null);
     const [busy, setBusy] = createSignal(false);
     const [opponentTrackId, setOpponentTrackId] = createSignal<string | null>(null);
+    const [opponentScreenTrackId, setOpponentScreenTrackId] = createSignal<string | null>(null);
+    const [voiceSession, setVoiceSession] = createSignal<VoiceSessionSnapshot>({
+      ...EMPTY_VOICE_SESSION_SNAPSHOT,
+      participants: [],
+    });
 
     let syncInFlight = false;
     let suspended = false;
     let pollTimer: ReturnType<typeof setInterval> | undefined;
     let stopVideoSub: (() => void) | undefined;
+    let stopVoiceSub: (() => void) | undefined;
 
     const authedNet = ctx.auth!;
 
@@ -169,10 +185,11 @@ export default defineApp({
     const shareLastMove = async (gestureToken: string) => {
       if (!ctx.caps.chat.canPostCard()) return;
       const st = game();
+      const speaker = authedNet.hostSession()?.user.displayName ?? ctx.user.displayName;
       await ctx.caps.chat.postCard(
         {
           title: `Chess Match (#${st.seq})`,
-          subtitle: `Turn: ${st.turn} · ${ctx.user.displayName} (${st.yourColor})`,
+          subtitle: `Turn: ${st.turn} · ${speaker} (${st.yourColor})`,
           body: st.lastMove ? `Last move: ${st.lastMove}` : "Game started",
         },
         { gestureToken }
@@ -182,10 +199,21 @@ export default defineApp({
     ctx.onMount(() => {
       if (ctx.caps.media.isRemoteVideoEnabled()) {
         stopVideoSub = ctx.caps.media.subscribeRemoteVideoTracks((snap) => {
-          const track = snap.callActive
-            ? snap.tracks.find((t) => t.enabled && !t.muted)
+          const camTrack = snap.callActive
+            ? snap.tracks.find((t) => t.source !== "screen" && t.enabled && !t.muted)
             : undefined;
-          setOpponentTrackId(track ? track.trackId : null);
+          const screenTrack = snap.callActive
+            ? snap.tracks.find((t) => t.source === "screen" && t.enabled && !t.muted)
+            : undefined;
+          batch(() => {
+            setOpponentTrackId(camTrack ? camTrack.trackId : null);
+            setOpponentScreenTrackId(screenTrack ? screenTrack.trackId : null);
+          });
+        });
+      }
+      if (ctx.caps.media.isVoiceRoomEnabled()) {
+        stopVoiceSub = ctx.caps.media.subscribeVoiceSession((snap) => {
+          setVoiceSession(snap);
         });
       }
       startPoll();
@@ -210,6 +238,8 @@ export default defineApp({
       stopPoll();
       stopVideoSub?.();
       stopVideoSub = undefined;
+      stopVoiceSub?.();
+      stopVoiceSub = undefined;
     });
 
     const rankRows = createMemo(() =>
@@ -234,7 +264,26 @@ export default defineApp({
       const st = game();
       const sel = selectedSq();
       const trackId = opponentTrackId();
+      const screenTrackId = opponentScreenTrackId();
+      const voice = voiceSession();
+      const voiceEnabled = ctx.caps.media.isVoiceRoomEnabled();
       const rows = rankRows();
+      const authUser = authedNet.hostSession()?.user;
+      const authStatus = authedNet.status();
+      const authError = authedNet.error();
+      const authText = authUser
+        ? `Signed in: ${authUser.displayName}${authUser.username ? ` (@${authUser.username})` : ""}`
+        : authStatus === "authenticating"
+          ? "Signing in with Mezon session..."
+          : authError
+            ? `Auth error: ${authError}`
+            : "Connecting...";
+      const voiceStatusText =
+        voice.state === "connected"
+          ? `Voice: Connected (${Math.max(1, voice.participants.length)} in room)`
+          : voice.state === "connecting"
+            ? "Voice: Connecting..."
+            : "Voice: Private room idle";
       const turnText =
         st.seq === 0
           ? st.status
@@ -244,8 +293,89 @@ export default defineApp({
         <column gap="sm" padding="md" surface="card" radius="lg" width="fill">
           <row justify="space-between" align="center" width="fill">
             <text key="chess_title" value="Mezon Chess" variant="title" tone="primary" />
-            <text key="chess_turn" value={turnText} variant="caption" tone="secondary" />
+            <text key="chess_auth" value={authText} variant="caption" tone="secondary" />
           </row>
+          <text key="chess_turn" value={turnText} variant="caption" tone="secondary" />
+
+          <Show when={voiceEnabled}>
+            <column key="voice_panel" gap="xs" surface="subtle" padding="xs" radius="md" width="fill">
+              <row justify="space-between" align="center" width="fill">
+                <text key="voice_status" value={voiceStatusText} variant="caption" tone="secondary" />
+                <Show
+                  when={voice.state === "connected"}
+                  fallback={
+                    <button
+                      key="btn_voice_join"
+                      label={voice.state === "connecting" ? "Joining Voice..." : "Join Voice"}
+                      variant="primary"
+                      onPress={(ev) =>
+                        void ctx.caps.media
+                          .joinVoiceRoom(
+                            { roomKey: st.voiceRoomKey || ctx.channel.scopedId, audio: true, video: false },
+                            { gestureToken: ev.gestureToken }
+                          )
+                          .then((snap) => setVoiceSession(snap))
+                          .catch(() => undefined)
+                      }
+                    />
+                  }
+                >
+                  <row gap="xs">
+                    <button
+                      key="btn_voice_mic"
+                      label={voice.localMicEnabled ? "Mic: On" : "Mic: Off"}
+                      variant="secondary"
+                      onPress={(ev) =>
+                        void ctx.caps.media
+                          .setMicrophoneEnabled(!voice.localMicEnabled, {
+                            gestureToken: ev.gestureToken,
+                          })
+                          .then((snap) => setVoiceSession(snap))
+                          .catch(() => undefined)
+                      }
+                    />
+                    <button
+                      key="btn_voice_cam"
+                      label={voice.localCameraEnabled ? "Cam: On" : "Cam: Off"}
+                      variant="secondary"
+                      onPress={(ev) =>
+                        void ctx.caps.media
+                          .setCameraEnabled(!voice.localCameraEnabled, {
+                            gestureToken: ev.gestureToken,
+                          })
+                          .then((snap) => setVoiceSession(snap))
+                          .catch(() => undefined)
+                      }
+                    />
+                    <button
+                      key="btn_voice_screen"
+                      label={voice.localScreenEnabled ? "Stop Screen" : "Share Screen"}
+                      variant="secondary"
+                      onPress={(ev) =>
+                        void ctx.caps.media
+                          .setScreenShareEnabled(!voice.localScreenEnabled, {
+                            gestureToken: ev.gestureToken,
+                          })
+                          .then((snap) => setVoiceSession(snap))
+                          .catch(() => undefined)
+                      }
+                    />
+                    <button
+                      key="btn_voice_leave"
+                      label="Leave Voice"
+                      variant="danger"
+                      onPress={() =>
+                        void ctx.caps.media
+                          .leaveVoiceRoom()
+                          .then((snap) => setVoiceSession(snap))
+                          .catch(() => undefined)
+                      }
+                    />
+                  </row>
+                </Show>
+              </row>
+            </column>
+          </Show>
 
           <Show when={trackId}>
             {(tid) => (
@@ -256,6 +386,19 @@ export default defineApp({
                 mirror={false}
                 quality="medium"
                 height={140}
+              />
+            )}
+          </Show>
+
+          <Show when={screenTrackId}>
+            {(tid) => (
+              <videoTile
+                key="opponent_screen"
+                trackId={tid}
+                fit="contain"
+                mirror={false}
+                quality="high"
+                height={180}
               />
             )}
           </Show>

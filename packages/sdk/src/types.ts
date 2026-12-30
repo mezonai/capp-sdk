@@ -1,4 +1,9 @@
-import type { HostSessionAssertion } from "@mezon/capp-wire";
+import type {
+  HostSessionAssertion,
+  VoiceRoomJoinOptions,
+  VoiceRoomParticipant,
+  VoiceSessionSnapshot,
+} from "@mezon/capp-wire";
 
 export type HostPlatform = "web" | "desktop" | "android" | "ios";
 export type ViewportClass = "compact" | "regular";
@@ -155,6 +160,26 @@ export interface MediaCapability {
   isRemoteVideoEnabled(): boolean;
   getRemoteVideoTracks(): Promise<RemoteVideoTracksSnapshot>;
   subscribeRemoteVideoTracks(onUpdate: (snapshot: RemoteVideoTracksSnapshot) => void): () => void;
+  isVoiceRoomEnabled(): boolean;
+  joinVoiceRoom(
+    options: VoiceRoomJoinOptions,
+    opts: { gestureToken: string }
+  ): Promise<VoiceSessionSnapshot>;
+  leaveVoiceRoom(): Promise<VoiceSessionSnapshot>;
+  setMicrophoneEnabled(
+    enabled: boolean,
+    opts?: { gestureToken?: string }
+  ): Promise<VoiceSessionSnapshot>;
+  setCameraEnabled(
+    enabled: boolean,
+    opts?: { gestureToken?: string }
+  ): Promise<VoiceSessionSnapshot>;
+  setScreenShareEnabled(
+    enabled: boolean,
+    opts?: { gestureToken?: string }
+  ): Promise<VoiceSessionSnapshot>;
+  getVoiceSession(): Promise<VoiceSessionSnapshot>;
+  subscribeVoiceSession(onUpdate: (snapshot: VoiceSessionSnapshot) => void): () => void;
 }
 
 export type PaymentProvider = "apple_iap" | "google_play_billing" | "mezon_web_checkout";

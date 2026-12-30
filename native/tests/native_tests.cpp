@@ -1056,6 +1056,93 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     mza_host_destroy(h2);
 }
 
+void test_ffi_private_voice_room_and_media_controls() {
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.voiceffi";
+    m.capabilities.sfu_voice_room = true;
+    const char* js = R"JS(
+globalThis.__voiceEvents = [];
+function sendMediaCall(reqId, methodId, payloadObj, withGesture) {
+  const payload = JSON.stringify(payloadObj);
+  const enc = new TextEncoder().encode(payload);
+  const buf = new Uint8Array(25 + enc.length);
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(0, 0x4d5a4d53, true);
+  buf[4] = 0x20;
+  dv.setUint32(5, reqId, true);
+  dv.setUint16(9, 5, true); // CapId.MEDIA
+  dv.setUint16(11, methodId, true);
+  if (withGesture) {
+    dv.setUint32(13, 1, true);
+    dv.setUint32(17, 0, true);
+  }
+  dv.setUint32(21, enc.length, true);
+  buf.set(enc, 25);
+  ctx.bridge.sendCapCall(buf);
+}
+let ctx = null;
+globalThis.__MEZON_MOUNT__ = (c) => ({
+  runtime: {
+    triggerMount() {
+      ctx = c;
+      sendMediaCall(10, 10, {}, false); // subscribeVoiceSession
+      sendMediaCall(11, 5, { roomKey: 'match-99', audio: true, video: false }, false); // missing gesture
+      sendMediaCall(12, 5, { roomKey: '../bad', audio: true, video: false }, true); // invalid roomKey
+      sendMediaCall(13, 5, { roomKey: 'match-99', audio: true, video: false }, true); // valid join
+    },
+    receiveHostMessage(u8) {
+      if (u8[4] === 0x21 || u8[4] === 0x22) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const type = u8[4];
+        const rid = dv.getUint32(5, true);
+        const stOrSeq = dv.getUint16(9, true);
+        const payload = new TextDecoder().decode(type === 0x21 ? u8.slice(15, 15 + dv.getUint32(11, true)) : u8.slice(14, 14 + dv.getUint32(10, true)));
+        globalThis.__voiceEvents.push(type + ':' + rid + ':' + stOrSeq + ':' + payload);
+      }
+    },
+    flushNow() {}
+  }
+});
+)JS";
+    auto mza = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js), false}});
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(h != nullptr);
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "inst-voice", "42", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+
+    char* pending_raw = mza_host_take_pending_media_commands_json(h);
+    REQUIRE(pending_raw != nullptr);
+    JsonValue pending = parse_json(pending_raw);
+    mza_host_string_free(pending_raw);
+    REQUIRE(pending.as_array().size() == 1);
+    REQUIRE(pending.as_array()[0].get("reqId")->as_u64() == 13);
+    REQUIRE(pending.as_array()[0].get("methodId")->as_u64() == 5);
+    REQUIRE(pending.as_array()[0].get("roomKey")->as_string() == "match-99");
+
+    const char* snap_ok = R"({"state":"connected","roomKey":"match-99","localMicEnabled":true,"localCameraEnabled":true,"localScreenEnabled":false,"participants":[{"participantScopedId":"p2","displayName":"Bob","micEnabled":true,"cameraEnabled":false,"screenEnabled":false}]})";
+    REQUIRE(mza_host_resolve_media_response(h, 13, cap_status::OK, snap_ok) == 0);
+
+    const char* pushed = R"({"state":"connected","roomKey":"match-99","localMicEnabled":true,"localCameraEnabled":true,"localScreenEnabled":true,"participants":[]})";
+    REQUIRE(mza_host_set_voice_session_json(h, pushed) == 0);
+    mza_host_destroy(h);
+
+    // Direct CappHost check on __voiceEvents: req 11=GESTURE_REQUIRED(2), req 12=INVALID_ARGS(6), req 13=OK + stream chunks
+    HostLaunchConfig cfg{};
+    cfg.instance_id = "voice-direct";
+    cfg.user_id = "42";
+    cfg.display_name = "Alice";
+    cfg.channel_id = "c1";
+    cfg.viewport_width = 400.0f;
+    cfg.viewport_height = 600.0f;
+    auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
+    host->resolve_media_response(13, cap_status::OK, snap_ok);
+    host->sandbox->eval_script(
+        "const joined = globalThis.__voiceEvents;"
+        "if (!joined.some(e => e.startsWith('33:11:2:'))) throw new Error('expected GESTURE_REQUIRED on req 11: ' + JSON.stringify(joined));"
+        "if (!joined.some(e => e.startsWith('33:12:6:'))) throw new Error('expected INVALID_ARGS on req 12');"
+        "if (!joined.some(e => e.startsWith('33:13:0:'))) throw new Error('expected OK on req 13');",
+        "check_voice.js");
+}
+
 }  // namespace
 
 int main() {
@@ -1082,6 +1169,7 @@ int main() {
         {"ffi_host_driven_timers_timeout_and_interval", test_ffi_host_driven_timers_timeout_and_interval},
         {"ffi_security_hardening_and_state_version", test_ffi_security_hardening_and_state_version},
         {"ffi_host_session_auth_and_async_refresh", test_ffi_host_session_auth_and_async_refresh},
+        {"ffi_private_voice_room_and_media_controls", test_ffi_private_voice_room_and_media_controls},
     };
 
     int passed = 0;

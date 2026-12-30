@@ -195,6 +195,7 @@ CappManifest manifest_from_json(const JsonValue& v) {
     if (const auto* b = caps->get("chat_card_post")) m.capabilities.chat_card_post = b->as_bool();
     if (const auto* b = caps->get("sfu_audio_meter")) m.capabilities.sfu_audio_meter = b->as_bool();
     if (const auto* b = caps->get("sfu_remote_video")) m.capabilities.sfu_remote_video = b->as_bool();
+    if (const auto* b = caps->get("sfu_voice_room")) m.capabilities.sfu_voice_room = b->as_bool();
     if (const auto* b = caps->get("payments")) m.capabilities.payments = b->as_bool();
 
     if (const auto* assets = v.get("assets"); assets && !assets->is_null()) {
@@ -263,6 +264,7 @@ JsonValue manifest_to_json(const CappManifest& m) {
     caps.set("chat_card_post", JsonValue(m.capabilities.chat_card_post));
     caps.set("sfu_audio_meter", JsonValue(m.capabilities.sfu_audio_meter));
     caps.set("sfu_remote_video", JsonValue(m.capabilities.sfu_remote_video));
+    caps.set("sfu_voice_room", JsonValue(m.capabilities.sfu_voice_room));
     caps.set("payments", JsonValue(m.capabilities.payments));
     obj.set("capabilities", std::move(caps));
 

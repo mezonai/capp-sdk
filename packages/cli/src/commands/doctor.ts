@@ -131,11 +131,11 @@ export function runDoctor(projectDir: string): DoctorReport {
   }
 
   if (manifest) {
-    if (usesVideoTile && !manifest.capabilities.sfu_remote_video) {
+    if (usesVideoTile && !manifest.capabilities.sfu_remote_video && !manifest.capabilities.sfu_voice_room) {
       findings.push({
         severity: "error",
         code: "MISSING_SFU_REMOTE_VIDEO_CAP",
-        message: "<videoTile> requires capabilities.sfu_remote_video: true in mezon.app.json",
+        message: "<videoTile> requires capabilities.sfu_remote_video or capabilities.sfu_voice_room: true in mezon.app.json",
         file: "mezon.app.json",
       });
     }

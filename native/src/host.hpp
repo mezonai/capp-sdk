@@ -68,9 +68,19 @@ struct PendingAuthRequest {
     bool force_refresh = false;
 };
 
+struct PendingMediaCommand {
+    uint32_t req_id = 0;
+    uint16_t method_id = 0;
+    std::string room_key;
+    bool audio = true;
+    bool video = false;
+    bool enabled = false;
+};
+
 JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b);
 JsonValue pending_net_request_to_json(const PendingNetRequest& r);
 JsonValue pending_auth_request_to_json(const PendingAuthRequest& r);
+JsonValue pending_media_command_to_json(const PendingMediaCommand& c);
 
 class CappHost {
 public:
@@ -127,6 +137,10 @@ public:
     std::vector<PendingAuthRequest> take_pending_auth_requests();
     JsonValue take_pending_auth_requests_json();
     void resolve_auth_response(uint32_t req_id, uint16_t status, const std::string& response_utf8);
+    std::vector<PendingMediaCommand> take_pending_media_commands();
+    JsonValue take_pending_media_commands_json();
+    void resolve_media_response(uint32_t req_id, uint16_t status, const std::string& snapshot_json);
+    void set_voice_session_json(const std::string& snapshot_json);
     int32_t tick_timers(uint64_t elapsed_ms);
     int64_t next_timer_delay_ms() const;
     uint64_t state_version() const { return state_version_; }
@@ -154,7 +168,9 @@ private:
           auth(std::move(auth_in)),
           net(std::move(net_in)),
           chat(manifest.capabilities.chat_card_post),
-          media(manifest.capabilities.sfu_audio_meter, manifest.capabilities.sfu_remote_video),
+          media(manifest.capabilities.sfu_audio_meter,
+                manifest.capabilities.sfu_remote_video,
+                manifest.capabilities.sfu_voice_room),
           payments(manifest.capabilities.payments, HostPlatformKind::Desktop),
           wasm_engine(std::move(wasm_in)),
           auth_public_key_hex(std::move(auth_pub_in)),
@@ -174,6 +190,11 @@ private:
     std::unordered_set<uint32_t> in_flight_net_reqs_;
     std::vector<PendingAuthRequest> pending_auth_requests_;
     std::unordered_map<uint32_t, uint16_t> in_flight_auth_reqs_;
+    std::vector<PendingMediaCommand> pending_media_commands_;
+    std::unordered_set<uint32_t> in_flight_media_reqs_;
+    std::unordered_map<uint32_t, uint32_t> voice_session_subscriptions_;
+    std::string voice_session_json_ =
+        R"({"state":"disconnected","roomKey":null,"localMicEnabled":false,"localCameraEnabled":false,"localScreenEnabled":false,"participants":[]})";
     std::vector<uint8_t> mza_bytes_;
     uint32_t event_seq_ = 1;
     uint64_t state_version_ = 0;

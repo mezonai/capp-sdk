@@ -245,4 +245,28 @@ test("validateManifest normalizes sfu_remote_video and enforces TIER_CEILINGS.ma
 
   assert.equal(TIER_CEILINGS.standard.maxVideoTiles, 4);
   assert.equal(TIER_CEILINGS.elevated.maxVideoTiles, 9);
+
+  const voiceRoomOmitted = validateManifest(sampleManifest());
+  assert.equal(voiceRoomOmitted.capabilities.sfu_voice_room, false);
+  const voiceRoomEnabled = validateManifest(
+    sampleManifest({
+      capabilities: {
+        ...sampleManifest().capabilities,
+        sfu_voice_room: true,
+      },
+    })
+  );
+  assert.equal(voiceRoomEnabled.capabilities.sfu_voice_room, true);
+  assert.throws(
+    () =>
+      validateManifest(
+        sampleManifest({
+          capabilities: {
+            ...sampleManifest().capabilities,
+            sfu_voice_room: 1 as never,
+          },
+        })
+      ),
+    ManifestValidationError
+  );
 });

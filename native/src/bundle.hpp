@@ -35,6 +35,7 @@ struct ManifestCapabilities {
     bool chat_card_post = false;
     bool sfu_audio_meter = false;
     bool sfu_remote_video = false;
+    bool sfu_voice_room = false;
     bool payments = false;
 };
 

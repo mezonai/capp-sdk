@@ -2,7 +2,9 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "rootDir": ".",
-    "outDir": "./dist"
+    "outDir": "./dist",
+    "jsx": "react-jsx",
+    "jsxImportSource": "@mezon/capp-sdk"
   },
   "references": [
     { "path": "../../packages/wire" },
@@ -11,5 +13,5 @@
     { "path": "../../packages/host-web" },
     { "path": "../../packages/cli" }
   ],
-  "include": ["src/**/*.ts", "src/**/*.tsx", "test/**/*.ts"]
+  "include": ["src/**/*.ts", "src/**/*.tsx", "server/**/*.ts", "test/**/*.ts"]
 }

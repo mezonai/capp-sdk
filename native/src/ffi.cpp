@@ -484,6 +484,60 @@ int32_t mza_host_resolve_auth_response(
     }
 }
 
+char* mza_host_take_pending_media_commands_json(MzaHostHandle* handle) {
+    if (!handle || !handle->host) return nullptr;
+    try {
+        return alloc_c_string(handle->host->take_pending_media_commands_json().dump(false));
+    } catch (...) {
+        return alloc_c_string("[]");
+    }
+}
+
+int32_t mza_host_resolve_media_response(
+    MzaHostHandle* handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char* snapshot_json) {
+    if (!handle) return -1;
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = snapshot_json ? snapshot_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid snapshot_json UTF-8";
+        try {
+            handle->host->resolve_media_response(
+                req_id,
+                mezon::capp::cap_status::HOST_ERROR,
+                "Invalid snapshot UTF-8");
+        } catch (...) {
+        }
+        return -1;
+    }
+    try {
+        handle->host->resolve_media_response(req_id, cap_status, raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+int32_t mza_host_set_voice_session_json(MzaHostHandle* handle, const char* snapshot_json) {
+    if (!handle) return -1;
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = snapshot_json ? snapshot_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid snapshot_json UTF-8";
+        return -1;
+    }
+    try {
+        handle->host->set_voice_session_json(raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
 int32_t mza_host_tick_timers(MzaHostHandle* handle, uint64_t elapsed_ms) {
     if (!handle) return -1;
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }

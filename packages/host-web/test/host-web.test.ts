@@ -35,6 +35,7 @@ import {
   isBlockedIpAddress,
   verifyJwtEd25519,
 } from "../src/index.js";
+import { BrowserCappHost } from "../src/browser.js";
 
 function makeManifest(): CappManifest {
   return {
@@ -810,4 +811,156 @@ test("CapabilityBroker CapId.AUTH method 2 returns signed HostSessionAssertion a
   );
   const deniedMsg = decodeControlMessage(deniedRes!);
   assert.ok(deniedMsg.type === ControlMsgType.CAP_RESULT && deniedMsg.status === CapStatus.PERMISSION_DENIED);
+});
+
+test("CapabilityBroker and BrowserCappHost enforce sfu_voice_room join, gesture gating, roomKey validation, and streaming", async () => {
+  const deniedBroker = new CapabilityBroker({
+    manifest: makeManifest(),
+    userId: "u1",
+    channelId: "c1",
+    authPrivateKeyHex: "",
+    authPublicKeyHex: "",
+  });
+  const deniedJoin = decodeControlMessage(
+    (await deniedBroker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 40,
+        capId: CapId.MEDIA,
+        methodId: 5,
+        userGestureToken: deniedBroker.gestures.mint(),
+        payload: JSON.stringify({ roomKey: "match-1" }),
+      })
+    ))!
+  );
+  assert.ok(deniedJoin.type === ControlMsgType.CAP_RESULT && deniedJoin.status === CapStatus.PERMISSION_DENIED);
+
+  const voiceManifest: CappManifest = {
+    ...makeManifest(),
+    capabilities: { ...makeManifest().capabilities, sfu_voice_room: true },
+  };
+  const broker = new CapabilityBroker({
+    manifest: voiceManifest,
+    userId: "u1",
+    channelId: "c1",
+    authPrivateKeyHex: "",
+    authPublicKeyHex: "",
+  });
+
+  // Join without gesture -> GESTURE_REQUIRED
+  const noGestureJoin = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 41,
+        capId: CapId.MEDIA,
+        methodId: 5,
+        userGestureToken: 0n,
+        payload: JSON.stringify({ roomKey: "match-1" }),
+      })
+    ))!
+  );
+  assert.ok(noGestureJoin.type === ControlMsgType.CAP_RESULT && noGestureJoin.status === CapStatus.GESTURE_REQUIRED);
+
+  // Invalid roomKey with .. -> INVALID_ARGS
+  const badKeyJoin = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 42,
+        capId: CapId.MEDIA,
+        methodId: 5,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({ roomKey: "../escape" }),
+      })
+    ))!
+  );
+  assert.ok(badKeyJoin.type === ControlMsgType.CAP_RESULT && badKeyJoin.status === CapStatus.INVALID_ARGS);
+
+  // Subscribe + Join + Camera + Screen + Leave
+  const subRes = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 43,
+        capId: CapId.MEDIA,
+        methodId: 10,
+        userGestureToken: 0n,
+        payload: "{}",
+      })
+    ))!
+  );
+  assert.ok(subRes.type === ControlMsgType.CAP_RESULT && subRes.status === CapStatus.OK);
+
+  const okJoin = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 44,
+        capId: CapId.MEDIA,
+        methodId: 5,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({ roomKey: "chess:room-1", audio: true, video: false }),
+      })
+    ))!
+  );
+  assert.ok(okJoin.type === ControlMsgType.CAP_RESULT && okJoin.status === CapStatus.OK);
+  assert.equal(JSON.parse(okJoin.payload).state, "connected");
+  assert.equal(JSON.parse(okJoin.payload).roomKey, "chess:room-1");
+
+  const okScreen = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 45,
+        capId: CapId.MEDIA,
+        methodId: 9,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({ enabled: true }),
+      })
+    ))!
+  );
+  assert.ok(okScreen.type === ControlMsgType.CAP_RESULT && okScreen.status === CapStatus.OK);
+  assert.equal(JSON.parse(okScreen.payload).localScreenEnabled, true);
+
+  const pushed = broker.setVoiceSession({
+    state: "connected",
+    roomKey: "chess:room-1",
+    localMicEnabled: true,
+    localCameraEnabled: true,
+    localScreenEnabled: true,
+    participants: [{ participantScopedId: "p2", displayName: "Bob", micEnabled: true, cameraEnabled: true, screenEnabled: false }],
+  });
+  assert.equal(pushed.length, 1);
+
+  const okLeave = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 46,
+        capId: CapId.MEDIA,
+        methodId: 6,
+        userGestureToken: 0n,
+        payload: "{}",
+      })
+    ))!
+  );
+  assert.ok(okLeave.type === ControlMsgType.CAP_RESULT && okLeave.status === CapStatus.OK);
+  assert.equal(JSON.parse(okLeave.payload).state, "disconnected");
+
+  // BrowserCappHost allows VIDEO_TILE when only sfu_voice_room is enabled
+  const out: Uint8Array[] = [];
+  const bh = new BrowserCappHost(new Window().document.createElement("div") as unknown as HTMLElement, voiceManifest, (b) => out.push(b));
+  assert.equal(bh.renderer.getHostTree().limits.maxVideoTiles, STANDARD_LIMITS.maxVideoTiles);
+  await bh.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 47,
+      capId: CapId.MEDIA,
+      methodId: 10,
+      userGestureToken: 0n,
+      payload: "{}",
+    })
+  );
+  assert.equal(out.length, 2);
 });

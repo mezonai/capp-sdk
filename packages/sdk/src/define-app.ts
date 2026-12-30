@@ -1,4 +1,8 @@
-import { CapId } from "@mezon/capp-wire";
+import {
+  CapId,
+  type VoiceRoomJoinOptions,
+  type VoiceSessionSnapshot,
+} from "@mezon/capp-wire";
 import { CappRuntime, type HostBridge, type HostSnapshot } from "@mezon/capp-runtime";
 import { createAutoSessionClient, type HostSessionAssertion } from "./host-auth.js";
 import { RetainedReconciler } from "./reconciler.js";
@@ -154,7 +158,7 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
       },
       pickMedia: (options, opts) =>
         runtime.callCapability<MediaPickResult>(CapId.MEDIA, 2, options, opts.gestureToken),
-      isRemoteVideoEnabled: () => features.has("sfu_remote_video"),
+      isRemoteVideoEnabled: () => features.has("sfu_remote_video") || features.has("sfu_voice_room"),
       getRemoteVideoTracks: () =>
         runtime.callCapability<RemoteVideoTracksSnapshot>(CapId.MEDIA, 3, {}),
       subscribeRemoteVideoTracks: (onUpdate) => {
@@ -167,6 +171,51 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
         });
         return () => sub.cancel();
       },
+      isVoiceRoomEnabled: () => features.has("sfu_voice_room"),
+      joinVoiceRoom: (options: VoiceRoomJoinOptions, opts: { gestureToken: string }) =>
+        runtime.callCapability<VoiceSessionSnapshot>(
+          CapId.MEDIA,
+          5,
+          {
+            roomKey: options.roomKey,
+            audio: options.audio ?? true,
+            video: options.video ?? false,
+          },
+          opts.gestureToken
+        ),
+      leaveVoiceRoom: () => runtime.callCapability<VoiceSessionSnapshot>(CapId.MEDIA, 6, {}),
+      setMicrophoneEnabled: (enabled: boolean, opts?: { gestureToken?: string }) =>
+        runtime.callCapability<VoiceSessionSnapshot>(
+          CapId.MEDIA,
+          7,
+          { enabled: Boolean(enabled) },
+          enabled ? opts?.gestureToken : undefined
+        ),
+      setCameraEnabled: (enabled: boolean, opts?: { gestureToken?: string }) =>
+        runtime.callCapability<VoiceSessionSnapshot>(
+          CapId.MEDIA,
+          8,
+          { enabled: Boolean(enabled) },
+          enabled ? opts?.gestureToken : undefined
+        ),
+      setScreenShareEnabled: (enabled: boolean, opts?: { gestureToken?: string }) =>
+        runtime.callCapability<VoiceSessionSnapshot>(
+          CapId.MEDIA,
+          9,
+          { enabled: Boolean(enabled) },
+          enabled ? opts?.gestureToken : undefined
+        ),
+      subscribeVoiceSession: (onUpdate) => {
+        const sub = runtime.subscribeStream(CapId.MEDIA, 10, {}, (chunk) => {
+          try {
+            onUpdate(JSON.parse(chunk) as VoiceSessionSnapshot);
+          } catch {
+            // Ignore malformed voice session snapshot
+          }
+        });
+        return () => sub.cancel();
+      },
+      getVoiceSession: () => runtime.callCapability<VoiceSessionSnapshot>(CapId.MEDIA, 11, {}),
     },
     payments: {
       isAvailable: () => features.has("payments"),

@@ -216,7 +216,7 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
 
     WireLimits limits = (manifest.requested_tier == ResourceTier::Elevated)
         ? ELEVATED_LIMITS : STANDARD_LIMITS;
-    if (!manifest.capabilities.sfu_remote_video) {
+    if (!manifest.capabilities.sfu_remote_video && !manifest.capabilities.sfu_voice_room) {
         limits.max_video_tiles = 0;
     }
     CappViewModel view_model(limits, cfg.viewport_width, cfg.viewport_height);
@@ -229,7 +229,10 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
     std::vector<std::string> supported_features{"surface2d"};
     if (wasm_engine.has_value()) supported_features.emplace_back("wasm_compute");
     if (manifest.capabilities.sfu_audio_meter) supported_features.emplace_back("sfu_audio_meter");
-    if (manifest.capabilities.sfu_remote_video) supported_features.emplace_back("sfu_remote_video");
+    if (manifest.capabilities.sfu_remote_video || manifest.capabilities.sfu_voice_room) {
+        supported_features.emplace_back("sfu_remote_video");
+    }
+    if (manifest.capabilities.sfu_voice_room) supported_features.emplace_back("sfu_voice_room");
     if (manifest.capabilities.payments) supported_features.emplace_back("payments");
 
     sandbox->mount_app_with_features(
@@ -296,6 +299,7 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
 
     if (decoded.kind == ControlMessage::Kind::CapCancel) {
         remote_video_subscriptions_.erase(decoded.req_id);
+        voice_session_subscriptions_.erase(decoded.req_id);
         in_flight_net_reqs_.erase(decoded.req_id);
         pending_net_requests_.erase(
             std::remove_if(pending_net_requests_.begin(), pending_net_requests_.end(),
@@ -306,6 +310,11 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             std::remove_if(pending_auth_requests_.begin(), pending_auth_requests_.end(),
                            [&](const PendingAuthRequest& r) { return r.req_id == decoded.req_id; }),
             pending_auth_requests_.end());
+        in_flight_media_reqs_.erase(decoded.req_id);
+        pending_media_commands_.erase(
+            std::remove_if(pending_media_commands_.begin(), pending_media_commands_.end(),
+                           [&](const PendingMediaCommand& c) { return c.req_id == decoded.req_id; }),
+            pending_media_commands_.end());
         return {};
     }
     if (decoded.kind != ControlMessage::Kind::CapCall) {
@@ -635,6 +644,82 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                     resp.set("snapshot", std::move(snap_json));
                     status = cap_status::OK;
                     body = resp.dump(false);
+                } catch (const std::exception& e) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json(e.what());
+                }
+            } else if (mid >= 5 && mid <= 11) {
+                try {
+                    media.check_voice_room();
+                    if (mid == 11) {
+                        status = cap_status::OK;
+                        body = voice_session_json_;
+                    } else if (mid == 10) {
+                        voice_session_subscriptions_[req_id] = 2;
+                        follow_up_chunk = encode_control_message(
+                            ControlMessage::cap_stream_chunk(req_id, 1, false, voice_session_json_));
+                        JsonValue resp = JsonValue::object();
+                        resp.set("subscribed", JsonValue(true));
+                        resp.set("snapshot", parse_json(voice_session_json_));
+                        status = cap_status::OK;
+                        body = resp.dump(false);
+                    } else {
+                        PendingMediaCommand cmd;
+                        cmd.req_id = req_id;
+                        cmd.method_id = mid;
+                        if (mid == 5) {
+                            media.check_voice_room_gesture(gesture_tok);
+                            const auto* rk = args.get("roomKey");
+                            std::string raw_key = (rk && rk->is_string()) ? rk->as_string() : "";
+                            size_t first = raw_key.find_first_not_of(" \t\r\n");
+                            size_t last = raw_key.find_last_not_of(" \t\r\n");
+                            std::string trimmed = (first == std::string::npos)
+                                ? std::string()
+                                : raw_key.substr(first, last - first + 1);
+                            bool valid_key = !trimmed.empty() && trimmed.size() <= 64 &&
+                                             trimmed.find("..") == std::string::npos;
+                            for (unsigned char c : trimmed) {
+                                if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                                      (c >= '0' && c <= '9') || c == '.' || c == '_' || c == ':' || c == '-')) {
+                                    valid_key = false;
+                                    break;
+                                }
+                            }
+                            if (!valid_key) {
+                                status = cap_status::INVALID_ARGS;
+                                body = err_json("Invalid roomKey");
+                                break;
+                            }
+                            cmd.room_key = std::move(trimmed);
+                            const auto* av = args.get("audio");
+                            cmd.audio = av ? av->as_bool(true) : true;
+                            const auto* vv = args.get("video");
+                            cmd.video = vv ? vv->as_bool(false) : false;
+                        } else if (mid == 7 || mid == 8 || mid == 9) {
+                            const auto* ev = args.get("enabled");
+                            if (!ev || !ev->is_bool()) {
+                                status = cap_status::INVALID_ARGS;
+                                body = err_json("enabled boolean required");
+                                break;
+                            }
+                            cmd.enabled = ev->as_bool();
+                            if (cmd.enabled) {
+                                media.check_voice_room_gesture(gesture_tok);
+                            }
+                        }
+                        if (in_flight_media_reqs_.size() >= 16) {
+                            status = cap_status::RATE_LIMITED;
+                            body = err_json("Too many concurrent voice room requests");
+                            break;
+                        }
+                        in_flight_media_reqs_.insert(req_id);
+                        pending_media_commands_.push_back(std::move(cmd));
+                        return {};
+                    }
+                } catch (const PolicyError& e) {
+                    status = (e.kind == PolicyError::Kind::GestureRequired)
+                        ? cap_status::GESTURE_REQUIRED : cap_status::PERMISSION_DENIED;
+                    body = err_json(e.what());
                 } catch (const std::exception& e) {
                     status = cap_status::PERMISSION_DENIED;
                     body = err_json(e.what());
@@ -1016,6 +1101,86 @@ void CappHost::resolve_auth_response(
 
     auto msg = encode_control_message(ControlMessage::cap_result(req_id, status, payload));
     sandbox->receive_host_message(msg);
+    pump_outbound();
+}
+
+JsonValue pending_media_command_to_json(const PendingMediaCommand& c) {
+    JsonValue obj = JsonValue::object();
+    obj.set("reqId", JsonValue(c.req_id));
+    obj.set("methodId", JsonValue(c.method_id));
+    if (!c.room_key.empty()) obj.set("roomKey", JsonValue(c.room_key));
+    obj.set("audio", JsonValue(c.audio));
+    obj.set("video", JsonValue(c.video));
+    obj.set("enabled", JsonValue(c.enabled));
+    return obj;
+}
+
+std::vector<PendingMediaCommand> CappHost::take_pending_media_commands() {
+    std::vector<PendingMediaCommand> out;
+    out.swap(pending_media_commands_);
+    return out;
+}
+
+JsonValue CappHost::take_pending_media_commands_json() {
+    JsonValue arr = JsonValue::array();
+    for (const auto& c : take_pending_media_commands()) {
+        arr.push_back(pending_media_command_to_json(c));
+    }
+    return arr;
+}
+
+void CappHost::set_voice_session_json(const std::string& snapshot_json) {
+    JsonValue parsed = parse_json(snapshot_json);
+    voice_session_json_ = parsed.dump(false);
+    ++state_version_;
+    std::vector<std::vector<uint8_t>> packets;
+    packets.reserve(voice_session_subscriptions_.size());
+    for (auto& kv : voice_session_subscriptions_) {
+        packets.push_back(encode_control_message(
+            ControlMessage::cap_stream_chunk(kv.first, kv.second, false, voice_session_json_)));
+        ++kv.second;
+    }
+    for (const auto& pkt : packets) {
+        sandbox->receive_host_message(pkt);
+    }
+    pump_outbound();
+}
+
+void CappHost::resolve_media_response(
+    uint32_t req_id, uint16_t status, const std::string& snapshot_json) {
+    if (in_flight_media_reqs_.erase(req_id) == 0) {
+        return;
+    }
+    std::string payload = snapshot_json;
+    if (status == cap_status::OK) {
+        try {
+            JsonValue parsed = parse_json(snapshot_json);
+            voice_session_json_ = parsed.dump(false);
+            payload = voice_session_json_;
+            ++state_version_;
+        } catch (...) {
+            status = cap_status::HOST_ERROR;
+            payload = R"({"error":"Invalid voice session snapshot"})";
+        }
+    } else if (payload.empty() || payload.front() != '{') {
+        JsonValue err = JsonValue::object();
+        err.set("error", JsonValue(payload.empty() ? "Voice room error" : payload));
+        payload = err.dump(false);
+    }
+    auto msg = encode_control_message(ControlMessage::cap_result(req_id, status, payload));
+    sandbox->receive_host_message(msg);
+    if (status == cap_status::OK && !voice_session_subscriptions_.empty()) {
+        std::vector<std::vector<uint8_t>> packets;
+        packets.reserve(voice_session_subscriptions_.size());
+        for (auto& kv : voice_session_subscriptions_) {
+            packets.push_back(encode_control_message(
+                ControlMessage::cap_stream_chunk(kv.first, kv.second, false, voice_session_json_)));
+            ++kv.second;
+        }
+        for (const auto& pkt : packets) {
+            sandbox->receive_host_message(pkt);
+        }
+    }
     pump_outbound();
 }
 

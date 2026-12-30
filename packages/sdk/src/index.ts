@@ -19,5 +19,12 @@ export {
   type HostSessionUser,
   type ParsedMezonWebAppData,
 } from "./host-auth.js";
+export {
+  EMPTY_VOICE_SESSION_SNAPSHOT,
+  normalizeVoiceRoomKey,
+  type VoiceRoomJoinOptions,
+  type VoiceRoomParticipant,
+  type VoiceSessionSnapshot,
+} from "@mezon/capp-wire";
 export { Fragment, jsx, jsxs } from "./jsx-runtime.js";
 export type * from "./types.js";

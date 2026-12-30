@@ -409,14 +409,27 @@ void MediaPolicyGuard::check_audio_meter_subscribe() const {
 }
 
 void MediaPolicyGuard::check_remote_video() const {
-    if (!sfu_remote_video_enabled_) {
+    if (!sfu_remote_video_enabled_ && !sfu_voice_room_enabled_) {
         throw PolicyError(PolicyError::Kind::Denied, "sfu_remote_video disabled in manifest");
+    }
+}
+
+void MediaPolicyGuard::check_voice_room() const {
+    if (!sfu_voice_room_enabled_) {
+        throw PolicyError(PolicyError::Kind::Denied, "sfu_voice_room disabled in manifest");
+    }
+}
+
+void MediaPolicyGuard::check_voice_room_gesture(uint64_t gesture_token) const {
+    if (gesture_token == 0) {
+        throw PolicyError(PolicyError::Kind::GestureRequired,
+                          "Private voice room control requires a user gesture token");
     }
 }
 
 bool MediaPolicyGuard::is_track_authorized(
     const RemoteVideoTracksSnapshot& snapshot, std::string_view track_id) const {
-    if (!sfu_remote_video_enabled_ || !snapshot.call_active || track_id.empty()) {
+    if ((!sfu_remote_video_enabled_ && !sfu_voice_room_enabled_) || !snapshot.call_active || track_id.empty()) {
         return false;
     }
     for (const auto& t : snapshot.tracks) {

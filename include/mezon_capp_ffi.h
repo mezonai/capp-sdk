@@ -97,6 +97,17 @@ int32_t mza_host_resolve_auth_response(
     uint16_t cap_status,
     const char *response_utf8
 );
+char *mza_host_take_pending_media_commands_json(MzaHostHandle *handle);
+int32_t mza_host_resolve_media_response(
+    MzaHostHandle *handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char *snapshot_json
+);
+int32_t mza_host_set_voice_session_json(
+    MzaHostHandle *handle,
+    const char *snapshot_json
+);
 int32_t mza_host_tick_timers(MzaHostHandle *handle, uint64_t elapsed_ms);
 int64_t mza_host_next_timer_delay_ms(const MzaHostHandle *handle);
 uint64_t mza_host_state_version(const MzaHostHandle *handle);
