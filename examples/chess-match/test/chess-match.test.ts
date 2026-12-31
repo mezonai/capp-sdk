@@ -341,7 +341,7 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
         instanceId: `chess-${seat}`,
         platform: "web",
         hostVersion: "2.4.0",
-        supportedFeatures: ["surface2d", "sfu_remote_video", "sfu_voice_room"],
+        supportedFeatures: ["surface2d", "chat_card_post", "sfu_remote_video", "sfu_voice_room"],
         user: { scopedId: userId, displayName },
         channel: { scopedId: "chan-chess", type: "channel" },
         bridge: {

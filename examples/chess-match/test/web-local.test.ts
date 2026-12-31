@@ -321,7 +321,7 @@ async function mountPlayer(opts) {
             userId: opts.userId,
             displayName: opts.displayName,
             channelId: "chan-web-local",
-            supportedFeatures: ["surface2d", "sfu_remote_video", "sfu_voice_room"],
+            supportedFeatures: ["surface2d", "chat_card_post", "sfu_remote_video", "sfu_voice_room"],
             entrySource: opts.entrySource,
             isModule: opts.bundle.manifest.entry.toLowerCase().endsWith(".mjs"),
           },

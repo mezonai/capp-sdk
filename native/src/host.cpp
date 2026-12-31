@@ -40,6 +40,38 @@ std::string percent_decode_form(std::string_view raw) {
     return out;
 }
 
+int64_t parse_web_app_data_auth_date(const std::string& web_app_data) {
+    size_t pos = 0;
+    while (pos <= web_app_data.size()) {
+        size_t amp = web_app_data.find('&', pos);
+        std::string_view part = (amp == std::string::npos)
+            ? std::string_view(web_app_data).substr(pos)
+            : std::string_view(web_app_data).substr(pos, amp - pos);
+        size_t eq = part.find('=');
+        std::string key = percent_decode_form(eq == std::string_view::npos ? part : part.substr(0, eq));
+        if (key == "auth_date") {
+            std::string val = percent_decode_form(
+                eq == std::string_view::npos ? std::string_view{} : part.substr(eq + 1));
+            if (!val.empty()) {
+                char* endp = nullptr;
+                long long parsed_sec = std::strtoll(val.c_str(), &endp, 10);
+                if (endp && *endp == '\0' && parsed_sec > 0) {
+                    return static_cast<int64_t>(parsed_sec);
+                }
+            }
+        }
+        if (amp == std::string::npos) break;
+        pos = amp + 1;
+    }
+    return 0;
+}
+
+bool is_safe_deep_link_url(std::string_view url) {
+    if (url.empty() || url.size() > 2048) return false;
+    return url.rfind("https://", 0) == 0 || url.rfind("mezon://", 0) == 0 ||
+           url.rfind("mezon.ai://", 0) == 0;
+}
+
 JsonValue parse_web_app_data_assertion_json(
     const std::string& web_app_data,
     const std::string& fallback_user_id,
@@ -191,7 +223,8 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
     InMemoryKeyring default_keyring;
     KeyringProvider& kr = keyring ? *keyring : default_keyring;
     EncryptedKvStore kv = (cfg.kv_db_path.has_value() && !cfg.kv_db_path->empty() && cfg.kv_dek.has_value())
-        ? EncryptedKvStore::open_file(*cfg.kv_db_path, *cfg.kv_dek, budgets.effective_kv_quota_bytes)
+        ? EncryptedKvStore::open_file(*cfg.kv_db_path, *cfg.kv_dek, budgets.effective_kv_quota_bytes,
+                                      std::string(manifest.id) + '\0' + cfg.user_id)
         : EncryptedKvStore::open_in_memory(kr, manifest.id, cfg.user_id, budgets.effective_kv_quota_bytes);
 
     std::string auth_priv, auth_pub;
@@ -228,6 +261,7 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
 
     std::vector<std::string> supported_features{"surface2d"};
     if (wasm_engine.has_value()) supported_features.emplace_back("wasm_compute");
+    if (manifest.capabilities.chat_card_post) supported_features.emplace_back("chat_card_post");
     if (manifest.capabilities.sfu_audio_meter) supported_features.emplace_back("sfu_audio_meter");
     if (manifest.capabilities.sfu_remote_video || manifest.capabilities.sfu_voice_room) {
         supported_features.emplace_back("sfu_remote_video");
@@ -236,9 +270,11 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
     if (manifest.capabilities.payments) supported_features.emplace_back("payments");
 
     sandbox->mount_app_with_features(
-        cfg.instance_id, cfg.user_id, cfg.display_name, cfg.channel_id, supported_features);
+        cfg.instance_id, cfg.user_id, cfg.display_name, cfg.channel_id,
+        supported_features, host_platform_str(cfg.platform));
 
     std::vector<uint8_t> mza_copy(mza_bytes, mza_bytes + mza_len);
+    uint64_t tmo_ms = budgets.ceilings.tick_timeout_ms;
     auto host = std::unique_ptr<CappHost>(new CappHost(
         std::move(manifest),
         std::move(sandbox),
@@ -251,29 +287,66 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
         cfg.user_id,
         cfg.display_name,
         cfg.initial_web_app_data,
+        cfg.platform,
+        tmo_ms,
         std::move(mza_copy)));
     host->pump_outbound();
     return host;
 }
 
 void CappHost::pump_outbound() {
+    static constexpr size_t kMaxPumpIterations = 256;
+    static constexpr size_t kMaxRetainedCommits = 64;
+    static constexpr size_t kMaxRetainedSurfaceFrames = 64;
+    auto start = std::chrono::steady_clock::now();
+    size_t iterations = 0;
+
     while (true) {
         auto commits = sandbox->drain_commits();
         auto cap_calls = sandbox->drain_cap_calls();
         auto surface_frames = sandbox->drain_surface_frames();
         if (commits.empty() && cap_calls.empty() && surface_frames.empty()) break;
 
+        if (++iterations > kMaxPumpIterations) {
+            throw HostValidationError("Exceeded maximum outbound pump iterations");
+        }
+        auto elapsed_ms = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::steady_clock::now() - start)
+                .count());
+        if (elapsed_ms > tick_timeout_ms_ * 4 && iterations > 4) {
+            throw SandboxError(SandboxError::Kind::Timeout,
+                               "Outbound pump exceeded wall-clock budget",
+                               tick_timeout_ms_);
+        }
+
         for (auto& packet : commits) {
-            view_model.apply_commit_and_layout(packet.data(), packet.size());
+            auto diff = view_model.apply_commit_and_layout(packet.data(), packet.size());
+            for (uint32_t did : diff.destroyed) {
+                surface2d_frames.erase(
+                    std::remove_if(surface2d_frames.begin(), surface2d_frames.end(),
+                                   [did](const Surface2dFrame& f) { return f.node_id == did; }),
+                    surface2d_frames.end());
+            }
             uint32_t seq = view_model.tree.commit_seq();
+            if (applied_commits.size() >= kMaxRetainedCommits) {
+                applied_commits.erase(applied_commits.begin());
+            }
             applied_commits.push_back(std::move(packet));
             auto ack = encode_control_message(ControlMessage::ack_commit(seq, 1, 50));
             sandbox->receive_host_message(ack);
         }
 
         for (const auto& frame_bytes : surface_frames) {
-            surface2d_frames.push_back(
-                decode_surface2d_frame(frame_bytes.data(), frame_bytes.size()));
+            auto frame = decode_surface2d_frame(frame_bytes.data(), frame_bytes.size());
+            const HostNode* node = view_model.tree.get_node(frame.node_id);
+            if (!node || node->kind != node_kind::SURFACE_2D) {
+                throw HostValidationError("Surface2D frame targets invalid node");
+            }
+            if (surface2d_frames.size() >= kMaxRetainedSurfaceFrames) {
+                surface2d_frames.erase(surface2d_frames.begin());
+            }
+            surface2d_frames.push_back(std::move(frame));
         }
 
         if (!commits.empty() || !surface_frames.empty()) {
@@ -315,6 +388,11 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             std::remove_if(pending_media_commands_.begin(), pending_media_commands_.end(),
                            [&](const PendingMediaCommand& c) { return c.req_id == decoded.req_id; }),
             pending_media_commands_.end());
+        in_flight_payment_reqs_.erase(decoded.req_id);
+        pending_payment_requests_.erase(
+            std::remove_if(pending_payment_requests_.begin(), pending_payment_requests_.end(),
+                           [&](const PendingPaymentRequest& p) { return p.req_id == decoded.req_id; }),
+            pending_payment_requests_.end());
         return {};
     }
     if (decoded.kind != ControlMessage::Kind::CapCall) {
@@ -326,17 +404,21 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
     uint16_t mid = decoded.method_id;
     uint64_t gesture_tok = decoded.user_gesture_token;
 
-    JsonValue args = JsonValue::object();
-    try {
-        args = parse_json(decoded.payload);
-    } catch (...) {
-    }
-
     auto err_json = [](std::string msg) {
         JsonValue o = JsonValue::object();
         o.set("error", JsonValue(std::move(msg)));
         return o.dump(false);
     };
+
+    JsonValue args = JsonValue::object();
+    if (!decoded.payload.empty()) {
+        try {
+            args = parse_json(decoded.payload);
+        } catch (...) {
+            return {encode_control_message(ControlMessage::cap_result(
+                req_id, cap_status::INVALID_ARGS, err_json("Malformed JSON payload in CAP_CALL")))};
+        }
+    }
 
     std::optional<std::vector<uint8_t>> follow_up_chunk;
     uint16_t status = cap_status::PERMISSION_DENIED;
@@ -417,8 +499,16 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             }
             if (mid == 2) {
                 bool force_refresh = args.get("forceRefresh") ? args.get("forceRefresh")->as_bool(false) : false;
+                bool cached_valid = false;
                 if (!force_refresh && host_session_web_app_data_.has_value() &&
                     !host_session_web_app_data_->empty()) {
+                    int64_t auth_date = parse_web_app_data_auth_date(*host_session_web_app_data_);
+                    int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::system_clock::now().time_since_epoch())
+                                         .count();
+                    cached_valid = (auth_date <= 0) || (now_ms < auth_date * 1000LL + 240000LL);
+                }
+                if (cached_valid) {
                     status = cap_status::OK;
                     body = parse_web_app_data_assertion_json(
                                *host_session_web_app_data_, host_user_id_, host_display_name_)
@@ -434,6 +524,11 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                 pending_auth_requests_.push_back(PendingAuthRequest{req_id, 2, "", force_refresh});
                 return {};
             }
+            if (mid != 1) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Unknown AUTH method");
+                break;
+            }
             std::string aud = args.get("audience") ? args.get("audience")->as_string() : "";
             bool allowed = std::any_of(
                 manifest.capabilities.auth_audiences.begin(),
@@ -442,11 +537,6 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             if (!allowed) {
                 status = cap_status::PERMISSION_DENIED;
                 body = err_json("Audience not allowlisted");
-                break;
-            }
-            if (host_session_web_app_data_.has_value() && !host_session_web_app_data_->empty()) {
-                status = cap_status::OK;
-                body = JsonValue(*host_session_web_app_data_).dump(false);
                 break;
             }
             try {
@@ -585,11 +675,18 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             if (mid == 1) {
                 status = cap_status::OK;
                 body = manifest.capabilities.chat_card_post ? "true" : "false";
-            } else {
+            } else if (mid == 2 || mid == 3) {
                 try {
                     chat.consume_and_check(gesture_tok);
                     JsonValue card = args.get("card") ? *args.get("card") : args;
-                    posted_cards.push_back(std::move(card));
+                    if (mid == 3) {
+                        JsonValue wrapped = JsonValue::object();
+                        wrapped.set("kind", JsonValue("interaction_reply"));
+                        wrapped.set("payload", std::move(card));
+                        posted_cards.push_back(std::move(wrapped));
+                    } else {
+                        posted_cards.push_back(std::move(card));
+                    }
                     ++state_version_;
                     status = cap_status::OK;
                     body = R"({"ok":true})";
@@ -599,6 +696,24 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                     else status = cap_status::PERMISSION_DENIED;
                     body = err_json(e.what());
                 }
+            } else if (mid == 4) {
+                const auto* url_v = args.get("url");
+                std::string url = (url_v && url_v->is_string()) ? url_v->as_string() : "";
+                if (!is_safe_deep_link_url(url)) {
+                    status = cap_status::INVALID_ARGS;
+                    body = err_json("Invalid or disallowed deep link URL");
+                } else {
+                    JsonValue dl = JsonValue::object();
+                    dl.set("kind", JsonValue("deep_link"));
+                    dl.set("url", JsonValue(std::move(url)));
+                    posted_cards.push_back(std::move(dl));
+                    ++state_version_;
+                    status = cap_status::OK;
+                    body = R"({"ok":true})";
+                }
+            } else {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Unknown CHAT method");
             }
             break;
         }
@@ -668,7 +783,7 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                         cmd.req_id = req_id;
                         cmd.method_id = mid;
                         if (mid == 5) {
-                            media.check_voice_room_gesture(gesture_tok);
+                            media.check_voice_room_gesture(chat, gesture_tok);
                             const auto* rk = args.get("roomKey");
                             std::string raw_key = (rk && rk->is_string()) ? rk->as_string() : "";
                             size_t first = raw_key.find_first_not_of(" \t\r\n");
@@ -704,7 +819,7 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                             }
                             cmd.enabled = ev->as_bool();
                             if (cmd.enabled) {
-                                media.check_voice_room_gesture(gesture_tok);
+                                media.check_voice_room_gesture(chat, gesture_tok);
                             }
                         }
                         if (in_flight_media_reqs_.size() >= 16) {
@@ -735,6 +850,11 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                 status = cap_status::OK;
                 body = manifest.capabilities.payments ? "true" : "false";
             } else if (mid == 2) {
+                if (!manifest.capabilities.payments) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json("payments disabled in manifest");
+                    break;
+                }
                 std::string product_id = args.get("productId") ? args.get("productId")->as_string() : "";
                 int64_t amount = args.get("amountMinor") ? args.get("amountMinor")->as_i64() : 0;
                 std::string currency = (args.get("currency") && args.get("currency")->is_string())
@@ -750,24 +870,56 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                     if (ps->as_string() == "apple_iap") req_prov = PaymentProvider::AppleIap;
                     else if (ps->as_string() == "google_play_billing") req_prov = PaymentProvider::GooglePlayBilling;
                     else if (ps->as_string() == "mezon_web_checkout") req_prov = PaymentProvider::MezonWebCheckout;
+                    else {
+                        status = cap_status::INVALID_ARGS;
+                        body = err_json("Unknown payment provider");
+                        break;
+                    }
+                }
+                if (product_id.empty() || amount <= 0 || idem.empty()) {
+                    status = cap_status::INVALID_ARGS;
+                    body = err_json("Invalid purchase parameters");
+                    break;
+                }
+                if (in_flight_payment_reqs_.size() >= 4) {
+                    status = cap_status::RATE_LIMITED;
+                    body = err_json("Too many pending payment confirmations");
+                    break;
                 }
                 try {
-                    auto auth_res = payments.authorize_purchase(
-                        gesture_tok, product_id, amount, pkind, req_prov, idem, true);
-                    JsonValue resp = JsonValue::object();
-                    resp.set("transactionId", JsonValue(auth_res.tx_id));
-                    resp.set("provider", JsonValue(payment_provider_str(auth_res.provider)));
-                    resp.set("productId", JsonValue(product_id));
-                    resp.set("amountMinor", JsonValue(amount));
-                    resp.set("currency", JsonValue(currency));
-                    resp.set("verified", JsonValue(true));
-                    status = cap_status::OK;
-                    body = resp.dump(false);
+                    chat.consume_gesture_token(gesture_tok);
                 } catch (const PolicyError& e) {
                     status = (e.kind == PolicyError::Kind::GestureRequired)
                         ? cap_status::GESTURE_REQUIRED : cap_status::PERMISSION_DENIED;
                     body = err_json(e.what());
+                    break;
                 }
+                PaymentProvider required = PaymentProvider::MezonWebCheckout;
+                if (payments.platform() == HostPlatformKind::Ios) required = PaymentProvider::AppleIap;
+                else if (payments.platform() == HostPlatformKind::Android) required = PaymentProvider::GooglePlayBilling;
+                PaymentProvider effective = req_prov.value_or(required);
+                if ((payments.platform() == HostPlatformKind::Ios ||
+                     payments.platform() == HostPlatformKind::Android) &&
+                    (pkind == PaymentKind::DigitalGood || pkind == PaymentKind::Subscription) &&
+                    effective != required) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json(std::string("Store compliance requires '") +
+                                    payment_provider_str(required) + "'");
+                    break;
+                }
+                PendingPaymentRequest preq;
+                preq.req_id = req_id;
+                preq.product_id = std::move(product_id);
+                preq.amount_minor = amount;
+                preq.currency = std::move(currency);
+                preq.kind = pkind;
+                preq.requested_provider = effective;
+                preq.idempotency_key = std::move(idem);
+                preq.gesture_token = gesture_tok;
+                // Keep in_flight record; payments.authorize_purchase runs on host resolution.
+                in_flight_payment_reqs_.emplace(req_id, InFlightPayment{preq});
+                pending_payment_requests_.push_back(std::move(preq));
+                return {};
             } else {
                 status = cap_status::INVALID_ARGS;
                 body = err_json("Unknown PAYMENTS method");
@@ -775,14 +927,29 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             break;
         }
         case cap_id::COMPUTE: {
+            if (mid != 1) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Unknown COMPUTE method");
+                break;
+            }
             std::string fn_name = args.get("fnName") ? args.get("fnName")->as_string() : "";
             std::string in_b64 = args.get("inputBase64") ? args.get("inputBase64")->as_string() : "";
+            if (in_b64.size() > 1400000) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Compute input exceeds 1 MiB cap");
+                break;
+            }
             std::vector<uint8_t> in_bytes;
             try {
                 in_bytes = base64_decode(in_b64);
             } catch (...) {
                 return {encode_control_message(ControlMessage::cap_result(
                     req_id, cap_status::INVALID_ARGS, err_json("Invalid base64 input")))};
+            }
+            if (in_bytes.size() > 1024 * 1024) {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Compute input exceeds 1 MiB cap");
+                break;
             }
             try {
                 auto out = invoke_wasm_compute(fn_name, in_bytes.data(), in_bytes.size());
@@ -899,8 +1066,11 @@ uint32_t CappHost::commit_input_text(uint32_t node_id, const std::string& text, 
 }
 
 std::vector<uint8_t> CappHost::read_asset(const std::string& asset_path) const {
-    MzaReader reader = open_mza(mza_bytes_.data(), mza_bytes_.size(), OpenMzaOptions{});
-    return reader.read_file(asset_path);
+    if (!cached_reader_) {
+        const_cast<CappHost*>(this)->cached_reader_ = std::make_unique<MzaReader>(
+            open_mza(mza_bytes_.data(), mza_bytes_.size(), OpenMzaOptions{}));
+    }
+    return cached_reader_->read_file(asset_path);
 }
 
 void CappHost::dispatch_switch_change(uint32_t node_id, bool checked) {
@@ -972,6 +1142,13 @@ std::vector<JsonValue> CappHost::take_posted_cards() {
 
 Surface2dFrame CappHost::submit_surface2d_packet(const uint8_t* packet_bytes, size_t len) {
     Surface2dFrame frame = decode_surface2d_frame(packet_bytes, len);
+    const HostNode* node = view_model.tree.get_node(frame.node_id);
+    if (!node || node->kind != node_kind::SURFACE_2D) {
+        throw HostValidationError("Surface2D packet targets invalid or non-SURFACE_2D node");
+    }
+    if (surface2d_frames.size() >= 64) {
+        surface2d_frames.erase(surface2d_frames.begin());
+    }
     surface2d_frames.push_back(frame);
     ++state_version_;
     return frame;
@@ -1184,9 +1361,57 @@ void CappHost::resolve_media_response(
     pump_outbound();
 }
 
+JsonValue pending_payment_request_to_json(const PendingPaymentRequest& p) {
+    JsonValue obj = JsonValue::object();
+    obj.set("reqId", JsonValue(p.req_id));
+    obj.set("productId", JsonValue(p.product_id));
+    obj.set("amountMinor", JsonValue(p.amount_minor));
+    obj.set("currency", JsonValue(p.currency));
+    const char* kind_s = "digital_good";
+    if (p.kind == PaymentKind::Subscription) kind_s = "subscription";
+    else if (p.kind == PaymentKind::PhysicalGood) kind_s = "physical_good";
+    obj.set("kind", JsonValue(kind_s));
+    if (p.requested_provider.has_value()) {
+        obj.set("provider", JsonValue(payment_provider_str(*p.requested_provider)));
+    }
+    obj.set("idempotencyKey", JsonValue(p.idempotency_key));
+    return obj;
+}
+
+std::vector<PendingPaymentRequest> CappHost::take_pending_payment_requests() {
+    std::vector<PendingPaymentRequest> out;
+    out.swap(pending_payment_requests_);
+    return out;
+}
+
+JsonValue CappHost::take_pending_payment_requests_json() {
+    JsonValue arr = JsonValue::array();
+    for (const auto& p : take_pending_payment_requests()) {
+        arr.push_back(pending_payment_request_to_json(p));
+    }
+    return arr;
+}
+
+void CappHost::resolve_payment_response(
+    uint32_t req_id, uint16_t status, const std::string& response_json) {
+    auto it = in_flight_payment_reqs_.find(req_id);
+    if (it == in_flight_payment_reqs_.end()) {
+        return;
+    }
+    in_flight_payment_reqs_.erase(it);
+    auto msg = encode_control_message(
+        ControlMessage::cap_result(req_id, status, response_json));
+    sandbox->receive_host_message(msg);
+    pump_outbound();
+}
+
+void CappHost::sync_clock(uint64_t elapsed_ms) {
+    sandbox->sync_clock(elapsed_ms);
+}
+
 int32_t CappHost::tick_timers(uint64_t elapsed_ms) {
     int32_t fired = sandbox->tick_timers(elapsed_ms);
-    if (fired > 0) {
+    if (fired > 0 || sandbox->last_tick_had_exception()) {
         pump_outbound();
     }
     return fired;

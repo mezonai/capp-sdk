@@ -49,6 +49,12 @@ export interface ShadowRendererOptions {
 }
 
 function defaultGestureMint(): bigint {
+  const gCrypto = (globalThis as { crypto?: { getRandomValues?: (arr: Uint32Array) => Uint32Array } }).crypto;
+  if (gCrypto && typeof gCrypto.getRandomValues === "function") {
+    const words = gCrypto.getRandomValues(new Uint32Array(2));
+    const tok = (BigInt(words[1]!) << 32n) | BigInt(words[0]!);
+    return tok === 0n ? 1n : tok;
+  }
   return BigInt(Math.floor(Math.random() * 0x7fffffff) + 1);
 }
 
@@ -116,39 +122,7 @@ export class ShadowDomRenderer {
     const diff = this.tree.applyCommitBytes(packetBytes);
     const doc = this.hostEl.ownerDocument;
 
-    for (const nodeId of diff.created) {
-      const node = this.tree.getNode(nodeId);
-      if (!node) continue;
-      const el = this.createDomElement(doc, nodeId, node.kind);
-      this.elements.set(nodeId, el);
-      const parentNode = this.tree.getNode(node.parentId ?? 0);
-      const parentEl = this.elements.get(node.parentId ?? 0);
-      if (parentEl && parentNode) {
-        const idx = parentNode.children.indexOf(nodeId);
-        const refNode = parentEl.children.item(idx) ?? null;
-        parentEl.insertBefore(el, refNode);
-      }
-      if (node.kind === NodeKind.VIDEO_TILE) {
-        this.syncVideoTileBinding(nodeId);
-      }
-    }
-
-    for (const nodeId of diff.updatedProps) {
-      this.syncProps(nodeId);
-    }
-
-    for (const nodeId of diff.updatedText) {
-      this.syncText(nodeId);
-    }
-
-    for (const parentId of diff.reorderedParents) {
-      this.syncChildrenOrder(parentId);
-    }
-
-    for (const mv of diff.moved) {
-      this.syncChildrenOrder(mv.newParentId);
-    }
-
+    // Destroy removed nodes FIRST so newly created sibling indices match parentEl.children.
     for (const nodeId of diff.destroyed) {
       const prevBinding = this.videoBindings.get(nodeId);
       const el = this.elements.get(nodeId);
@@ -175,6 +149,46 @@ export class ShadowDomRenderer {
       this.inputComposing.delete(nodeId);
       this.surfaceFrames.delete(nodeId);
       this.surfaceTickSeq.delete(nodeId);
+    }
+
+    const parentsToSync = new Set<number>();
+    for (const nodeId of diff.created) {
+      const node = this.tree.getNode(nodeId);
+      if (!node) continue;
+      const el = this.createDomElement(doc, nodeId, node.kind);
+      this.elements.set(nodeId, el);
+      const parentId = node.parentId ?? 0;
+      const parentNode = this.tree.getNode(parentId);
+      const parentEl = this.elements.get(parentId);
+      if (parentEl && parentNode) {
+        const idx = parentNode.children.indexOf(nodeId);
+        const refNode = parentEl.children.item(idx) ?? null;
+        parentEl.insertBefore(el, refNode);
+        parentsToSync.add(parentId);
+      }
+      if (node.kind === NodeKind.VIDEO_TILE) {
+        this.syncVideoTileBinding(nodeId);
+      }
+    }
+
+    for (const nodeId of diff.updatedProps) {
+      this.syncProps(nodeId);
+    }
+
+    for (const nodeId of diff.updatedText) {
+      this.syncText(nodeId);
+    }
+
+    for (const parentId of diff.reorderedParents) {
+      parentsToSync.add(parentId);
+    }
+
+    for (const mv of diff.moved) {
+      parentsToSync.add(mv.newParentId);
+    }
+
+    for (const parentId of parentsToSync) {
+      this.syncChildrenOrder(parentId);
     }
 
     const durationUs = Math.max(1, Math.round(performance.now() * 1000) - startUs);
@@ -427,140 +441,188 @@ export class ShadowDomRenderer {
 
     const props = node.props;
     const w = this.resolveSize(props.get(PropId.WIDTH));
-    if (w !== undefined) el.style.width = w;
+    el.style.width = w ?? "";
     const h = this.resolveSize(props.get(PropId.HEIGHT));
-    if (h !== undefined) el.style.height = h;
+    el.style.height = h ?? "";
 
     const minW = this.resolveSize(props.get(PropId.MIN_WIDTH));
-    if (minW !== undefined) el.style.minWidth = minW;
+    el.style.minWidth = minW ?? "";
     const maxW = this.resolveSize(props.get(PropId.MAX_WIDTH));
-    if (maxW !== undefined) el.style.maxWidth = maxW;
+    el.style.maxWidth = maxW ?? "";
     const minH = this.resolveSize(props.get(PropId.MIN_HEIGHT));
-    if (minH !== undefined) el.style.minHeight = minH;
+    el.style.minHeight = minH ?? "";
     const maxH = this.resolveSize(props.get(PropId.MAX_HEIGHT));
-    if (maxH !== undefined) el.style.maxHeight = maxH;
+    el.style.maxHeight = maxH ?? "";
 
     const weight = props.get(PropId.WEIGHT)?.value;
-    if (weight?.tag === TypeTag.F32) {
-      el.style.flex = `${weight.value} 1 0px`;
-    }
+    el.style.flex = weight?.tag === TypeTag.F32 ? `${weight.value} 1 0px` : "";
 
     const gap = this.resolveSpace(props.get(PropId.GAP));
-    if (gap !== undefined) el.style.gap = gap;
+    el.style.gap = gap ?? "";
 
     const pad = this.resolveSpace(props.get(PropId.PADDING));
-    if (pad !== undefined) el.style.padding = pad;
+    el.style.padding = pad ?? "";
     const padX = this.resolveSpace(props.get(PropId.PADDING_X));
-    if (padX !== undefined) el.style.paddingInline = padX;
+    el.style.paddingInline = padX ?? "";
     const padY = this.resolveSpace(props.get(PropId.PADDING_Y));
-    if (padY !== undefined) el.style.paddingBlock = padY;
+    el.style.paddingBlock = padY ?? "";
     const padStart = this.resolveSpace(props.get(PropId.PADDING_START));
-    if (padStart !== undefined) el.style.paddingInlineStart = padStart;
+    el.style.paddingInlineStart = padStart ?? "";
     const padEnd = this.resolveSpace(props.get(PropId.PADDING_END));
-    if (padEnd !== undefined) el.style.paddingInlineEnd = padEnd;
+    el.style.paddingInlineEnd = padEnd ?? "";
     const padTop = this.resolveSpace(props.get(PropId.PADDING_TOP));
-    if (padTop !== undefined) el.style.paddingTop = padTop;
+    el.style.paddingTop = padTop ?? "";
     const padBottom = this.resolveSpace(props.get(PropId.PADDING_BOTTOM));
-    if (padBottom !== undefined) el.style.paddingBottom = padBottom;
+    el.style.paddingBottom = padBottom ?? "";
 
     const align = props.get(PropId.ALIGN)?.value;
     if (align?.tag === TypeTag.I32) {
       const map = ["flex-start", "center", "flex-end", "stretch"];
       el.style.alignItems = map[align.value] ?? "stretch";
+    } else {
+      el.style.alignItems = "";
     }
     const justify = props.get(PropId.JUSTIFY)?.value;
     if (justify?.tag === TypeTag.I32) {
       const map = ["flex-start", "center", "flex-end", "space-between"];
       el.style.justifyContent = map[justify.value] ?? "flex-start";
+    } else {
+      el.style.justifyContent = "";
     }
 
     const overflow = props.get(PropId.OVERFLOW)?.value;
     if (overflow?.tag === TypeTag.I32) {
       el.style.overflow = overflow.value === 1 ? "hidden" : "visible";
+    } else {
+      el.style.overflow = "";
     }
 
     const surface = props.get(PropId.SURFACE)?.value;
     if (surface?.tag === TypeTag.TOKEN_ID) {
-      const css = tokenSurfaceColor(surface.value);
-      if (css) el.style.backgroundColor = css;
+      el.style.backgroundColor = tokenSurfaceColor(surface.value) ?? "";
+    } else {
+      el.style.backgroundColor = "";
     }
 
     const tone = props.get(PropId.TONE)?.value;
     if (tone?.tag === TypeTag.TOKEN_ID) {
-      const css = tokenTextColor(tone.value);
-      if (css) el.style.color = css;
+      el.style.color = tokenTextColor(tone.value) ?? "";
+    } else {
+      el.style.color = "";
     }
 
     const border = props.get(PropId.BORDER)?.value;
     if (border?.tag === TypeTag.TOKEN_ID) {
       const css = tokenBorderColor(border.value);
-      if (css) el.style.border = `1px solid ${css}`;
+      el.style.border = css ? `1px solid ${css}` : "";
+    } else {
+      el.style.border = "";
     }
 
     const radius = props.get(PropId.RADIUS)?.value;
     if (radius?.tag === TypeTag.TOKEN_ID) {
       const dp = tokenRadiusDp(radius.value);
-      if (dp !== undefined) el.style.borderRadius = `${dp}px`;
+      el.style.borderRadius = dp !== undefined ? `${dp}px` : "";
     } else if (radius?.tag === TypeTag.F32) {
       el.style.borderRadius = `${radius.value}px`;
+    } else {
+      el.style.borderRadius = "";
     }
 
     const variant = props.get(PropId.VARIANT)?.value;
     if (variant?.tag === TypeTag.STRING_REF) {
       el.setAttribute("data-variant", variant.text);
+      el.style.fontSize = "";
+      el.style.fontWeight = "";
+      el.style.fontFamily = "";
     } else if (variant?.tag === TypeTag.TOKEN_ID) {
-      if (variant.value === TokenId.TYPE_TITLE) {
-        el.style.fontSize = "18px";
-        el.style.fontWeight = "700";
-      } else if (variant.value === TokenId.TYPE_SUBTITLE) {
-        el.style.fontSize = "15px";
-        el.style.fontWeight = "600";
-      } else if (variant.value === TokenId.TYPE_CAPTION) {
-        el.style.fontSize = "12px";
-      } else if (variant.value === TokenId.TYPE_MONO) {
-        el.style.fontFamily = "monospace";
+      if (node.kind === NodeKind.BUTTON) {
+        if (variant.value === TokenId.TEXT_PRIMARY) el.setAttribute("data-variant", "primary");
+        else if (variant.value === TokenId.TEXT_SECONDARY) el.setAttribute("data-variant", "secondary");
+        else if (variant.value === TokenId.TEXT_DANGER) el.setAttribute("data-variant", "danger");
+        else el.removeAttribute("data-variant");
+      } else {
+        el.removeAttribute("data-variant");
+        el.style.fontSize = "";
+        el.style.fontWeight = "";
+        el.style.fontFamily = "";
+        if (variant.value === TokenId.TYPE_TITLE) {
+          el.style.fontSize = "18px";
+          el.style.fontWeight = "700";
+        } else if (variant.value === TokenId.TYPE_SUBTITLE) {
+          el.style.fontSize = "15px";
+          el.style.fontWeight = "600";
+        } else if (variant.value === TokenId.TYPE_CAPTION) {
+          el.style.fontSize = "12px";
+        } else if (variant.value === TokenId.TYPE_MONO) {
+          el.style.fontFamily = "monospace";
+        }
       }
+    } else {
+      el.removeAttribute("data-variant");
+      el.style.fontSize = "";
+      el.style.fontWeight = "";
+      el.style.fontFamily = "";
     }
 
     const label = props.get(PropId.LABEL)?.value;
-    if (label?.tag === TypeTag.STRING_REF && node.kind === NodeKind.BUTTON) {
-      el.textContent = label.text;
+    if (node.kind === NodeKind.BUTTON) {
+      el.textContent = label?.tag === TypeTag.STRING_REF ? label.text : "";
     }
 
     const placeholder = props.get(PropId.PLACEHOLDER)?.value;
-    if (placeholder?.tag === TypeTag.STRING_REF && node.kind === NodeKind.INPUT) {
-      (el as HTMLInputElement).placeholder = placeholder.text;
+    if (node.kind === NodeKind.INPUT) {
+      (el as HTMLInputElement).placeholder = placeholder?.tag === TypeTag.STRING_REF ? placeholder.text : "";
     }
 
     const maxLen = props.get(PropId.MAX_LENGTH)?.value;
-    if (maxLen?.tag === TypeTag.I32 && node.kind === NodeKind.INPUT) {
-      (el as HTMLInputElement).maxLength = maxLen.value;
+    if (node.kind === NodeKind.INPUT) {
+      if (maxLen?.tag === TypeTag.I32) {
+        (el as HTMLInputElement).maxLength = maxLen.value;
+      } else {
+        el.removeAttribute("maxlength");
+      }
     }
 
     const disabled = props.get(PropId.DISABLED)?.value;
-    if (disabled?.tag === TypeTag.BOOL && ("disabled" in el)) {
-      (el as HTMLButtonElement | HTMLInputElement).disabled = disabled.value;
+    if ("disabled" in el) {
+      (el as HTMLButtonElement | HTMLInputElement).disabled =
+        disabled?.tag === TypeTag.BOOL ? disabled.value : false;
     }
 
     const checked = props.get(PropId.CHECKED)?.value;
-    if (checked?.tag === TypeTag.BOOL && node.kind === NodeKind.SWITCH) {
-      (el as HTMLInputElement).checked = checked.value;
+    if (node.kind === NodeKind.SWITCH) {
+      (el as HTMLInputElement).checked = checked?.tag === TypeTag.BOOL ? checked.value : false;
     }
 
     const open = props.get(PropId.OPEN)?.value;
-    if (open?.tag === TypeTag.BOOL && (node.kind === NodeKind.MODAL || node.kind === NodeKind.POPOVER)) {
-      el.style.display = open.value ? "flex" : "none";
+    if (node.kind === NodeKind.MODAL || node.kind === NodeKind.POPOVER) {
+      el.style.display = open?.tag === TypeTag.BOOL && open.value ? "flex" : "none";
     }
 
     const src = props.get(PropId.SRC)?.value;
-    if (src?.tag === TypeTag.STRING_REF && node.kind === NodeKind.IMAGE) {
-      this.applyImageSrc(nodeId, el as HTMLImageElement, src.text);
+    if (node.kind === NodeKind.IMAGE) {
+      if (src?.tag === TypeTag.STRING_REF) {
+        this.applyImageSrc(nodeId, el as HTMLImageElement, src.text);
+      } else {
+        const prev = this.blobUrls.get(nodeId);
+        if (prev) {
+          URL.revokeObjectURL(prev);
+          this.blobUrls.delete(nodeId);
+        }
+        (el as HTMLImageElement).removeAttribute("src");
+      }
     }
 
     const iconName = props.get(PropId.ICON_NAME)?.value;
-    if (iconName?.tag === TypeTag.STRING_REF && node.kind === NodeKind.ICON) {
-      el.dataset.icon = iconName.text;
-      el.textContent = `[${iconName.text}]`;
+    if (node.kind === NodeKind.ICON) {
+      if (iconName?.tag === TypeTag.STRING_REF) {
+        el.dataset.icon = iconName.text;
+        el.textContent = `[${iconName.text}]`;
+      } else {
+        delete el.dataset.icon;
+        el.textContent = "";
+      }
     }
 
     if (node.kind === NodeKind.VIDEO_TILE) {
@@ -578,32 +640,41 @@ export class ShadowDomRenderer {
     // Accessibility attributes
     const role = props.get(PropId.ROLE)?.value;
     if (role?.tag === TypeTag.STRING_REF) el.setAttribute("role", role.text);
+    else el.removeAttribute("role");
     const a11yLabel = props.get(PropId.ACCESSIBILITY_LABEL)?.value;
     if (a11yLabel?.tag === TypeTag.STRING_REF) el.setAttribute("aria-label", a11yLabel.text);
+    else el.removeAttribute("aria-label");
     const a11yHint = props.get(PropId.ACCESSIBILITY_HINT)?.value;
     if (a11yHint?.tag === TypeTag.STRING_REF) el.setAttribute("aria-description", a11yHint.text);
+    else el.removeAttribute("aria-description");
     const live = props.get(PropId.LIVE_REGION)?.value;
     if (live?.tag === TypeTag.STRING_REF) el.setAttribute("aria-live", live.text);
+    else el.removeAttribute("aria-live");
     const focusOrder = props.get(PropId.FOCUS_ORDER)?.value;
     if (focusOrder?.tag === TypeTag.I32) el.tabIndex = focusOrder.value;
+    else el.removeAttribute("tabindex");
   }
 
   private applyImageSrc(nodeId: number, img: HTMLImageElement, src: string): void {
     if (src.startsWith("asset://")) {
       const assetPath = src.slice("asset://".length);
-      if (this.opts.bundleReader?.hasFile(assetPath)) {
-        const bytes = this.opts.bundleReader.readFile(assetPath);
-        const mime = assetPath.endsWith(".svg")
-          ? "image/svg+xml"
-          : assetPath.endsWith(".jpg") || assetPath.endsWith(".jpeg")
-            ? "image/jpeg"
-            : "image/png";
-        const prev = this.blobUrls.get(nodeId);
-        if (prev) URL.revokeObjectURL(prev);
-        const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
-        this.blobUrls.set(nodeId, blobUrl);
-        img.src = blobUrl;
-        return;
+      try {
+        if (this.opts.bundleReader?.hasFile(assetPath)) {
+          const bytes = this.opts.bundleReader.readFile(assetPath);
+          const mime = assetPath.endsWith(".svg")
+            ? "image/svg+xml"
+            : assetPath.endsWith(".jpg") || assetPath.endsWith(".jpeg")
+              ? "image/jpeg"
+              : "image/png";
+          const prev = this.blobUrls.get(nodeId);
+          if (prev) URL.revokeObjectURL(prev);
+          const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
+          this.blobUrls.set(nodeId, blobUrl);
+          img.src = blobUrl;
+          return;
+        }
+      } catch {
+        // Malformed or invalid bundle asset path blocked cleanly
       }
       img.removeAttribute("src");
       img.alt = "Missing asset";
@@ -826,75 +897,103 @@ export class ShadowDomRenderer {
     canvas: HTMLCanvasElement,
     commands: Surface2dCommand[]
   ): void {
-    for (const cmd of commands) {
-      switch (cmd.op) {
-        case Surface2dOp.CLEAR:
-          ctx.save();
-          ctx.setTransform(1, 0, 0, 1, 0, 0);
-          ctx.fillStyle = this.rgbaToCss(cmd.colorRgba);
-          ctx.fillRect(0, 0, canvas.width, canvas.height);
-          ctx.restore();
-          break;
-        case Surface2dOp.SAVE:
-          ctx.save();
-          break;
-        case Surface2dOp.RESTORE:
-          ctx.restore();
-          break;
-        case Surface2dOp.TRANSFORM:
-          ctx.transform(cmd.a, cmd.b, cmd.c, cmd.d, cmd.tx, cmd.ty);
-          break;
-        case Surface2dOp.CLIP_RECT:
-          ctx.beginPath();
-          ctx.rect(cmd.x, cmd.y, cmd.w, cmd.h);
-          ctx.clip();
-          break;
-        case Surface2dOp.FILL_RECT:
-          ctx.fillStyle = this.rgbaToCss(cmd.colorRgba);
-          ctx.fillRect(cmd.x, cmd.y, cmd.w, cmd.h);
-          break;
-        case Surface2dOp.STROKE_PATH: {
-          ctx.lineWidth = cmd.strokeWidth;
-          ctx.strokeStyle = this.rgbaToCss(cmd.colorRgba);
-          ctx.beginPath();
-          let pi = 0;
-          for (const v of cmd.verbs) {
-            if (v === PathVerb.MOVE_TO && pi + 1 < cmd.points.length) {
-              ctx.moveTo(cmd.points[pi++]!, cmd.points[pi++]!);
-            } else if (v === PathVerb.LINE_TO && pi + 1 < cmd.points.length) {
-              ctx.lineTo(cmd.points[pi++]!, cmd.points[pi++]!);
-            } else if (v === PathVerb.QUAD_TO && pi + 3 < cmd.points.length) {
-              ctx.quadraticCurveTo(
-                cmd.points[pi++]!,
-                cmd.points[pi++]!,
-                cmd.points[pi++]!,
-                cmd.points[pi++]!
-              );
-            } else if (v === PathVerb.CUBIC_TO && pi + 5 < cmd.points.length) {
-              ctx.bezierCurveTo(
-                cmd.points[pi++]!,
-                cmd.points[pi++]!,
-                cmd.points[pi++]!,
-                cmd.points[pi++]!,
-                cmd.points[pi++]!,
-                cmd.points[pi++]!
-              );
-            } else if (v === PathVerb.CLOSE) {
-              ctx.closePath();
+    ctx.save();
+    let localDepth = 0;
+    try {
+      for (const cmd of commands) {
+        switch (cmd.op) {
+          case Surface2dOp.CLEAR:
+            ctx.save();
+            ctx.setTransform(1, 0, 0, 1, 0, 0);
+            ctx.fillStyle = this.rgbaToCss(cmd.colorRgba);
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+            ctx.restore();
+            break;
+          case Surface2dOp.SAVE:
+            ctx.save();
+            localDepth += 1;
+            break;
+          case Surface2dOp.RESTORE:
+            if (localDepth > 0) {
+              ctx.restore();
+              localDepth -= 1;
             }
+            break;
+          case Surface2dOp.TRANSFORM:
+            ctx.transform(cmd.a, cmd.b, cmd.c, cmd.d, cmd.tx, cmd.ty);
+            break;
+          case Surface2dOp.CLIP_RECT:
+            ctx.beginPath();
+            ctx.rect(cmd.x, cmd.y, cmd.w, cmd.h);
+            ctx.clip();
+            break;
+          case Surface2dOp.FILL_RECT: {
+            ctx.fillStyle = this.rgbaToCss(cmd.colorRgba);
+            const r = Math.min(cmd.radius, cmd.w / 2, cmd.h / 2);
+            if (r > 0 && typeof ctx.roundRect === "function") {
+              ctx.beginPath();
+              ctx.roundRect(cmd.x, cmd.y, cmd.w, cmd.h, r);
+              ctx.fill();
+            } else {
+              ctx.fillRect(cmd.x, cmd.y, cmd.w, cmd.h);
+            }
+            break;
           }
-          ctx.stroke();
-          break;
+          case Surface2dOp.STROKE_PATH: {
+            const capIdx = cmd.capJoin & 0x0f;
+            const joinIdx = (cmd.capJoin >> 4) & 0x0f;
+            const caps: CanvasLineCap[] = ["butt", "round", "square"];
+            const joins: CanvasLineJoin[] = ["miter", "round", "bevel"];
+            ctx.lineCap = caps[capIdx] ?? "butt";
+            ctx.lineJoin = joins[joinIdx] ?? "miter";
+            ctx.lineWidth = cmd.strokeWidth;
+            ctx.strokeStyle = this.rgbaToCss(cmd.colorRgba);
+            ctx.beginPath();
+            let pi = 0;
+            for (const v of cmd.verbs) {
+              if (v === PathVerb.MOVE_TO && pi + 1 < cmd.points.length) {
+                ctx.moveTo(cmd.points[pi++]!, cmd.points[pi++]!);
+              } else if (v === PathVerb.LINE_TO && pi + 1 < cmd.points.length) {
+                ctx.lineTo(cmd.points[pi++]!, cmd.points[pi++]!);
+              } else if (v === PathVerb.QUAD_TO && pi + 3 < cmd.points.length) {
+                ctx.quadraticCurveTo(
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!
+                );
+              } else if (v === PathVerb.CUBIC_TO && pi + 5 < cmd.points.length) {
+                ctx.bezierCurveTo(
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!,
+                  cmd.points[pi++]!
+                );
+              } else if (v === PathVerb.CLOSE) {
+                ctx.closePath();
+              }
+            }
+            ctx.stroke();
+            break;
+          }
+          case Surface2dOp.DRAW_TEXT:
+            ctx.fillStyle = this.rgbaToCss(cmd.colorRgba);
+            ctx.font = `${cmd.sizeDp}px sans-serif`;
+            ctx.fillText(cmd.text, cmd.x, cmd.y);
+            break;
+          case Surface2dOp.BLIT_ASSET:
+            // Host asset blitting placeholder; keep globalAlpha scoped without leaking across ops.
+            break;
         }
-        case Surface2dOp.DRAW_TEXT:
-          ctx.fillStyle = this.rgbaToCss(cmd.colorRgba);
-          ctx.font = `${cmd.sizeDp}px sans-serif`;
-          ctx.fillText(cmd.text, cmd.x, cmd.y);
-          break;
-        case Surface2dOp.BLIT_ASSET:
-          ctx.globalAlpha = Math.max(0, Math.min(1, cmd.alpha));
-          break;
       }
+    } finally {
+      while (localDepth > 0) {
+        ctx.restore();
+        localDepth -= 1;
+      }
+      ctx.restore();
     }
   }
 

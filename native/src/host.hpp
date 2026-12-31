@@ -40,7 +40,18 @@ struct HostLaunchConfig {
     std::optional<std::string> kv_db_path;
     std::optional<std::array<uint8_t, 32>> kv_dek;
     std::optional<std::string> initial_web_app_data;
+    HostPlatformKind platform = HostPlatformKind::Desktop;
 };
+
+inline const char* host_platform_str(HostPlatformKind p) {
+    switch (p) {
+        case HostPlatformKind::Web: return "web";
+        case HostPlatformKind::Desktop: return "desktop";
+        case HostPlatformKind::Android: return "android";
+        case HostPlatformKind::Ios: return "ios";
+    }
+    return "desktop";
+}
 
 struct ActiveVideoTileBinding {
     uint32_t node_id = 0;
@@ -77,10 +88,22 @@ struct PendingMediaCommand {
     bool enabled = false;
 };
 
+struct PendingPaymentRequest {
+    uint32_t req_id = 0;
+    std::string product_id;
+    int64_t amount_minor = 0;
+    std::string currency = "USD";
+    PaymentKind kind = PaymentKind::DigitalGood;
+    std::optional<PaymentProvider> requested_provider;
+    std::string idempotency_key;
+    uint64_t gesture_token = 0;
+};
+
 JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b);
 JsonValue pending_net_request_to_json(const PendingNetRequest& r);
 JsonValue pending_auth_request_to_json(const PendingAuthRequest& r);
 JsonValue pending_media_command_to_json(const PendingMediaCommand& c);
+JsonValue pending_payment_request_to_json(const PendingPaymentRequest& p);
 
 class CappHost {
 public:
@@ -140,7 +163,11 @@ public:
     std::vector<PendingMediaCommand> take_pending_media_commands();
     JsonValue take_pending_media_commands_json();
     void resolve_media_response(uint32_t req_id, uint16_t status, const std::string& snapshot_json);
+    std::vector<PendingPaymentRequest> take_pending_payment_requests();
+    JsonValue take_pending_payment_requests_json();
+    void resolve_payment_response(uint32_t req_id, uint16_t status, const std::string& response_json);
     void set_voice_session_json(const std::string& snapshot_json);
+    void sync_clock(uint64_t elapsed_ms);
     int32_t tick_timers(uint64_t elapsed_ms);
     int64_t next_timer_delay_ms() const;
     uint64_t state_version() const { return state_version_; }
@@ -148,6 +175,10 @@ public:
     const std::unordered_map<uint32_t, LayoutRect>& layout_rects() const { return view_model.rects; }
 
 private:
+    struct InFlightPayment {
+        PendingPaymentRequest req;
+    };
+
     CappHost(
         CappManifest manifest_in,
         std::unique_ptr<QuickJsSandbox> sandbox_in,
@@ -160,6 +191,8 @@ private:
         std::string user_id_in,
         std::string display_name_in,
         std::optional<std::string> initial_web_app_data_in,
+        HostPlatformKind platform_in,
+        uint64_t tick_timeout_ms_in,
         std::vector<uint8_t> mza_copy)
         : manifest(std::move(manifest_in)),
           sandbox(std::move(sandbox_in)),
@@ -171,12 +204,13 @@ private:
           media(manifest.capabilities.sfu_audio_meter,
                 manifest.capabilities.sfu_remote_video,
                 manifest.capabilities.sfu_voice_room),
-          payments(manifest.capabilities.payments, HostPlatformKind::Desktop),
+          payments(manifest.capabilities.payments, platform_in),
           wasm_engine(std::move(wasm_in)),
           auth_public_key_hex(std::move(auth_pub_in)),
           host_user_id_(std::move(user_id_in)),
           host_display_name_(std::move(display_name_in)),
           host_session_web_app_data_(std::move(initial_web_app_data_in)),
+          tick_timeout_ms_(tick_timeout_ms_in),
           mza_bytes_(std::move(mza_copy)) {}
 
     std::vector<std::vector<uint8_t>> handle_cap_call(const uint8_t* bytes, size_t len);
@@ -184,6 +218,7 @@ private:
     std::string host_user_id_;
     std::string host_display_name_;
     std::optional<std::string> host_session_web_app_data_;
+    uint64_t tick_timeout_ms_ = 50;
     RemoteVideoTracksSnapshot remote_video_snapshot_;
     std::unordered_map<uint32_t, uint32_t> remote_video_subscriptions_;
     std::vector<PendingNetRequest> pending_net_requests_;
@@ -192,10 +227,13 @@ private:
     std::unordered_map<uint32_t, uint16_t> in_flight_auth_reqs_;
     std::vector<PendingMediaCommand> pending_media_commands_;
     std::unordered_set<uint32_t> in_flight_media_reqs_;
+    std::vector<PendingPaymentRequest> pending_payment_requests_;
+    std::unordered_map<uint32_t, InFlightPayment> in_flight_payment_reqs_;
     std::unordered_map<uint32_t, uint32_t> voice_session_subscriptions_;
     std::string voice_session_json_ =
         R"({"state":"disconnected","roomKey":null,"localMicEnabled":false,"localCameraEnabled":false,"localScreenEnabled":false,"participants":[]})";
     std::vector<uint8_t> mza_bytes_;
+    std::unique_ptr<MzaReader> cached_reader_;
     uint32_t event_seq_ = 1;
     uint64_t state_version_ = 0;
 };

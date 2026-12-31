@@ -354,7 +354,7 @@ export class MzaReader {
     } else {
       try {
         out = new Uint8Array(
-          zlib.zstdDecompressSync(slice, { maxOutputLength: this.budgets.maxAssetBytes })
+          zlib.zstdDecompressSync(slice, { maxOutputLength: entry.uncompressedSize })
         );
       } catch (err) {
         throw new BundleSecurityError(`Zstd decompression failed or exceeded cap for '${path}': ${String(err)}`);
@@ -415,7 +415,7 @@ export function openMza(bytes: Uint8Array, opts: OpenMzaOptions = {}): MzaReader
   const manifest = validateManifest(manifestJson);
   const budgets = clampHostBudgets(manifest);
 
-  // 4. Revocation & anti-downgrade checks.
+  // 4. Revocation check + enforce chunk bounds & cumulative uncompressed size caps before recording version.
   if (opts.revocations) {
     const reason = findRevocationReason(opts.revocations, manifest.id, manifest.version_code);
     if (reason !== null) {
@@ -423,9 +423,6 @@ export function openMza(bytes: Uint8Array, opts: OpenMzaOptions = {}): MzaReader
         `App ${manifest.id}@${manifest.version_code} is quarantined/revoked: ${reason}`
       );
     }
-  }
-  if (opts.versionStore) {
-    opts.versionStore.checkAndRecord(manifest.id, manifest.version_code);
   }
 
   // 5. Enforce chunk bounds & cumulative uncompressed size caps before any reads.
@@ -441,6 +438,13 @@ export function openMza(bytes: Uint8Array, opts: OpenMzaOptions = {}): MzaReader
   }
   if (totalUncompressed > budgets.maxBundleUncompressedMb * 1024 * 1024) {
     throw new BundleSecurityError("Total uncompressed bundle size exceeds tier cap");
+  }
+  if (!parsed.entries.some((e) => e.path === manifest.entry)) {
+    throw new BundleSecurityError(`Manifest entry '${manifest.entry}' missing from archive TOC`);
+  }
+
+  if (opts.versionStore) {
+    opts.versionStore.checkAndRecord(manifest.id, manifest.version_code);
   }
 
   return new MzaReader(bytes, manifest, budgets, parsed.entries);

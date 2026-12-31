@@ -42,8 +42,11 @@ export function parseMezonWebAppData(webAppData: string): ParsedMezonWebAppData 
   let user: HostSessionUser = { id: "", username: "", displayName: "" };
   const withoutHashParts: string[] = [];
 
+  let seenHash = false;
   for (const rawPart of webAppData.split("&")) {
-    if (!rawPart) continue;
+    if (!rawPart) {
+      throw new Error("Malformed webAppData: empty query segment");
+    }
     const eqIdx = rawPart.indexOf("=");
     const rawKey = eqIdx >= 0 ? rawPart.slice(0, eqIdx) : rawPart;
     const rawVal = eqIdx >= 0 ? rawPart.slice(eqIdx + 1) : "";
@@ -51,6 +54,10 @@ export function parseMezonWebAppData(webAppData: string): ParsedMezonWebAppData 
     const val = decodeFormComponent(rawVal);
 
     if (key === "hash") {
+      if (seenHash) {
+        throw new Error("Malformed webAppData: duplicate hash parameter");
+      }
+      seenHash = true;
       hash = val;
       continue;
     }

@@ -964,3 +964,151 @@ test("CapabilityBroker and BrowserCappHost enforce sfu_voice_room join, gesture 
   );
   assert.equal(out.length, 2);
 });
+
+test("P0/P1/P2 regressions: fzstd browser openMzaBrowser, IPv6 SSRF filters, KV AAD+key quota, concurrent payment idempotency, unset DOM styles", async () => {
+  const browserMod = await import("../src/browser.js");
+  const { generateEd25519KeyPair, packMza, signMza } = await import("@mezon/capp-bundle");
+
+  // 1. parseMzaBrowser works without external zlib callback via fzstd, and openMzaBrowser verifies Ed25519 & SHA-256
+  const devKp = generateEd25519KeyPair();
+  const unsigned = packMza(makeManifest(), [
+    { path: "dist/logic.bundle.js", data: new TextEncoder().encode("console.log('fzstd-ok');"), compress: true },
+  ]);
+  const signed = signMza(unsigned, {
+    developerPrivateKeyHex: devKp.privateKeyHex,
+    developerPublicKeyHex: devKp.publicKeyHex,
+  });
+  const parsedDefault = browserMod.parseMzaBrowser(signed);
+  assert.equal(parsedDefault.readText("dist/logic.bundle.js"), "console.log('fzstd-ok');");
+
+  const opened = await browserMod.openMzaBrowser(signed, {
+    trustedDeveloperKeys: new Map([[devKp.keyIdHex, devKp.publicKeyHex]]),
+    requireDeveloperSig: true,
+  });
+  assert.equal(opened.readText("dist/logic.bundle.js"), "console.log('fzstd-ok');");
+
+  // Untrusted key rejected
+  await assert.rejects(
+    browserMod.openMzaBrowser(signed, {
+      trustedDeveloperKeys: new Map(),
+      requireDeveloperSig: true,
+    }),
+    /signature verification failed/i
+  );
+
+  // 2. IPv6 SSRF filters (brackets, NAT64, 6to4, site-local, deprecated v4-compat)
+  assert.equal(isBlockedIpAddress("[::1]"), true);
+  assert.equal(isBlockedIpAddress("0:0:0:0:0:0:0:1"), true);
+  assert.equal(isBlockedIpAddress("64:ff9b::10.0.0.1"), true);
+  assert.equal(isBlockedIpAddress("2002:7f00:0001::"), true);
+  assert.equal(isBlockedIpAddress("fec0::1"), true);
+  assert.equal(isBlockedIpAddress("2001:4860:4860::8888"), false);
+
+  // 3. KV AAD & key bytes quota + concurrent payment idempotency
+  const kp = generateEd25519KeyPair();
+  const payManifest: CappManifest = {
+    ...makeManifest(),
+    capabilities: { ...makeManifest().capabilities, kv_local_quota_mb: 0.0002, payments: true },
+  };
+  let confirmCalls = 0;
+  const broker = new CapabilityBroker({
+    manifest: payManifest,
+    platform: "web",
+    userId: "u1",
+    channelId: "c1",
+    authPrivateKeyHex: kp.privateKeyHex,
+    authPublicKeyHex: kp.publicKeyHex,
+    onConfirmPayment: async () => {
+      confirmCalls += 1;
+      await new Promise((r) => setTimeout(r, 15));
+      return { approved: true, transactionId: `tx-${confirmCalls}` };
+    },
+  });
+
+  // Huge key exceeds tiny quota even with empty value
+  assert.throws(() => broker.kv.set("x".repeat(300), ""), /quota exceeded/i);
+
+  const tok1 = broker.gestures.mint();
+  const tok2 = broker.gestures.mint();
+  const payPayload = JSON.stringify({
+    productId: "pro",
+    amountMinor: 500,
+    currency: "USD",
+    kind: "digital_good",
+    idempotencyKey: "same-idem",
+  });
+  const [res1, res2] = await Promise.all([
+    broker.handleCapCallBytes(
+      encodeControlMessage({ type: ControlMsgType.CAP_CALL, reqId: 101, capId: CapId.PAYMENTS, methodId: 2, userGestureToken: tok1, payload: payPayload })
+    ),
+    broker.handleCapCallBytes(
+      encodeControlMessage({ type: ControlMsgType.CAP_CALL, reqId: 102, capId: CapId.PAYMENTS, methodId: 2, userGestureToken: tok2, payload: payPayload })
+    ),
+  ]);
+  assert.equal(confirmCalls, 1);
+  assert.equal(decodeControlMessage(res1!).type, ControlMsgType.CAP_RESULT);
+  assert.equal(decodeControlMessage(res2!).type, ControlMsgType.CAP_RESULT);
+
+  // Mismatched params with same idempotencyKey rejected
+  const mismatched = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 103,
+        capId: CapId.PAYMENTS,
+        methodId: 2,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({ productId: "other", amountMinor: 999, currency: "USD", kind: "digital_good", idempotencyKey: "same-idem" }),
+      })
+    ))!
+  );
+  assert.ok(mismatched.type === ControlMsgType.CAP_RESULT && mismatched.status === CapStatus.INVALID_ARGS);
+
+  // 4. ShadowDomRenderer clears UNSET props and handles destroy+create in same commit
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+  const container = doc.createElement("div");
+  doc.body.appendChild(container);
+  const sr = new ShadowDomRenderer(container, { sendControlMessage: () => {} });
+  sr.applyCommit(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.COLUMN, parentId: 0, index: 0 },
+      { op: Opcode.CREATE_NODE, nodeId: 2, kind: NodeKind.BUTTON, parentId: 1, index: 0 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 2,
+        props: [
+          { propId: PropId.LABEL, value: { tag: TypeTag.STRING_REF, value: "Btn" } },
+          { propId: PropId.VARIANT, value: { tag: TypeTag.STRING_REF, value: "primary" } },
+          { propId: PropId.DISABLED, value: { tag: TypeTag.BOOL, value: true } },
+        ],
+      },
+      { op: Opcode.CREATE_NODE, nodeId: 3, kind: NodeKind.TEXT, parentId: 1, index: 1 },
+    ])
+  );
+  const btnEl = sr.getElement(2) as HTMLButtonElement;
+  assert.equal(btnEl.getAttribute("data-variant"), "primary");
+  assert.equal(btnEl.disabled, true);
+
+  // Unset VARIANT & DISABLED + destroy node 3 and create node 4 in same commit
+  sr.applyCommit(
+    encodeCommit(2, 0, [
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 2,
+        props: [
+          { propId: PropId.VARIANT, value: { tag: TypeTag.UNSET } },
+          { propId: PropId.DISABLED, value: { tag: TypeTag.UNSET } },
+        ],
+      },
+      { op: Opcode.DESTROY_SUBTREE, nodeId: 3 },
+      { op: Opcode.CREATE_NODE, nodeId: 4, kind: NodeKind.TEXT, parentId: 1, index: 1 },
+    ])
+  );
+  assert.equal(btnEl.hasAttribute("data-variant"), false);
+  assert.equal(btnEl.disabled, false);
+  const colEl = sr.getElement(1)!;
+  assert.equal(colEl.children.length, 2);
+  assert.equal((colEl.children[0] as HTMLElement).dataset.nodeId, "2");
+  assert.equal((colEl.children[1] as HTMLElement).dataset.nodeId, "4");
+});

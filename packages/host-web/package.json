@@ -47,6 +47,7 @@
   },
   "dependencies": {
     "@mezon/capp-bundle": "^0.1.0",
-    "@mezon/capp-wire": "^0.1.0"
+    "@mezon/capp-wire": "^0.1.0",
+    "fzstd": "^0.1.1"
   }
 }

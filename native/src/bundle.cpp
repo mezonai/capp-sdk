@@ -95,8 +95,35 @@ std::string canonicalize_bundle_path(std::string_view raw) {
 }
 
 void validate_manifest(CappManifest& m) {
+    auto is_semver = [](const std::string& v) {
+        if (v.empty()) return false;
+        size_t dash = v.find('-');
+        std::string_view core = (dash == std::string::npos) ? std::string_view(v) : std::string_view(v).substr(0, dash);
+        if (core.empty()) return false;
+        size_t dot1 = core.find('.');
+        if (dot1 == std::string_view::npos) return false;
+        size_t dot2 = core.find('.', dot1 + 1);
+        if (dot2 == std::string_view::npos) return false;
+        if (core.find('.', dot2 + 1) != std::string_view::npos) return false;
+        auto all_digits = [](std::string_view p) {
+            if (p.empty()) return false;
+            if (p.size() > 1 && p.front() == '0') return false;
+            for (unsigned char c : p) {
+                if (c < '0' || c > '9') return false;
+            }
+            return true;
+        };
+        return all_digits(core.substr(0, dot1)) &&
+               all_digits(core.substr(dot1 + 1, dot2 - dot1 - 1)) &&
+               all_digits(core.substr(dot2 + 1));
+    };
+
+    // Reverse-DNS id matching /^[a-z][a-z0-9-]*(\.[a-z0-9-]+)+$/
     size_t part_count = 0;
     {
+        if (m.id.empty() || m.id.size() > 128) {
+            throw BundleError("Invalid reverse-DNS id length: " + m.id);
+        }
         size_t pos = 0;
         while (true) {
             size_t dot = m.id.find('.', pos);
@@ -106,27 +133,47 @@ void validate_manifest(CappManifest& m) {
             if (seg.empty()) {
                 throw BundleError("Invalid reverse-DNS id: " + m.id);
             }
+            if (part_count == 0 && (seg.front() < 'a' || seg.front() > 'z')) {
+                throw BundleError("Invalid reverse-DNS id prefix: " + m.id);
+            }
+            for (unsigned char c : seg) {
+                bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-';
+                if (!ok) {
+                    throw BundleError("Illegal character in reverse-DNS id: " + m.id);
+                }
+            }
             ++part_count;
             if (dot == std::string::npos) break;
             pos = dot + 1;
         }
     }
     if (part_count < 2) throw BundleError("Invalid reverse-DNS id: " + m.id);
+    if (!is_semver(m.version)) throw BundleError("Invalid SemVer version: " + m.version);
     if (m.version_code < 1) throw BundleError("version_code must be >= 1");
     if (m.sdk_api_version < 1) throw BundleError("sdk_api_version must be >= 1");
+    if (!is_semver(m.min_host_version)) throw BundleError("Invalid min_host_version: " + m.min_host_version);
     m.entry = canonicalize_bundle_path(m.entry);
     if (!std::isfinite(m.capabilities.kv_local_quota_mb) || m.capabilities.kv_local_quota_mb < 0.0) {
         throw BundleError("kv_local_quota_mb must be >= 0");
     }
-    for (const auto& origin : m.capabilities.network_allowlist) {
-        if (origin.rfind("https://", 0) != 0 && origin.rfind("wss://", 0) != 0) {
-            throw BundleError("Invalid network_allowlist origin: " + origin);
+    auto check_origin_syntax = [](const std::string& origin, const char* field, bool allow_wss) {
+        bool is_https = origin.rfind("https://", 0) == 0;
+        bool is_wss = allow_wss && origin.rfind("wss://", 0) == 0;
+        if (!is_https && !is_wss) {
+            throw BundleError(std::string("Invalid ") + field + " origin: " + origin);
         }
+        std::string_view rest = std::string_view(origin).substr(is_https ? 8 : 6);
+        size_t slash = rest.find_first_of("/?#");
+        std::string_view authority = (slash == std::string_view::npos) ? rest : rest.substr(0, slash);
+        if (authority.empty() || authority.find('@') != std::string_view::npos) {
+            throw BundleError(std::string("Malformed authority in ") + field + ": " + origin);
+        }
+    };
+    for (const auto& origin : m.capabilities.network_allowlist) {
+        check_origin_syntax(origin, "network_allowlist", true);
     }
     for (const auto& origin : m.capabilities.image_proxy_allowlist) {
-        if (origin.rfind("https://", 0) != 0) {
-            throw BundleError("Invalid image_proxy_allowlist origin: " + origin);
-        }
+        check_origin_syntax(origin, "image_proxy_allowlist", false);
     }
     if (m.assets.has_value()) {
         if (m.assets->icon.has_value()) {
@@ -568,7 +615,9 @@ MzaReader open_mza(const uint8_t* bytes, size_t len, const OpenMzaOptions& opts)
         if (codec != CODEC_RAW && codec != CODEC_ZSTD) {
             throw BundleError("Unknown codec in TOC");
         }
-        if (chunk_offset_u64 > len) throw BundleError("Chunk offset out of range");
+        if (chunk_offset_u64 > trailer_offset) {
+            throw BundleError("Chunk offset out of range");
+        }
 
         entries.emplace(path, MzaTocEntry{
             path,
@@ -614,28 +663,34 @@ MzaReader open_mza(const uint8_t* bytes, size_t len, const OpenMzaOptions& opts)
     validate_manifest(manifest);
     EffectiveHostBudgets budgets = clamp_host_budgets(manifest);
 
+    if (entries.count(manifest.entry) == 0) {
+        throw BundleError("Manifest entry missing from bundle TOC: " + manifest.entry);
+    }
+
     if (opts.revocations) {
         if (auto reason = find_revocation_reason(*opts.revocations, manifest.id, manifest.version_code)) {
             throw BundleError("App quarantined: " + *reason);
         }
     }
-    if (opts.version_store) {
-        opts.version_store->check_and_record(manifest.id, manifest.version_code);
-    }
 
     size_t total_uncompressed = 0;
     for (const auto& kv : entries) {
         const auto& e = kv.second;
-        if (e.chunk_offset < toc_end_offset || e.compressed_size > trailer_offset - e.chunk_offset) {
+        if (e.chunk_offset < toc_end_offset || e.chunk_offset > trailer_offset ||
+            e.compressed_size > trailer_offset - e.chunk_offset) {
             throw BundleError("Chunk out of bounds for " + e.path);
         }
         if (e.uncompressed_size > budgets.ceilings.max_asset_bytes) {
             throw BundleError("Asset uncompressed cap exceeded");
         }
+        if (e.uncompressed_size > budgets.ceilings.max_bundle_uncompressed_mb * 1024 * 1024 - total_uncompressed) {
+            throw BundleError("Total uncompressed size exceeds tier cap");
+        }
         total_uncompressed += e.uncompressed_size;
     }
-    if (total_uncompressed > budgets.ceilings.max_bundle_uncompressed_mb * 1024 * 1024) {
-        throw BundleError("Total uncompressed size exceeds tier cap");
+
+    if (opts.version_store) {
+        opts.version_store->check_and_record(manifest.id, manifest.version_code);
     }
 
     return MzaReader(bytes, len, std::move(manifest), budgets, std::move(entries));

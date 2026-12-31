@@ -59,25 +59,34 @@ export function createAutoSessionClient(
   let cachedCredential: string | null = null;
   let cachedExpiresAtMs = 0;
   let inFlight: Promise<string> | null = null;
+  let sessionEpoch = 0;
+  let refreshSeq = 0;
 
   const isCacheValid = (nowMs = Date.now()): boolean => {
     if (!cachedCredential) return false;
     return nowMs < cachedExpiresAtMs;
   };
 
-  const loginWithHostSession = async (forceRefresh: boolean): Promise<string> => {
+  const loginWithHostSession = async (forceRefresh: boolean, opEpoch: number): Promise<string> => {
     setStatus("authenticating");
     setError(null);
     try {
       const assertion = await auth.getHostSession({ forceRefresh });
+      if (opEpoch !== sessionEpoch) {
+        throw new Error("Session logged out during authentication");
+      }
       setHostSession(assertion);
 
       const nowMs = Date.now();
       if (!options.loginUrl) {
         const ttl = Math.max(10_000, assertion.expiresAtMs - nowMs);
         const effectiveBuffer = Math.min(requestedBufferMs, Math.floor(ttl / 4));
+        if (opEpoch !== sessionEpoch) {
+          throw new Error("Session logged out during authentication");
+        }
         cachedCredential = assertion.webAppData;
         cachedExpiresAtMs = assertion.expiresAtMs - effectiveBuffer;
+        refreshSeq += 1;
         setStatus("authenticated");
         return cachedCredential;
       }
@@ -91,6 +100,10 @@ export function createAutoSessionClient(
         headers: { "Content-Type": "application/json" },
         body: reqBody,
       });
+
+      if (opEpoch !== sessionEpoch) {
+        throw new Error("Session logged out during authentication");
+      }
 
       if (res.status < 200 || res.status >= 300) {
         throw new Error(`Auto-login rejected with status ${res.status}`);
@@ -122,13 +135,21 @@ export function createAutoSessionClient(
         throw new Error("Auto-login response missing accessToken");
       }
 
+      if (opEpoch !== sessionEpoch) {
+        throw new Error("Session logged out during authentication");
+      }
+
       const ttlMs = expiresInSec * 1000;
       const effectiveBuffer = Math.min(requestedBufferMs, Math.floor(ttlMs / 4));
       cachedCredential = accessToken;
       cachedExpiresAtMs = Date.now() + ttlMs - effectiveBuffer;
+      refreshSeq += 1;
       setStatus("authenticated");
       return accessToken;
     } catch (err) {
+      if (opEpoch !== sessionEpoch) {
+        throw err;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       cachedCredential = null;
       cachedExpiresAtMs = 0;
@@ -138,18 +159,32 @@ export function createAutoSessionClient(
     }
   };
 
-  const ensureLoggedIn = async (opts?: { forceRefresh?: boolean }): Promise<string> => {
-    const forceRefresh = Boolean(opts?.forceRefresh);
+  const ensureCredentialInternal = async (
+    forceRefresh: boolean,
+    failedCredential?: string
+  ): Promise<string> => {
     if (!forceRefresh && isCacheValid()) {
       return cachedCredential!;
     }
-    if (inFlight) {
-      if (!forceRefresh) {
-        return inFlight;
-      }
-      await inFlight.catch(() => undefined);
+    if (forceRefresh && failedCredential !== undefined && isCacheValid() && cachedCredential !== failedCredential) {
+      return cachedCredential!;
     }
-    const promise = loginWithHostSession(forceRefresh).finally(() => {
+    if (inFlight) {
+      const seqBefore = refreshSeq;
+      const existing = inFlight;
+      if (!forceRefresh) {
+        return existing;
+      }
+      await existing.catch(() => undefined);
+      if (
+        (failedCredential !== undefined && isCacheValid() && cachedCredential !== failedCredential) ||
+        (refreshSeq !== seqBefore && isCacheValid())
+      ) {
+        return cachedCredential!;
+      }
+    }
+    const opEpoch = sessionEpoch;
+    const promise = loginWithHostSession(forceRefresh, opEpoch).finally(() => {
       if (inFlight === promise) {
         inFlight = null;
       }
@@ -158,19 +193,22 @@ export function createAutoSessionClient(
     return promise;
   };
 
+  const ensureLoggedIn = async (opts?: { forceRefresh?: boolean }): Promise<string> =>
+    ensureCredentialInternal(Boolean(opts?.forceRefresh));
+
   const authedFetch = async (url: string, init: NetRequestInit = {}): Promise<NetResponse> => {
     const callerSuppliedAuth = hasHeaderCaseInsensitive(
       init.headers ?? {},
       authHeaderName.toLowerCase()
     );
-    const token = await ensureLoggedIn();
+    const token = await ensureCredentialInternal(false);
     const res = await net.fetch(url, {
       ...init,
       headers: withAuthHeader(init.headers, authHeaderName, `${authScheme} ${token}`),
     });
 
     if (res.status === 401 && !callerSuppliedAuth) {
-      const refreshedToken = await ensureLoggedIn({ forceRefresh: true });
+      const refreshedToken = await ensureCredentialInternal(true, token);
       return net.fetch(url, {
         ...init,
         headers: withAuthHeader(init.headers, authHeaderName, `${authScheme} ${refreshedToken}`),
@@ -180,6 +218,8 @@ export function createAutoSessionClient(
   };
 
   const logout = (): void => {
+    sessionEpoch += 1;
+    inFlight = null;
     cachedCredential = null;
     cachedExpiresAtMs = 0;
     setError(null);

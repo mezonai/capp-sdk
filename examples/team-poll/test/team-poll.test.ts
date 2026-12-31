@@ -102,6 +102,7 @@ test("examples/team-poll full interaction flow on ShadowDomRenderer + Capability
       instanceId: "poll-inst-1",
       platform: "web",
       hostVersion: "2.4.0",
+      supportedFeatures: ["surface2d", "chat_card_post"],
       user: { scopedId: "u-1", displayName: "Nguyen" },
       channel: { scopedId: "c-lunch", type: "channel" },
       bridge: {

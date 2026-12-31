@@ -118,6 +118,30 @@ uint8_t *mza_host_invoke_wasm(
     size_t input_len,
     size_t *out_len
 );
+/* Optional host environment / policy configuration & sync helpers. */
+int32_t mza_host_set_platform(MzaHostHandle *handle, uint8_t platform_kind);
+int32_t mza_host_set_signature_policy(
+    MzaHostHandle *handle,
+    uint8_t require_developer_sig,
+    uint8_t require_registry_sig
+);
+int32_t mza_host_sync_clock(MzaHostHandle *handle, uint64_t elapsed_ms);
+int32_t mza_host_dispatch_surface_frame_tick(
+    MzaHostHandle *handle,
+    uint32_t node_id,
+    uint32_t frame_seq,
+    double timestamp_ms,
+    float width_dp,
+    float height_dp
+);
+char *mza_host_take_pending_payment_requests_json(MzaHostHandle *handle);
+int32_t mza_host_resolve_payment_response(
+    MzaHostHandle *handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char *response_json
+);
+
 uint8_t *mza_host_read_asset(MzaHostHandle *handle, const char *asset_path, size_t *out_len);
 void mza_host_bytes_free(uint8_t *ptr, size_t len);
 const char *mza_host_last_error(const MzaHostHandle *handle);

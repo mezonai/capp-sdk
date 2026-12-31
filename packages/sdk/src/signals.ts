@@ -3,15 +3,22 @@ type Computation = {
   deps: Set<Set<Computation>>;
   cleanups: Array<() => void>;
   owned: Computation[];
+  disposed: boolean;
 };
 
 let activeComputation: Computation | null = null;
 let batchDepth = 0;
 const pendingEffects = new Set<Computation>();
 
+function disposeComputation(comp: Computation): void {
+  comp.disposed = true;
+  pendingEffects.delete(comp);
+  cleanupComputation(comp);
+}
+
 function cleanupComputation(comp: Computation): void {
   for (const child of comp.owned) {
-    cleanupComputation(child);
+    disposeComputation(child);
   }
   comp.owned.length = 0;
   for (const cb of comp.cleanups) {
@@ -25,6 +32,7 @@ function cleanupComputation(comp: Computation): void {
 }
 
 function runComputation(comp: Computation): void {
+  if (comp.disposed) return;
   cleanupComputation(comp);
   const prev = activeComputation;
   activeComputation = comp;
@@ -36,6 +44,7 @@ function runComputation(comp: Computation): void {
 }
 
 function scheduleEffect(comp: Computation): void {
+  if (comp.disposed) return;
   if (batchDepth > 0) {
     pendingEffects.add(comp);
     return;
@@ -79,12 +88,13 @@ export function createEffect(fn: () => void): () => void {
     deps: new Set(),
     cleanups: [],
     owned: [],
+    disposed: false,
   };
   if (activeComputation) {
     activeComputation.owned.push(comp);
   }
   runComputation(comp);
-  return () => cleanupComputation(comp);
+  return () => disposeComputation(comp);
 }
 
 export function createMemo<T>(fn: () => T): Accessor<T> {

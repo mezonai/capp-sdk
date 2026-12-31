@@ -1,3 +1,6 @@
+import dns from "node:dns/promises";
+import net from "node:net";
+
 export interface AddAppParams {
   appname: string;
   appUrl: string;
@@ -25,6 +28,7 @@ export interface RegisterAppOnMezonOptions extends AddAppParams {
   apiUrl: string;
   bearerToken: string;
   fetcher?: typeof fetch;
+  allowPrivateApiUrl?: boolean;
 }
 
 function writeVarint(out: number[], value: number | bigint): void {
@@ -157,6 +161,41 @@ export function decodeMezonApp(bytes: Uint8Array): MezonAppRecord {
   return rec;
 }
 
+function isBlockedRpcIp(rawIp: string): boolean {
+  let ip = rawIp.trim().toLowerCase();
+  if (ip.startsWith("[") && ip.endsWith("]")) ip = ip.slice(1, -1);
+  const zoneIdx = ip.indexOf("%");
+  if (zoneIdx !== -1) ip = ip.slice(0, zoneIdx);
+  if (net.isIPv4(ip)) {
+    const [a, b] = ip.split(".").map(Number) as [number, number];
+    return (
+      a === 0 ||
+      a === 10 ||
+      a === 127 ||
+      (a === 169 && b === 254) ||
+      (a === 172 && b >= 16 && b <= 31) ||
+      (a === 192 && b === 168) ||
+      (a === 100 && b >= 64 && b <= 127) ||
+      a >= 224
+    );
+  }
+  if (net.isIPv6(ip)) {
+    if (ip === "::" || ip === "::1" || ip.startsWith("fc") || ip.startsWith("fd") || ip.startsWith("fe80") || ip.startsWith("fec0") || ip.startsWith("ff")) {
+      return true;
+    }
+    if (ip.startsWith("::ffff:")) {
+      const inner = ip.slice("::ffff:".length);
+      if (net.isIPv4(inner)) return isBlockedRpcIp(inner);
+      return true;
+    }
+    if (ip.startsWith("64:ff9b:") || ip.startsWith("2002:") || ip.startsWith("2001:0:")) {
+      return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 function assertHttpOrHttpsUrl(raw: string, label: string): URL {
   let u: URL;
   try {
@@ -172,6 +211,22 @@ function assertHttpOrHttpsUrl(raw: string, label: string): URL {
 
 export async function registerAppOnMezon(opts: RegisterAppOnMezonOptions): Promise<MezonAppRecord> {
   const apiUrl = assertHttpOrHttpsUrl(opts.apiUrl, "Mezon API URL");
+  if (!opts.allowPrivateApiUrl) {
+    if (apiUrl.protocol !== "https:") {
+      throw new Error("Mezon API URL must use https://");
+    }
+    const bareHost = apiUrl.hostname.replace(/^\[|\]$/g, "").split("%")[0]!;
+    if (net.isIP(bareHost)) {
+      if (isBlockedRpcIp(bareHost)) {
+        throw new Error(`SSRF blocked private/reserved Mezon API host: ${apiUrl.hostname}`);
+      }
+    } else {
+      const ips = await dns.lookup(bareHost, { all: true }).catch(() => []);
+      if (ips.length === 0 || ips.some((r) => isBlockedRpcIp(r.address))) {
+        throw new Error(`SSRF blocked DNS target for Mezon API URL: ${apiUrl.hostname}`);
+      }
+    }
+  }
   assertHttpOrHttpsUrl(opts.appUrl, "Bundle App URL");
   const token = opts.bearerToken.trim();
   if (!token) {
@@ -205,8 +260,7 @@ export async function registerAppOnMezon(opts: RegisterAppOnMezonOptions): Promi
 
   const respBuf = new Uint8Array(await resp.arrayBuffer());
   if (!resp.ok) {
-    const errText = new TextDecoder().decode(respBuf).trim();
-    throw new Error(`Mezon AddApp failed (HTTP ${resp.status}): ${errText || resp.statusText}`);
+    throw new Error(`Mezon AddApp failed (HTTP ${resp.status})`);
   }
 
   return decodeMezonApp(respBuf);

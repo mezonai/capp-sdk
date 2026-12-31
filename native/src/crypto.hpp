@@ -79,13 +79,17 @@ std::vector<uint8_t> aes256_gcm_encrypt(
     const std::array<uint8_t, 32>& key,
     const std::array<uint8_t, 12>& nonce,
     const uint8_t* plaintext,
-    size_t len);
+    size_t len,
+    const uint8_t* aad = nullptr,
+    size_t aad_len = 0);
 
 std::vector<uint8_t> aes256_gcm_decrypt(
     const std::array<uint8_t, 32>& key,
     const std::array<uint8_t, 12>& nonce,
     const uint8_t* ciphertext_and_tag,
-    size_t len);
+    size_t len,
+    const uint8_t* aad = nullptr,
+    size_t aad_len = 0);
 
 std::map<std::string, std::string> verify_intermediate_key_manifest(
     const SignedIntermediateKeyManifest& manifest,

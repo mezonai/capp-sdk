@@ -12,11 +12,20 @@ export const SANDBOX_IFRAME_ATTRS = {
   sandbox: "allow-scripts",
 } as const;
 
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 export function buildSandboxIframeHtml(scriptSrc = "/sandbox.js"): string {
   return `<!doctype html>
 <html>
   <head><meta charset="utf-8"><title>Mezon Sandbox</title></head>
-  <body><script src="${scriptSrc}"></script></body>
+  <body><script src="${escapeHtmlAttr(scriptSrc)}"></script></body>
 </html>`;
 }
 

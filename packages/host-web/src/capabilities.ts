@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 import {
   CapId,
@@ -42,32 +44,93 @@ function isPrivateOrReservedIpv4(ip: string): boolean {
   return false;
 }
 
+function stripIpv6ZoneAndBrackets(raw: string): string {
+  let s = raw.trim().toLowerCase();
+  if (s.startsWith("[") && s.endsWith("]")) {
+    s = s.slice(1, -1);
+  }
+  const zoneIdx = s.indexOf("%");
+  if (zoneIdx !== -1) {
+    s = s.slice(0, zoneIdx);
+  }
+  return s;
+}
+
+function parseIpv6Hextets(ip: string): number[] | null {
+  if (ip.includes(":::")) return null;
+  const halves = ip.split("::");
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const parts = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < parts.length; i++) {
+      const part = parts[i]!;
+      if (!part) return null;
+      if (part.includes(".")) {
+        if (i !== parts.length - 1 || !net.isIPv4(part)) return null;
+        const octets = part.split(".").map(Number);
+        out.push(((octets[0]! << 8) | octets[1]!) & 0xffff);
+        out.push(((octets[2]! << 8) | octets[3]!) & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        out.push(Number.parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]!);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parseSide(halves[1]!);
+  if (!right) return null;
+  const fill = 8 - (left.length + right.length);
+  if (fill < 1) return null;
+  return [...left, ...new Array<number>(fill).fill(0), ...right];
+}
+
 export function isBlockedIpAddress(rawIp: string): boolean {
-  const ip = rawIp.trim().toLowerCase();
+  const ip = stripIpv6ZoneAndBrackets(rawIp);
   if (net.isIPv4(ip)) {
     return isPrivateOrReservedIpv4(ip);
   }
   if (net.isIPv6(ip)) {
-    if (ip === "::" || ip === "::1") return true;
-    if (ip.startsWith("::ffff:")) {
-      const v4 = ip.slice("::ffff:".length);
-      if (net.isIPv4(v4)) return isPrivateOrReservedIpv4(v4);
-      // Hex mapped IPv4 e.g. ::ffff:7f00:0001
-      const hexParts = v4.split(":");
-      if (hexParts.length === 2) {
-        const hi = parseInt(hexParts[0]!, 16);
-        const lo = parseInt(hexParts[1]!, 16);
-        if (!Number.isNaN(hi) && !Number.isNaN(lo)) {
-          const v4Str = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-          return isPrivateOrReservedIpv4(v4Str);
-        }
-      }
+    const h = parseIpv6Hextets(ip);
+    if (!h) return true;
+    const allZero = h.every((x) => x === 0);
+    if (allZero) return true; // ::/128
+    if (h.slice(0, 7).every((x) => x === 0) && h[7] === 1) return true; // ::1/128
+    // ::/96 deprecated IPv4-compatible & ::ffff:0:0/96 IPv4-mapped
+    if (h.slice(0, 5).every((x) => x === 0) && (h[5] === 0 || h[5] === 0xffff)) {
       return true;
     }
-    const firstHextet = parseInt(ip.split(":")[0] || "0", 16);
-    if ((firstHextet & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-    if ((firstHextet & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-    if (ip.startsWith("ff")) return true; // multicast
+    // ::ffff:0:0:0/96 IPv4-translated
+    if (h.slice(0, 4).every((x) => x === 0) && h[4] === 0xffff && h[5] === 0) {
+      return true;
+    }
+    // 64:ff9b::/96 NAT64 well-known & 64:ff9b:1::/48 NAT64 local-use
+    if (h[0] === 0x0064 && h[1] === 0xff9b && ((h[2] === 0 && h[3] === 0 && h[4] === 0 && h[5] === 0) || h[2] === 1)) {
+      return true;
+    }
+    // 100::/64 discard-only
+    if (h[0] === 0x0100 && h[1] === 0 && h[2] === 0 && h[3] === 0) {
+      return true;
+    }
+    // 2001::/32 Teredo, 2001:2::/48 benchmarking, 2002::/16 6to4
+    if (h[0] === 0x2001 && (h[1] === 0 || (h[1] === 2 && h[2] === 0))) {
+      return true;
+    }
+    if (h[0] === 0x2002) {
+      return true;
+    }
+    if ((h[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+    if ((h[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+    if ((h[0]! & 0xffc0) === 0xfec0) return true; // fec0::/10 site-local
+    if ((h[0]! & 0xff00) === 0xff00) return true; // ff00::/8 multicast
     return false;
   }
   return true;
@@ -88,32 +151,44 @@ export class EncryptedKvStore {
     }
   }
 
-  private encrypt(plaintext: string): Buffer {
+  private encrypt(key: string, plaintext: string): Buffer {
     const iv = crypto.randomBytes(12);
     const cipher = crypto.createCipheriv("aes-256-gcm", this.dek, iv);
+    cipher.setAAD(Buffer.from(key, "utf8"));
     const enc = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
     const tag = cipher.getAuthTag();
     return Buffer.concat([iv, tag, enc]);
   }
 
-  private decrypt(blob: Buffer): string {
+  private decrypt(key: string, blob: Buffer): string {
     const iv = blob.subarray(0, 12);
     const tag = blob.subarray(12, 28);
     const ct = blob.subarray(28);
     const decipher = crypto.createDecipheriv("aes-256-gcm", this.dek, iv);
+    decipher.setAAD(Buffer.from(key, "utf8"));
     decipher.setAuthTag(tag);
     return Buffer.concat([decipher.update(ct), decipher.final()]).toString("utf8");
   }
 
+  private entryCost(key: string, blob: Buffer): number {
+    return Buffer.byteLength(key, "utf8") + blob.byteLength;
+  }
+
   get(key: string): string | null {
     const blob = this.records.get(key);
-    return blob ? this.decrypt(blob) : null;
+    return blob ? this.decrypt(key, blob) : null;
   }
 
   set(key: string, value: string): void {
-    const nextBlob = this.encrypt(value);
-    const prevSize = this.records.get(key)?.byteLength ?? 0;
-    const nextTotal = this.totalBytes - prevSize + nextBlob.byteLength;
+    if (!key || Buffer.byteLength(key, "utf8") > 4096) {
+      throw Object.assign(new Error("KV key length must be 1..4096 UTF-8 bytes"), {
+        statusCode: CapStatus.INVALID_ARGS,
+      });
+    }
+    const nextBlob = this.encrypt(key, value);
+    const prevBlob = this.records.get(key);
+    const prevSize = prevBlob ? this.entryCost(key, prevBlob) : 0;
+    const nextTotal = this.totalBytes - prevSize + this.entryCost(key, nextBlob);
     if (nextTotal > this.quotaBytes) {
       throw new Error(`KV quota exceeded: ${nextTotal} > ${this.quotaBytes}`);
     }
@@ -124,7 +199,7 @@ export class EncryptedKvStore {
   delete(key: string): void {
     const prev = this.records.get(key);
     if (prev) {
-      this.totalBytes -= prev.byteLength;
+      this.totalBytes -= this.entryCost(key, prev);
       this.records.delete(key);
     }
   }
@@ -144,7 +219,16 @@ export class GestureTokenRegistry {
 
   constructor(private readonly ttlMs = 5_000) {}
 
+  private pruneExpired(nowMs: number): void {
+    for (const [tok, issuedAt] of this.tokens.entries()) {
+      if (nowMs - issuedAt > this.ttlMs) {
+        this.tokens.delete(tok);
+      }
+    }
+  }
+
   mint(nowMs = Date.now()): bigint {
+    this.pruneExpired(nowMs);
     const tok = BigInt.asUintN(64, BigInt("0x" + crypto.randomBytes(8).toString("hex")) || 1n);
     const nonZero = tok === 0n ? 1n : tok;
     this.tokens.set(nonZero, nowMs);
@@ -152,6 +236,7 @@ export class GestureTokenRegistry {
   }
 
   consume(token: bigint, nowMs = Date.now()): boolean {
+    this.pruneExpired(nowMs);
     if (token === 0n) return false;
     const issuedAt = this.tokens.get(token);
     if (issuedAt === undefined) return false;
@@ -164,19 +249,40 @@ export function verifyJwtEd25519(
   jwt: string,
   publicKeyHex: string,
   expectedAudience?: string,
-  nowSec = Math.floor(Date.now() / 1000)
+  nowSec = Math.floor(Date.now() / 1000),
+  expectedIssuer?: string
 ): Record<string, unknown> {
   const parts = jwt.split(".");
   if (parts.length !== 3) throw new Error("Invalid JWT format");
   const [h, p, s] = parts as [string, string, string];
+  let header: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(h, "base64url").toString("utf8")) as Record<string, unknown>;
+  } catch {
+    throw new Error("Invalid JWT header JSON");
+  }
+  if (header?.alg !== "EdDSA") {
+    throw new Error(`Invalid JWT alg: ${String(header?.alg)}`);
+  }
   const signingInput = new TextEncoder().encode(`${h}.${p}`);
   const sig = Buffer.from(s, "base64url");
   if (!verifyEd25519(signingInput, sig, publicKeyHex)) {
     throw new Error("Invalid JWT Ed25519 signature");
   }
   const claims = JSON.parse(Buffer.from(p, "base64url").toString("utf8")) as Record<string, unknown>;
-  if (typeof claims.exp === "number" && nowSec > claims.exp) {
+  if (typeof claims.exp !== "number" || !Number.isFinite(claims.exp)) {
+    throw new Error("JWT missing numeric exp claim");
+  }
+  if (nowSec > claims.exp) {
     throw new Error("JWT expired");
+  }
+  if (claims.nbf !== undefined) {
+    if (typeof claims.nbf !== "number" || !Number.isFinite(claims.nbf) || nowSec < claims.nbf) {
+      throw new Error("JWT not yet valid (nbf)");
+    }
+  }
+  if (expectedIssuer && claims.iss !== expectedIssuer) {
+    throw new Error(`JWT issuer mismatch: ${String(claims.iss)}`);
   }
   if (expectedAudience && claims.aud !== expectedAudience) {
     throw new Error(`JWT audience mismatch: ${String(claims.aud)}`);
@@ -222,6 +328,8 @@ export interface CapabilityBrokerOptions {
   netDeps?: NetProxyDeps;
   wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
   onPostCard?: (card: Record<string, unknown>) => void;
+  onReplyInteraction?: (payload: Record<string, unknown>) => void;
+  onOpenDeepLink?: (target: string) => void;
   onLog?: (entry: Record<string, unknown>) => void;
   onControlMessage?: (msgBytes: Uint8Array) => void;
   onPickMedia?: (req: Record<string, unknown>) => Promise<Record<string, unknown>> | Record<string, unknown>;
@@ -241,7 +349,8 @@ export class CapabilityBroker {
   private readonly voiceSessionSubscriptions = new Map<number, number>();
   private remoteVideoSnapshot: RemoteVideoTracksSnapshot = { callActive: false, tracks: [] };
   private voiceSessionSnapshot: VoiceSessionSnapshot = { ...EMPTY_VOICE_SESSION_SNAPSHOT, participants: [] };
-  private readonly paymentReceipts = new Map<string, Record<string, unknown>>();
+  private readonly paymentReceipts = new Map<string, { fingerprint: string; receipt: Record<string, unknown> }>();
+  private readonly inFlightPayments = new Map<string, { fingerprint: string; promise: Promise<Record<string, unknown>> }>();
 
   constructor(private readonly opts: CapabilityBrokerOptions) {
     this.budgets = clampHostBudgets(opts.manifest);
@@ -278,8 +387,10 @@ export class CapabilityBroker {
 
   async safeFetch(
     rawUrl: string,
-    init: { method?: string; headers?: Record<string, string>; body?: string } = {}
+    init: { method?: string; headers?: Record<string, string>; body?: string; timeoutMs?: number } = {}
   ): Promise<{ status: number; headers: Record<string, string>; body: string }> {
+    const MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
+    const timeoutMs = Math.min(30_000, Math.max(100, Number(init.timeoutMs) || 15_000));
     const dnsFn =
       this.opts.netDeps?.dnsLookup ??
       (async (hostname: string) => {
@@ -287,23 +398,14 @@ export class CapabilityBroker {
         return res.map((r) => r.address);
       });
 
-    const fetchFn =
-      this.opts.netDeps?.fetcher ??
-      (async (url: string, fInit: { method: string; headers?: Record<string, string>; body?: string }) => {
-        const r = await fetch(url, {
-          method: fInit.method,
-          headers: fInit.headers,
-          body: fInit.body,
-          redirect: "manual",
-        });
-        const headers: Record<string, string> = {};
-        r.headers.forEach((v, k) => {
-          headers[k.toLowerCase()] = v;
-        });
-        return { status: r.status, headers, body: await r.text() };
-      });
+    const injectedFetcher = this.opts.netDeps?.fetcher;
 
     let currentUrl = rawUrl;
+    let initialOrigin: string | null = null;
+    let currentMethod = (init.method ?? "GET").toUpperCase();
+    let currentHeaders: Record<string, string> = { ...(init.headers ?? {}) };
+    let currentBody = init.body;
+
     for (let hop = 0; hop <= 5; hop++) {
       let u: URL;
       try {
@@ -321,13 +423,26 @@ export class CapabilityBroker {
           statusCode: CapStatus.PERMISSION_DENIED,
         });
       }
+      if (initialOrigin === null) {
+        initialOrigin = u.origin;
+      } else if (u.origin !== initialOrigin) {
+        for (const hk of Object.keys(currentHeaders)) {
+          const low = hk.toLowerCase();
+          if (low === "authorization" || low === "cookie" || low === "proxy-authorization") {
+            delete currentHeaders[hk];
+          }
+        }
+      }
 
-      if (net.isIP(u.hostname)) {
-        if (isBlockedIpAddress(u.hostname)) {
+      const hostBare = stripIpv6ZoneAndBrackets(u.hostname);
+      let pinnedIp: string | null = null;
+      if (net.isIP(hostBare)) {
+        if (isBlockedIpAddress(hostBare)) {
           throw Object.assign(new Error(`SSRF blocked literal IP: ${u.hostname}`), {
             statusCode: CapStatus.SSRF_BLOCKED,
           });
         }
+        pinnedIp = hostBare;
       } else {
         const ips = await dnsFn(u.hostname);
         if (ips.length === 0 || ips.some(isBlockedIpAddress)) {
@@ -335,13 +450,90 @@ export class CapabilityBroker {
             statusCode: CapStatus.SSRF_BLOCKED,
           });
         }
+        pinnedIp = stripIpv6ZoneAndBrackets(ips[0]!);
       }
 
-      const res = await fetchFn(currentUrl, {
-        method: init.method ?? "GET",
-        headers: init.headers,
-        body: init.body,
-      });
+      let res: { status: number; headers: Record<string, string>; body: string };
+      if (injectedFetcher) {
+        let tmoHandle: ReturnType<typeof setTimeout> | null = null;
+        try {
+          res = await Promise.race([
+            injectedFetcher(currentUrl, {
+              method: currentMethod,
+              headers: currentHeaders,
+              body: currentBody,
+            }),
+            new Promise<never>((_, reject) => {
+              tmoHandle = setTimeout(
+                () => reject(Object.assign(new Error("Network request timed out"), { statusCode: CapStatus.HOST_ERROR })),
+                timeoutMs
+              );
+            }),
+          ]);
+        } finally {
+          if (tmoHandle !== null) clearTimeout(tmoHandle);
+        }
+        if (Buffer.byteLength(res.body, "utf8") > MAX_RESPONSE_BYTES) {
+          throw Object.assign(new Error("Response body exceeds 2 MiB limit"), {
+            statusCode: CapStatus.QUOTA_EXCEEDED,
+          });
+        }
+      } else {
+        const family = net.isIP(pinnedIp!) === 6 ? 6 : 4;
+        const resolvedAddr = pinnedIp!;
+        res = await new Promise((resolve, reject) => {
+          const req = https.request(
+            u,
+            {
+              method: currentMethod,
+              headers: currentHeaders,
+              timeout: timeoutMs,
+              lookup: (_hostname, _options, cb) => {
+                cb(null, resolvedAddr, family);
+              },
+            },
+            (resp: http.IncomingMessage) => {
+              const chunks: Buffer[] = [];
+              let totalBytes = 0;
+              resp.on("data", (chunk: Buffer) => {
+                totalBytes += chunk.length;
+                if (totalBytes > MAX_RESPONSE_BYTES) {
+                  req.destroy(
+                    Object.assign(new Error("Response body exceeds 2 MiB limit"), {
+                      statusCode: CapStatus.QUOTA_EXCEEDED,
+                    })
+                  );
+                  return;
+                }
+                chunks.push(chunk);
+              });
+              resp.on("end", () => {
+                const headers: Record<string, string> = {};
+                for (const [k, v] of Object.entries(resp.headers)) {
+                  if (typeof v === "string") headers[k.toLowerCase()] = v;
+                  else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(", ");
+                }
+                resolve({
+                  status: resp.statusCode ?? 0,
+                  headers,
+                  body: Buffer.concat(chunks).toString("utf8"),
+                });
+              });
+              resp.on("error", reject);
+            }
+          );
+          req.on("timeout", () => {
+            req.destroy(
+              Object.assign(new Error("Network request timed out"), { statusCode: CapStatus.HOST_ERROR })
+            );
+          });
+          req.on("error", reject);
+          if (currentBody !== undefined && currentMethod !== "GET" && currentMethod !== "HEAD") {
+            req.write(currentBody);
+          }
+          req.end();
+        });
+      }
 
       if (res.status >= 300 && res.status < 400) {
         const loc = res.headers["location"];
@@ -349,6 +541,14 @@ export class CapabilityBroker {
           throw Object.assign(new Error("Redirect missing Location header"), {
             statusCode: CapStatus.HOST_ERROR,
           });
+        }
+        if (res.status === 303 || ((res.status === 301 || res.status === 302) && currentMethod === "POST")) {
+          currentMethod = "GET";
+          currentBody = undefined;
+          delete currentHeaders["content-length"];
+          delete currentHeaders["Content-Length"];
+          delete currentHeaders["content-type"];
+          delete currentHeaders["Content-Type"];
         }
         currentUrl = new URL(loc, currentUrl).toString();
         continue;
@@ -467,6 +667,17 @@ export class CapabilityBroker {
             result = this.opts.manifest.capabilities.chat_card_post;
             break;
           }
+          if (msg.methodId === 4) {
+            const target = typeof payload.target === "string" ? payload.target.trim() : "";
+            if (!target) {
+              throw Object.assign(new Error("Deep link target required"), {
+                statusCode: CapStatus.INVALID_ARGS,
+              });
+            }
+            this.opts.onOpenDeepLink?.(target);
+            result = { ok: true, target };
+            break;
+          }
           if (!this.opts.manifest.capabilities.chat_card_post) {
             throw Object.assign(new Error("chat_card_post disabled in manifest"), {
               statusCode: CapStatus.PERMISSION_DENIED,
@@ -488,10 +699,18 @@ export class CapabilityBroker {
               });
             }
             this.chatTimestamps.push(now);
-            this.opts.onPostCard?.((payload.card as Record<string, unknown>) ?? payload);
+            if (msg.methodId === 2) {
+              this.opts.onPostCard?.((payload.card as Record<string, unknown>) ?? payload);
+            } else {
+              const replyCb = this.opts.onReplyInteraction ?? this.opts.onPostCard;
+              replyCb?.((payload.payload as Record<string, unknown>) ?? payload);
+            }
             result = { ok: true };
+            break;
           }
-          break;
+          throw Object.assign(new Error(`Unsupported CHAT method ${msg.methodId}`), {
+            statusCode: CapStatus.INVALID_ARGS,
+          });
         }
         case CapId.LOG: {
           this.opts.onLog?.(payload);
@@ -540,7 +759,19 @@ export class CapabilityBroker {
                 statusCode: CapStatus.PERMISSION_DENIED,
               });
             }
-            this.remoteVideoSubscriptions.set(msg.reqId, 1);
+            if (this.opts.onControlMessage) {
+              const chunk = encodeControlMessage({
+                type: ControlMsgType.CAP_STREAM_CHUNK,
+                reqId: msg.reqId,
+                seq: 1,
+                isFinal: false,
+                payload: JSON.stringify(this.remoteVideoSnapshot),
+              });
+              this.remoteVideoSubscriptions.set(msg.reqId, 2);
+              this.opts.onControlMessage(chunk);
+            } else {
+              this.remoteVideoSubscriptions.set(msg.reqId, 1);
+            }
             result = { subscribed: true, snapshot: this.remoteVideoSnapshot };
             break;
           }
@@ -692,12 +923,6 @@ export class CapabilityBroker {
               statusCode: CapStatus.INVALID_ARGS,
             });
           }
-          const existing = this.paymentReceipts.get(idempotencyKey);
-          if (existing) {
-            result = existing;
-            break;
-          }
-
           const platform = this.opts.platform ?? "web";
           const requiredProvider =
             platform === "ios"
@@ -707,6 +932,28 @@ export class CapabilityBroker {
                 : "mezon_web_checkout";
           const requestedProvider =
             typeof payload.provider === "string" ? payload.provider : requiredProvider;
+          const fingerprint = `${productId}|${amountMinor}|${currency}|${kind}|${requestedProvider}`;
+          const existing = this.paymentReceipts.get(idempotencyKey);
+          if (existing) {
+            if (existing.fingerprint !== fingerprint) {
+              throw Object.assign(new Error("Idempotency key reused with mismatched payment parameters"), {
+                statusCode: CapStatus.INVALID_ARGS,
+              });
+            }
+            result = existing.receipt;
+            break;
+          }
+          const pending = this.inFlightPayments.get(idempotencyKey);
+          if (pending) {
+            if (pending.fingerprint !== fingerprint) {
+              throw Object.assign(new Error("Idempotency key reused concurrently with mismatched parameters"), {
+                statusCode: CapStatus.INVALID_ARGS,
+              });
+            }
+            result = await pending.promise;
+            break;
+          }
+
           if (
             (platform === "ios" || platform === "android") &&
             (kind === "digital_good" || kind === "subscription") &&
@@ -723,30 +970,40 @@ export class CapabilityBroker {
               statusCode: CapStatus.PERMISSION_DENIED,
             });
           }
-          const confirm = await this.opts.onConfirmPayment({
-            provider: requestedProvider,
-            productId,
-            amountMinor,
-            currency,
-            kind,
-            idempotencyKey,
-            description: typeof payload.description === "string" ? payload.description : undefined,
-          });
-          if (!confirm.approved) {
-            throw Object.assign(new Error("User cancelled payment confirmation"), {
-              statusCode: CapStatus.PERMISSION_DENIED,
+          const confirmPromise = (async (): Promise<Record<string, unknown>> => {
+            const confirm = await this.opts.onConfirmPayment!({
+              provider: requestedProvider,
+              productId,
+              amountMinor,
+              currency,
+              kind,
+              idempotencyKey,
+              description: typeof payload.description === "string" ? payload.description : undefined,
             });
+            if (!confirm.approved) {
+              throw Object.assign(new Error("User cancelled payment confirmation"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            const receipt = {
+              transactionId: confirm.transactionId ?? `tx_${crypto.randomUUID()}`,
+              provider: requestedProvider,
+              productId,
+              amountMinor,
+              currency,
+              verified: true,
+            };
+            this.paymentReceipts.set(idempotencyKey, { fingerprint, receipt });
+            return receipt;
+          })();
+          this.inFlightPayments.set(idempotencyKey, { fingerprint, promise: confirmPromise });
+          try {
+            result = await confirmPromise;
+          } finally {
+            if (this.inFlightPayments.get(idempotencyKey)?.promise === confirmPromise) {
+              this.inFlightPayments.delete(idempotencyKey);
+            }
           }
-          const receipt = {
-            transactionId: confirm.transactionId ?? `tx_${crypto.randomUUID()}`,
-            provider: requestedProvider,
-            productId,
-            amountMinor,
-            currency,
-            verified: true,
-          };
-          this.paymentReceipts.set(idempotencyKey, receipt);
-          result = receipt;
           break;
         }
         case CapId.COMPUTE: {

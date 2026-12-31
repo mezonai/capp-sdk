@@ -8,13 +8,19 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
 
 struct MzaHostHandle {
+    mutable std::recursive_mutex mu;
     std::unique_ptr<mezon::capp::CappHost> host;
     std::optional<std::string> initial_web_app_data;
+    mezon::capp::HostPlatformKind platform = mezon::capp::HostPlatformKind::Desktop;
+    uint8_t require_developer_sig = 0;
+    uint8_t require_registry_sig = 0;
+    bool signature_policy_overridden = false;
     std::string last_error;
 };
 
@@ -97,9 +103,14 @@ int32_t load_bundle_impl(
 
     std::map<std::string, std::string> dev_keys;
     std::map<std::string, std::string> reg_keys;
-    parse_trusted_keys(trusted_keys_json, dev_keys, reg_keys);
+    if (!parse_trusted_keys(trusted_keys_json, dev_keys, reg_keys)) {
+        handle->last_error = "Invalid trusted_keys_json";
+        return -1;
+    }
 
     bool req_sig = (require_signatures != 0);
+    bool req_dev = handle->signature_policy_overridden ? (handle->require_developer_sig != 0) : req_sig;
+    bool req_reg = handle->signature_policy_overridden ? (handle->require_registry_sig != 0) : req_sig;
     mezon::capp::HostLaunchConfig cfg;
     cfg.instance_id = instance_id;
     cfg.user_id = user_id;
@@ -107,11 +118,12 @@ int32_t load_bundle_impl(
     cfg.channel_id = channel_id;
     cfg.viewport_width = viewport_width;
     cfg.viewport_height = viewport_height;
-    cfg.require_developer_sig = req_sig;
-    cfg.require_registry_sig = req_sig;
-    cfg.trusted_developer_keys = req_sig ? &dev_keys : nullptr;
-    cfg.trusted_registry_keys = req_sig ? &reg_keys : nullptr;
+    cfg.require_developer_sig = req_dev;
+    cfg.require_registry_sig = req_reg;
+    cfg.trusted_developer_keys = req_dev ? &dev_keys : nullptr;
+    cfg.trusted_registry_keys = req_reg ? &reg_keys : nullptr;
     cfg.initial_web_app_data = handle->initial_web_app_data;
+    cfg.platform = handle->platform;
 
     if (kv_db_path && *kv_db_path) {
         if (!kv_dek_ptr || kv_dek_len != 32) {
@@ -162,6 +174,8 @@ int32_t mza_host_load_bundle(
     float viewport_height,
     uint8_t require_signatures,
     const char* trusted_keys_json) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     return load_bundle_impl(
         handle, mza_ptr, mza_len, instance_id, user_id, display_name, channel_id,
         viewport_width, viewport_height, require_signatures, trusted_keys_json,
@@ -183,6 +197,8 @@ int32_t mza_host_load_bundle_with_kv(
     const char* kv_db_path,
     const uint8_t* kv_dek_ptr,
     size_t kv_dek_len) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     return load_bundle_impl(
         handle, mza_ptr, mza_len, instance_id, user_id, display_name, channel_id,
         viewport_width, viewport_height, require_signatures, trusted_keys_json,
@@ -191,6 +207,7 @@ int32_t mza_host_load_bundle_with_kv(
 
 int32_t mza_host_dispatch_press(MzaHostHandle* handle, uint32_t node_id) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         handle->host->press_button(node_id);
@@ -203,6 +220,7 @@ int32_t mza_host_dispatch_press(MzaHostHandle* handle, uint32_t node_id) {
 
 int32_t mza_host_dispatch_switch(MzaHostHandle* handle, uint32_t node_id, uint8_t checked) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         handle->host->dispatch_switch_change(node_id, checked != 0);
@@ -215,6 +233,7 @@ int32_t mza_host_dispatch_switch(MzaHostHandle* handle, uint32_t node_id, uint8_
 
 int32_t mza_host_dispatch_submit(MzaHostHandle* handle, uint32_t node_id) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         handle->host->dispatch_submit(node_id);
@@ -231,6 +250,7 @@ int32_t mza_host_dispatch_visible_range(
     int32_t start_index,
     int32_t end_index) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         handle->host->dispatch_visible_range(node_id, start_index, end_index);
@@ -243,6 +263,7 @@ int32_t mza_host_dispatch_visible_range(
 
 int32_t mza_host_dispatch_dismiss(MzaHostHandle* handle, uint32_t node_id) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         handle->host->dispatch_dismiss(node_id);
@@ -259,6 +280,7 @@ int32_t mza_host_commit_input(
     const char* text_utf8,
     uint8_t ime_composing) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!text_utf8 || !mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(text_utf8), std::strlen(text_utf8))) {
         handle->last_error = "Invalid input UTF-8";
         return -1;
@@ -281,6 +303,7 @@ int32_t mza_host_update_env(
     uint8_t theme_token_set,
     const char* locale_utf8) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     const char* loc = "en-US";
     if (locale_utf8 && mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(locale_utf8), std::strlen(locale_utf8))) {
@@ -297,7 +320,9 @@ int32_t mza_host_update_env(
 }
 
 char* mza_host_compute_layout_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         return alloc_c_string(handle->host->view_model.descriptors_json().dump(false));
     } catch (...) {
@@ -306,7 +331,9 @@ char* mza_host_compute_layout_json(MzaHostHandle* handle) {
 }
 
 char* mza_host_tree_snapshot_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         mezon::capp::JsonValue snap = mezon::capp::JsonValue::object();
         snap.set("app_id", mezon::capp::JsonValue(handle->host->manifest.id));
@@ -320,7 +347,9 @@ char* mza_host_tree_snapshot_json(MzaHostHandle* handle) {
 }
 
 char* mza_host_take_posted_cards_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         auto cards = handle->host->take_posted_cards();
         mezon::capp::JsonValue arr = mezon::capp::JsonValue::array();
@@ -333,6 +362,7 @@ char* mza_host_take_posted_cards_json(MzaHostHandle* handle) {
 
 int32_t mza_host_set_remote_video_tracks_json(MzaHostHandle* handle, const char* snapshot_json) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!snapshot_json || !mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(snapshot_json), std::strlen(snapshot_json))) {
         handle->last_error = "Invalid snapshot_json UTF-8";
         return -1;
@@ -355,7 +385,9 @@ int32_t mza_host_set_remote_video_tracks_json(MzaHostHandle* handle, const char*
 }
 
 char* mza_host_video_tile_bindings_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         return alloc_c_string(handle->host->active_video_tile_bindings_json().dump(false));
     } catch (...) {
@@ -365,6 +397,7 @@ char* mza_host_video_tile_bindings_json(MzaHostHandle* handle) {
 
 int32_t mza_host_submit_surface2d(MzaHostHandle* handle, const uint8_t* packet_ptr, size_t packet_len) {
     if (!handle || !packet_ptr || packet_len == 0) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         (void)handle->host->submit_surface2d_packet(packet_ptr, packet_len);
@@ -376,7 +409,9 @@ int32_t mza_host_submit_surface2d(MzaHostHandle* handle, const uint8_t* packet_p
 }
 
 char* mza_host_take_surface2d_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         auto frames = handle->host->take_surface2d_frames();
         mezon::capp::JsonValue arr = mezon::capp::JsonValue::array();
@@ -388,7 +423,9 @@ char* mza_host_take_surface2d_json(MzaHostHandle* handle) {
 }
 
 char* mza_host_take_pending_net_requests_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         return alloc_c_string(handle->host->take_pending_net_requests_json().dump(false));
     } catch (...) {
@@ -402,6 +439,7 @@ int32_t mza_host_resolve_net_response(
     uint16_t cap_status,
     const char* response_json) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     const char* raw = response_json ? response_json : "{}";
     if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
@@ -426,6 +464,7 @@ int32_t mza_host_resolve_net_response(
 
 int32_t mza_host_set_host_session_data(MzaHostHandle* handle, const char* web_app_data_utf8) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     const char* raw = web_app_data_utf8 ? web_app_data_utf8 : "";
     if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
         handle->last_error = "Invalid web_app_data UTF-8";
@@ -448,7 +487,9 @@ int32_t mza_host_set_host_session_data(MzaHostHandle* handle, const char* web_ap
 }
 
 char* mza_host_take_pending_auth_requests_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         return alloc_c_string(handle->host->take_pending_auth_requests_json().dump(false));
     } catch (...) {
@@ -462,6 +503,7 @@ int32_t mza_host_resolve_auth_response(
     uint16_t cap_status,
     const char* response_utf8) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     const char* raw = response_utf8 ? response_utf8 : "";
     if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
@@ -485,7 +527,9 @@ int32_t mza_host_resolve_auth_response(
 }
 
 char* mza_host_take_pending_media_commands_json(MzaHostHandle* handle) {
-    if (!handle || !handle->host) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
     try {
         return alloc_c_string(handle->host->take_pending_media_commands_json().dump(false));
     } catch (...) {
@@ -499,6 +543,7 @@ int32_t mza_host_resolve_media_response(
     uint16_t cap_status,
     const char* snapshot_json) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     const char* raw = snapshot_json ? snapshot_json : "{}";
     if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
@@ -523,6 +568,7 @@ int32_t mza_host_resolve_media_response(
 
 int32_t mza_host_set_voice_session_json(MzaHostHandle* handle, const char* snapshot_json) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     const char* raw = snapshot_json ? snapshot_json : "{}";
     if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
@@ -540,6 +586,7 @@ int32_t mza_host_set_voice_session_json(MzaHostHandle* handle, const char* snaps
 
 int32_t mza_host_tick_timers(MzaHostHandle* handle, uint64_t elapsed_ms) {
     if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
     try {
         return handle->host->tick_timers(elapsed_ms);
@@ -550,7 +597,9 @@ int32_t mza_host_tick_timers(MzaHostHandle* handle, uint64_t elapsed_ms) {
 }
 
 int64_t mza_host_next_timer_delay_ms(const MzaHostHandle* handle) {
-    if (!handle || !handle->host) return -1;
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return -1;
     try {
         return handle->host->next_timer_delay_ms();
     } catch (...) {
@@ -559,7 +608,9 @@ int64_t mza_host_next_timer_delay_ms(const MzaHostHandle* handle) {
 }
 
 uint64_t mza_host_state_version(const MzaHostHandle* handle) {
-    if (!handle || !handle->host) return 0;
+    if (!handle) return 0;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return 0;
     return handle->host->state_version();
 }
 
@@ -570,6 +621,7 @@ uint8_t* mza_host_invoke_wasm(
     size_t input_len,
     size_t* out_len) {
     if (!handle || !out_len) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     *out_len = 0;
     if (!fn_name || !mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(fn_name), std::strlen(fn_name))) {
         handle->last_error = "Invalid wasm fn_name";
@@ -587,8 +639,111 @@ uint8_t* mza_host_invoke_wasm(
     }
 }
 
+int32_t mza_host_set_platform(MzaHostHandle* handle, uint8_t platform_kind) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    switch (platform_kind) {
+        case 0: handle->platform = mezon::capp::HostPlatformKind::Desktop; break;
+        case 1: handle->platform = mezon::capp::HostPlatformKind::Ios; break;
+        case 2: handle->platform = mezon::capp::HostPlatformKind::Android; break;
+        case 3: handle->platform = mezon::capp::HostPlatformKind::Web; break;
+        default:
+            handle->last_error = "Invalid platform_kind";
+            return -1;
+    }
+    if (handle->host) {
+        handle->host->payments.set_platform(handle->platform);
+    }
+    return 0;
+}
+
+int32_t mza_host_set_signature_policy(
+    MzaHostHandle* handle,
+    uint8_t require_developer_sig,
+    uint8_t require_registry_sig) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    handle->require_developer_sig = require_developer_sig ? 1 : 0;
+    handle->require_registry_sig = require_registry_sig ? 1 : 0;
+    handle->signature_policy_overridden = true;
+    return 0;
+}
+
+int32_t mza_host_sync_clock(MzaHostHandle* handle, uint64_t elapsed_ms) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    try {
+        handle->host->sync_clock(elapsed_ms);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+int32_t mza_host_dispatch_surface_frame_tick(
+    MzaHostHandle* handle,
+    uint32_t node_id,
+    uint32_t frame_seq,
+    double timestamp_ms,
+    float width_dp,
+    float height_dp) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    try {
+        handle->host->dispatch_surface_frame_tick(node_id, frame_seq, timestamp_ms, width_dp, height_dp);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+char* mza_host_take_pending_payment_requests_json(MzaHostHandle* handle) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
+    try {
+        return alloc_c_string(handle->host->take_pending_payment_requests_json().dump(false));
+    } catch (...) {
+        return alloc_c_string("[]");
+    }
+}
+
+int32_t mza_host_resolve_payment_response(
+    MzaHostHandle* handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char* response_json) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = response_json ? response_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid response_json UTF-8";
+        try {
+            handle->host->resolve_payment_response(
+                req_id,
+                mezon::capp::cap_status::HOST_ERROR,
+                R"({"error":"invalid_response_encoding"})");
+        } catch (...) {
+        }
+        return -1;
+    }
+    try {
+        handle->host->resolve_payment_response(req_id, cap_status, raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
 uint8_t* mza_host_read_asset(MzaHostHandle* handle, const char* asset_path, size_t* out_len) {
     if (!handle || !out_len) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
     *out_len = 0;
     if (!asset_path || !mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(asset_path), std::strlen(asset_path))) {
         handle->last_error = "Invalid asset path";
@@ -609,7 +764,9 @@ void mza_host_bytes_free(uint8_t* ptr, size_t) {
 }
 
 const char* mza_host_last_error(const MzaHostHandle* handle) {
-    if (!handle || handle->last_error.empty()) return nullptr;
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (handle->last_error.empty()) return nullptr;
     return handle->last_error.c_str();
 }
 

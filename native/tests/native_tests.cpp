@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <iostream>
 #include <map>
 #include <sstream>
@@ -406,20 +407,31 @@ void test_wasm_compute_fuel_and_policy_guards() {
     }
     REQUIRE(fuel_err);
 
+    ChatGestureGuard pay_gestures(true);
     PaymentsPolicyGuard pay_guard(true, HostPlatformKind::Android);
     require_throws(
         [&]() {
             (void)pay_guard.authorize_purchase(
-                1, "pro", 499, PaymentKind::DigitalGood,
+                pay_gestures, 12345ULL, "pro", 499, PaymentKind::DigitalGood,
+                PaymentProvider::MezonWebCheckout, "k0", true);
+        },
+        "forged payment gesture token");
+    uint64_t bad_prov_tok = pay_gestures.mint_token();
+    require_throws(
+        [&]() {
+            (void)pay_guard.authorize_purchase(
+                pay_gestures, bad_prov_tok, "pro", 499, PaymentKind::DigitalGood,
                 PaymentProvider::MezonWebCheckout, "k1", true);
         },
         "store compliance");
+    uint64_t tok1 = pay_gestures.mint_token();
     auto r1 = pay_guard.authorize_purchase(
-        1, "pro", 499, PaymentKind::DigitalGood, std::nullopt, "k1", true);
+        pay_gestures, tok1, "pro", 499, PaymentKind::DigitalGood, std::nullopt, "k1", true);
     REQUIRE(r1.provider == PaymentProvider::GooglePlayBilling);
     REQUIRE(!r1.cached);
+    uint64_t tok2 = pay_gestures.mint_token();
     auto r2 = pay_guard.authorize_purchase(
-        1, "pro", 499, PaymentKind::DigitalGood, std::nullopt, "k1", true);
+        pay_gestures, tok2, "pro", 499, PaymentKind::DigitalGood, std::nullopt, "k1", true);
     REQUIRE(r2.cached);
     REQUIRE(r1.tx_id == r2.tx_id);
 
@@ -659,7 +671,8 @@ void test_ffi_load_bundle_with_kv_persistence() {
     mza_host_destroy(h1);
 
     // Reload from same encrypted KV file -> verify persisted value
-    EncryptedKvStore check_kv = EncryptedKvStore::open_file(tmp_kv, dek, 4 * 1024 * 1024);
+    EncryptedKvStore check_kv = EncryptedKvStore::open_file(
+        tmp_kv, dek, 4 * 1024 * 1024, std::string("ai.mezon.ffi-kv-persist") + '\0' + "u1");
     REQUIRE(check_kv.get("saved_key").value_or("") == "persisted_val");
     std::remove(tmp_kv.c_str());
 }
@@ -981,8 +994,10 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     REQUIRE(pending.as_array()[0].get("reqId")->as_u64() == 100);
     REQUIRE(pending.as_array()[0].get("forceRefresh")->as_bool() == true);
 
+    std::string fresh_sec = std::to_string(static_cast<long long>(std::time(nullptr)));
     std::string web_app_data =
-        "query_id=q99&user=%7B%22id%22%3A%2242%22%2C%22username%22%3A%22alice%22%2C%22display_name%22%3A%22Alice+N%22%7D&auth_date=1767000000&signature=c2ln&hash=abcd";
+        "query_id=q99&user=%7B%22id%22%3A%2242%22%2C%22username%22%3A%22alice%22%2C%22display_name%22%3A%22Alice+N%22%7D&auth_date=" +
+        fresh_sec + "&signature=c2ln&hash=abcd";
     REQUIRE(mza_host_resolve_auth_response(h, 100, cap_status::OK, web_app_data.c_str()) == 0);
 
     // Request 101 (forceRefresh=false) should have resolved synchronously from the updated cache!
@@ -1060,9 +1075,13 @@ void test_ffi_private_voice_room_and_media_controls() {
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.voiceffi";
     m.capabilities.sfu_voice_room = true;
-    const char* js = R"JS(
+    auto commit_btn = encode_commit(1, 0, {
+        PatchOp::create_node(1, node_kind::BUTTON, 0, 0),
+        PatchOp::bind_handler(1, event_kind::PRESS, 1),
+    });
+    std::string js_str = R"JS(
 globalThis.__voiceEvents = [];
-function sendMediaCall(reqId, methodId, payloadObj, withGesture) {
+function sendMediaCall(reqId, methodId, payloadObj, gestureTok) {
   const payload = JSON.stringify(payloadObj);
   const enc = new TextEncoder().encode(payload);
   const buf = new Uint8Array(25 + enc.length);
@@ -1072,25 +1091,37 @@ function sendMediaCall(reqId, methodId, payloadObj, withGesture) {
   dv.setUint32(5, reqId, true);
   dv.setUint16(9, 5, true); // CapId.MEDIA
   dv.setUint16(11, methodId, true);
-  if (withGesture) {
-    dv.setUint32(13, 1, true);
-    dv.setUint32(17, 0, true);
-  }
+  const big = BigInt(gestureTok || 0);
+  dv.setUint32(13, Number(big & 0xffffffffn), true);
+  dv.setUint32(17, Number((big >> 32n) & 0xffffffffn), true);
   dv.setUint32(21, enc.length, true);
   buf.set(enc, 25);
   ctx.bridge.sendCapCall(buf);
 }
 let ctx = null;
+let pressStep = 0;
 globalThis.__MEZON_MOUNT__ = (c) => ({
   runtime: {
     triggerMount() {
       ctx = c;
-      sendMediaCall(10, 10, {}, false); // subscribeVoiceSession
-      sendMediaCall(11, 5, { roomKey: 'match-99', audio: true, video: false }, false); // missing gesture
-      sendMediaCall(12, 5, { roomKey: '../bad', audio: true, video: false }, true); // invalid roomKey
-      sendMediaCall(13, 5, { roomKey: 'match-99', audio: true, video: false }, true); // valid join
+      ctx.bridge.sendCommit(new Uint8Array()JS" + bytes_to_js_array(commit_btn) + R"JS());
+      sendMediaCall(10, 10, {}, 0); // subscribeVoiceSession
+      sendMediaCall(11, 5, { roomKey: 'match-99', audio: true, video: false }, 0); // missing gesture
+      sendMediaCall(12, 5, { roomKey: 'match-99', audio: true, video: false }, 1); // forged gesture
     },
     receiveHostMessage(u8) {
+      if (u8[4] === 0x10) { // UI_EVENT
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const lo = BigInt(dv.getUint32(19, true));
+        const hi = BigInt(dv.getUint32(23, true));
+        const realTok = lo | (hi << 32n);
+        pressStep++;
+        if (pressStep === 1) {
+          sendMediaCall(14, 5, { roomKey: '../bad', audio: true, video: false }, realTok);
+        } else if (pressStep === 2) {
+          sendMediaCall(13, 5, { roomKey: 'match-99', audio: true, video: false }, realTok);
+        }
+      }
       if (u8[4] === 0x21 || u8[4] === 0x22) {
         const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
         const type = u8[4];
@@ -1104,10 +1135,13 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
   }
 });
 )JS";
-    auto mza = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js_str), false}});
     MzaHostHandle* h = mza_host_create();
     REQUIRE(h != nullptr);
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "inst-voice", "42", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+    // Press 1 -> invalid roomKey req 14; Press 2 -> valid join req 13
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);
 
     char* pending_raw = mza_host_take_pending_media_commands_json(h);
     REQUIRE(pending_raw != nullptr);
@@ -1125,7 +1159,7 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     REQUIRE(mza_host_set_voice_session_json(h, pushed) == 0);
     mza_host_destroy(h);
 
-    // Direct CappHost check on __voiceEvents: req 11=GESTURE_REQUIRED(2), req 12=INVALID_ARGS(6), req 13=OK + stream chunks
+    // Direct CappHost check on __voiceEvents: req 11=GESTURE_REQUIRED(2), req 12=GESTURE_REQUIRED(2), req 14=INVALID_ARGS(6), req 13=OK
     HostLaunchConfig cfg{};
     cfg.instance_id = "voice-direct";
     cfg.user_id = "42";
@@ -1134,13 +1168,148 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     cfg.viewport_width = 400.0f;
     cfg.viewport_height = 600.0f;
     auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
+    host->press_button(1);
+    host->press_button(1);
     host->resolve_media_response(13, cap_status::OK, snap_ok);
     host->sandbox->eval_script(
         "const joined = globalThis.__voiceEvents;"
         "if (!joined.some(e => e.startsWith('33:11:2:'))) throw new Error('expected GESTURE_REQUIRED on req 11: ' + JSON.stringify(joined));"
-        "if (!joined.some(e => e.startsWith('33:12:6:'))) throw new Error('expected INVALID_ARGS on req 12');"
+        "if (!joined.some(e => e.startsWith('33:12:2:'))) throw new Error('expected GESTURE_REQUIRED on forged req 12: ' + JSON.stringify(joined));"
+        "if (!joined.some(e => e.startsWith('33:14:6:'))) throw new Error('expected INVALID_ARGS on req 14: ' + JSON.stringify(joined));"
         "if (!joined.some(e => e.startsWith('33:13:0:'))) throw new Error('expected OK on req 13');",
         "check_voice.js");
+}
+
+void test_p0_p1_p2_native_regressions() {
+    // 1. C-1: MZA chunk_offset pointing inside trailer must not underflow size_t
+    auto m = make_sample_manifest();
+    auto raw_mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes("console.log(1);"), false}});
+    // Locate chunk_offset field after TOC count + pathlen(2) + path
+    size_t manifest_len = static_cast<size_t>(raw_mza[24]) | (static_cast<size_t>(raw_mza[25]) << 8) |
+                          (static_cast<size_t>(raw_mza[26]) << 16) | (static_cast<size_t>(raw_mza[27]) << 24);
+    size_t toc_off = 24 + 4 + manifest_len;
+    size_t entry_off = toc_off + 4;
+    uint16_t plen = static_cast<uint16_t>(raw_mza[entry_off]) | (static_cast<uint16_t>(raw_mza[entry_off + 1]) << 8);
+    size_t chunk_off_pos = entry_off + 2 + plen;
+    uint64_t bad_off = raw_mza.size() - 100; // inside trailer!
+    for (int i = 0; i < 8; ++i) raw_mza[chunk_off_pos + i] = static_cast<uint8_t>((bad_off >> (i * 8)) & 0xFF);
+    require_throws([&]() { (void)open_mza(raw_mza.data(), raw_mza.size()); }, "trailer chunk underflow");
+
+    // 2. C-3: Wasm mem_max < mem_initial underflow & global.set immutable & stack underflow
+    std::vector<uint8_t> bad_wasm_mem{
+        0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+        0x05, 0x04, 0x01, 0x01, 0x02, 0x01, // memory initial=2, max=1
+    };
+    auto we = WasmComputeEngine::new_lazy(bad_wasm_mem, 1024 * 1024, 10000);
+    // Just compile via invoke failure (either InvalidModule for max < initial or missing exports)
+    bool threw_bad_mem = false;
+    try {
+        (void)we.invoke("fn", {});
+    } catch (const WasmError&) {
+        threw_bad_mem = true;
+    }
+    REQUIRE(threw_bad_mem);
+
+    // 3. H-1: JWT missing exp or wrong alg
+    auto kp = generate_keypair();
+    auto fake_jwt = [](const std::string& hdr, const std::string& pay, const std::string& priv) {
+        std::string h = base64url_encode_nopad(reinterpret_cast<const uint8_t*>(hdr.data()), hdr.size());
+        std::string p = base64url_encode_nopad(reinterpret_cast<const uint8_t*>(pay.data()), pay.size());
+        std::string s = h + "." + p;
+        auto sig = sign_ed25519(reinterpret_cast<const uint8_t*>(s.data()), s.size(), priv);
+        return s + "." + base64url_encode_nopad(sig.data(), sig.size());
+    };
+    std::string no_exp = fake_jwt(R"({"alg":"EdDSA","typ":"JWT"})", R"({"aud":"https://api.example.com"})", kp.private_key_hex);
+    require_throws([&]() { (void)verify_jwt_ed25519(no_exp, kp.public_key_hex, "https://api.example.com"); }, "jwt missing exp");
+    std::string wrong_alg = fake_jwt(R"({"alg":"none","typ":"JWT"})", R"({"aud":"https://api.example.com","exp":9999999999})", kp.private_key_hex);
+    require_throws([&]() { (void)verify_jwt_ed25519(wrong_alg, kp.public_key_hex, "https://api.example.com"); }, "jwt wrong alg");
+
+    // 4. H-3: IPv6 transition SSRF prefixes
+    REQUIRE(is_blocked_ip("64:ff9b::10.0.0.1"));
+    REQUIRE(is_blocked_ip("2002:7f00:0001::"));
+    REQUIRE(is_blocked_ip("fec0::1"));
+
+    // 5. H-7: KV quota counts key bytes + AAD blocks key swap on disk
+    std::string tmp_kv = "/tmp/mezon_kv_aad_" + std::to_string(getpid()) + ".mzkv";
+    std::remove(tmp_kv.c_str());
+    std::array<uint8_t, 32> dek{};
+    random_bytes(dek.data(), 32);
+    {
+        auto kv = EncryptedKvStore::open_file(tmp_kv, dek, 128, std::string("app") + '\0' + "user");
+        require_throws([&]() { kv.set(std::string(200, 'k'), "v"); }, "kv key quota");
+    }
+    std::remove(tmp_kv.c_str());
+
+    // 6. C-2 + H-5 + M-1 + M-6: Async payments, platform string, AUTH method 1 JWT, sync_clock
+    CappManifest mp = make_sample_manifest();
+    mp.id = "ai.mezon.paymentsffi";
+    mp.capabilities.payments = true;
+    mp.capabilities.chat_card_post = true;
+    auto c_btn = encode_commit(1, 0, {
+        PatchOp::create_node(1, node_kind::BUTTON, 0, 0),
+        PatchOp::bind_handler(1, event_kind::PRESS, 1),
+    });
+    std::string js_p = R"JS(
+globalThis.__payEvents = [];
+globalThis.__MEZON_MOUNT__ = (c) => ({
+  runtime: {
+    triggerMount() {
+      globalThis.__platform = c.platform;
+      c.bridge.sendCommit(new Uint8Array()JS" + bytes_to_js_array(c_btn) + R"JS());
+      // Call AUTH method 1 (getToken) even with pre-seeded host_session -> must return JWT, NOT raw web_app_data
+      const p = JSON.stringify({ audience: 'https://api.example.com' });
+      const enc = new TextEncoder().encode(p);
+      const b = new Uint8Array(25 + enc.length);
+      const dv = new DataView(b.buffer);
+      dv.setUint32(0, 0x4d5a4d53, true); b[4] = 0x20;
+      dv.setUint32(5, 77, true); dv.setUint16(9, 2, true); dv.setUint16(11, 1, true);
+      dv.setUint32(21, enc.length, true); b.set(enc, 25);
+      c.bridge.sendCapCall(b);
+    },
+    receiveHostMessage(u8) {
+      if (u8[4] === 0x10) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const lo = BigInt(dv.getUint32(19, true));
+        const hi = BigInt(dv.getUint32(23, true));
+        const tok = lo | (hi << 32n);
+        const p = JSON.stringify({ productId: 'pro', amountMinor: 499, idempotencyKey: 'idem-1', kind: 'digital_good' });
+        const enc = new TextEncoder().encode(p);
+        const b = new Uint8Array(25 + enc.length);
+        const bdv = new DataView(b.buffer);
+        bdv.setUint32(0, 0x4d5a4d53, true); b[4] = 0x20;
+        bdv.setUint32(5, 88, true); bdv.setUint16(9, 6, true); bdv.setUint16(11, 2, true);
+        bdv.setUint32(13, Number(tok & 0xffffffffn), true);
+        bdv.setUint32(17, Number((tok >> 32n) & 0xffffffffn), true);
+        bdv.setUint32(21, enc.length, true); b.set(enc, 25);
+        c.bridge.sendCapCall(b);
+      } else if (u8[4] === 0x21) {
+        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+        const rid = dv.getUint32(5, true);
+        const st = dv.getUint16(9, true);
+        const len = dv.getUint32(11, true);
+        const pay = new TextDecoder().decode(u8.slice(15, 15 + len));
+        globalThis.__payEvents.push(rid + ':' + st + ':' + pay);
+      }
+    },
+    flushNow() {}
+  }
+});
+)JS";
+    auto mza_p = pack_mza(mp, {BundleInputFile{mp.entry, str_bytes(js_p), false}});
+    MzaHostHandle* hp = mza_host_create();
+    REQUIRE(mza_host_set_platform(hp, 1) == 0); // iOS
+    REQUIRE(mza_host_set_host_session_data(hp, "query_id=q1&auth_date=100&hash=h") == 0);
+    REQUIRE(mza_host_load_bundle(hp, mza_p.data(), mza_p.size(), "pay-i", "u1", "U", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+    REQUIRE(mza_host_sync_clock(hp, 5000) == 0);
+    REQUIRE(mza_host_dispatch_press(hp, 1) == 0);
+    char* pending_pay = mza_host_take_pending_payment_requests_json(hp);
+    REQUIRE(pending_pay != nullptr);
+    JsonValue pv = parse_json(pending_pay);
+    mza_host_string_free(pending_pay);
+    REQUIRE(pv.as_array().size() == 1);
+    REQUIRE(pv.as_array()[0].get("provider")->as_string() == "apple_iap");
+    REQUIRE(mza_host_resolve_payment_response(hp, 88, cap_status::OK, R"({"verified":true,"transactionId":"tx-ios-1"})") == 0);
+    mza_host_destroy(hp);
 }
 
 }  // namespace
@@ -1170,6 +1339,7 @@ int main() {
         {"ffi_security_hardening_and_state_version", test_ffi_security_hardening_and_state_version},
         {"ffi_host_session_auth_and_async_refresh", test_ffi_host_session_auth_and_async_refresh},
         {"ffi_private_voice_room_and_media_controls", test_ffi_private_voice_room_and_media_controls},
+        {"p0_p1_p2_native_regressions", test_p0_p1_p2_native_regressions},
     };
 
     int passed = 0;

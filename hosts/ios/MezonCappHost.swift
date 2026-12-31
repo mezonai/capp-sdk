@@ -103,6 +103,9 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         }
         let handle = mza_host_create()
         self.hostHandle = handle
+        if let unwrapped = handle {
+            _ = mza_host_set_platform(unwrapped, 1) // iOS
+        }
 
         let rc: Int32 = mzaData.withUnsafeBytes { rawBuf in
             let ptr = rawBuf.bindMemory(to: UInt8.self).baseAddress
@@ -222,9 +225,7 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         }
         guard let bytesPtr = resPtr else { return nil }
         defer {
-            if outLen > 0 {
-                mza_host_bytes_free(bytesPtr, outLen)
-            }
+            mza_host_bytes_free(bytesPtr, outLen)
         }
         return outLen > 0 ? Data(bytes: bytesPtr, count: outLen) : Data()
     }
@@ -234,9 +235,7 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         var outLen: Int = 0
         guard let bytesPtr = mza_host_read_asset(h, path, &outLen) else { return nil }
         defer {
-            if outLen > 0 {
-                mza_host_bytes_free(bytesPtr, outLen)
-            }
+            mza_host_bytes_free(bytesPtr, outLen)
         }
         return outLen > 0 ? Data(bytes: bytesPtr, count: outLen) : Data()
     }
@@ -271,6 +270,15 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
             }
         }
 
+        var nodesById: [UInt32: MezonNodeSnapshot] = [:]
+        var parentById: [UInt32: UInt32] = [:]
+        for node in nodes {
+            nodesById[node.node_id] = node
+            for cid in node.children {
+                parentById[cid] = node.node_id
+            }
+        }
+
         var activeIds = Set<UInt32>()
         for node in nodes {
             activeIds.insert(node.node_id)
@@ -281,10 +289,36 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
             if MezonNodeKind(rawValue: node.kind) == .videoTile {
                 videoTileNodeIds.insert(node.node_id)
             }
-            v.frame = CGRect(x: node.rect.x, y: node.rect.y, width: node.rect.width, height: node.rect.height)
+
+            let directParentId = parentById[node.node_id]
+            let parentNode = directParentId.flatMap { nodesById[$0] }
+            if let pNode = parentNode,
+               MezonNodeKind(rawValue: pNode.kind) == .scrollList,
+               let scrollView = viewsById[pNode.node_id] as? UIScrollView {
+                v.frame = CGRect(
+                    x: node.rect.x - pNode.rect.x,
+                    y: node.rect.y - pNode.rect.y,
+                    width: node.rect.width,
+                    height: node.rect.height
+                )
+                if v.superview !== scrollView {
+                    scrollView.addSubview(v)
+                }
+            } else {
+                v.frame = CGRect(x: node.rect.x, y: node.rect.y, width: node.rect.width, height: node.rect.height)
+                if v.superview !== rootContainer {
+                    rootContainer.addSubview(v)
+                }
+            }
             updateNativeView(v, snapshot: node, videoBinding: videoBindingsById[node.node_id])
-            if v.superview !== rootContainer {
-                rootContainer.addSubview(v)
+            if let sv = v as? UIScrollView {
+                var maxH = node.rect.height
+                for cid in node.children {
+                    if let cSnap = nodesById[cid] {
+                        maxH = max(maxH, (cSnap.rect.y - node.rect.y) + cSnap.rect.height)
+                    }
+                }
+                sv.contentSize = CGSize(width: node.rect.width, height: maxH)
             }
         }
 
@@ -370,8 +404,23 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
             onBindRemoteVideoTile?(v, effectiveTrackId, fit, mirror, quality)
             return
         }
-        if let lbl = v as? UILabel {
-            lbl.text = snapshot.text
+        if let iv = v as? UIImageView {
+            if let src = snapshot.src, src.hasPrefix("asset://") {
+                let assetPath = String(src.dropFirst("asset://".count))
+                if let imgData = readAsset(path: assetPath), let img = UIImage(data: imgData) {
+                    iv.image = img
+                } else {
+                    iv.image = nil
+                }
+            } else {
+                iv.image = nil
+            }
+        } else if let lbl = v as? UILabel {
+            if MezonNodeKind(rawValue: snapshot.kind) == .icon, let icon = snapshot.icon_name, !icon.isEmpty {
+                lbl.text = "[\(icon)]"
+            } else {
+                lbl.text = snapshot.text
+            }
         } else if let btn = v as? UIButton {
             btn.setTitle(snapshot.label ?? snapshot.text, for: .normal)
             btn.isEnabled = !snapshot.disabled
@@ -381,8 +430,8 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         } else if let tf = v as? UITextField {
             tf.placeholder = snapshot.placeholder
             tf.isEnabled = !snapshot.disabled
-            // Host-owned input: never overwrite while IME markedTextRange is active.
-            if tf.markedTextRange == nil && tf.text != snapshot.text && !tf.isFirstResponder {
+            // Host-owned input: preserve IME composition; allow imperative host clears even while focused.
+            if tf.markedTextRange == nil && tf.text != snapshot.text && (!tf.isFirstResponder || snapshot.text.isEmpty) {
                 tf.text = snapshot.text
             }
         }

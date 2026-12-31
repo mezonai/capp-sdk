@@ -109,7 +109,12 @@ const VIDEO_QUALITY_MAP: Record<string, number> = {
   high: VideoQuality.HIGH,
 };
 
-function encodePropToTlv(propName: string, propId: number, raw: unknown): TlvValue {
+function encodePropToTlv(
+  propName: string,
+  propId: number,
+  raw: unknown,
+  nodeKind?: number
+): TlvValue {
   if (raw === undefined || raw === null) {
     return { tag: TypeTag.UNSET };
   }
@@ -159,7 +164,7 @@ function encodePropToTlv(propName: string, propId: number, raw: unknown): TlvVal
       propId === PropId.PADDING_END ||
       propId === PropId.PADDING_TOP ||
       propId === PropId.PADDING_BOTTOM ||
-      propName === "variant"
+      (propName === "variant" && (nodeKind === NodeKind.TEXT || nodeKind === NodeKind.RICH_TEXT))
     ) {
       let lookupKey = raw;
       if (propId === PropId.RADIUS && !raw.startsWith("radius.")) lookupKey = `radius.${raw}`;
@@ -201,6 +206,10 @@ interface MountedSlot {
   handlerFns: Map<number, (ev: DispatchedUiEvent) => void>;
   propCleanups: Array<() => void>;
   children: MountedSlot[];
+  surfaceHandle?: Surface2dHandle;
+  onFrameCb?: (ev: SurfaceFrameEvent) => void;
+  lastSurfaceRef?: unknown;
+  lastInputRef?: unknown;
 }
 
 export class RetainedReconciler {
@@ -245,7 +254,11 @@ export class RetainedReconciler {
       const vn = newVNodes[i]!;
       let matched: MountedSlot | undefined;
       if (vn.key !== undefined) {
-        matched = oldByKey.get(`${vn.type}:${vn.key}`);
+        const keyToken = `${vn.type}:${vn.key}`;
+        matched = oldByKey.get(keyToken);
+        if (matched) {
+          oldByKey.delete(keyToken);
+        }
       } else {
         const queue = unkeyedByType.get(vn.type);
         if (queue && queue.length > 0) {
@@ -402,7 +415,12 @@ export class RetainedReconciler {
     slot.propCleanups.length = 0;
 
     // Handle inputRef for host-owned imperative updates
-    if (slot.kind === NodeKind.INPUT && typeof nextProps.inputRef === "function") {
+    if (
+      slot.kind === NodeKind.INPUT &&
+      typeof nextProps.inputRef === "function" &&
+      slot.lastInputRef !== nextProps.inputRef
+    ) {
+      slot.lastInputRef = nextProps.inputRef;
       const handle: InputHandle = {
         setValue: (text: string) => {
           this.runtime.setText(slot.nodeId, text, this.runtime.getInputRevision(slot.nodeId));
@@ -413,22 +431,28 @@ export class RetainedReconciler {
     }
 
     if (slot.kind === NodeKind.SURFACE_2D) {
-      const surfaceHandle = this.createSurface2dHandle(slot.nodeId);
-      if (typeof nextProps.surfaceRef === "function") {
+      const surfaceHandle = (slot.surfaceHandle ??= this.createSurface2dHandle(slot.nodeId));
+      if (typeof nextProps.surfaceRef === "function" && slot.lastSurfaceRef !== nextProps.surfaceRef) {
+        slot.lastSurfaceRef = nextProps.surfaceRef;
         (nextProps.surfaceRef as (h: Surface2dHandle) => void)(surfaceHandle);
       }
       if (typeof nextProps.onFrame === "function") {
-        const cb = nextProps.onFrame as (ev: SurfaceFrameEvent) => void;
-        this.runtime.bindSurfaceFrameTick(slot.nodeId, (tick) => {
-          cb({ ...tick, surface: surfaceHandle });
-        });
-      } else {
+        const hadFrameCb = Boolean(slot.onFrameCb);
+        slot.onFrameCb = nextProps.onFrame as (ev: SurfaceFrameEvent) => void;
+        if (!hadFrameCb) {
+          this.runtime.bindSurfaceFrameTick(slot.nodeId, (tick) => {
+            slot.onFrameCb?.({ ...tick, surface: surfaceHandle });
+          });
+        }
+      } else if (slot.onFrameCb) {
+        slot.onFrameCb = undefined;
         this.runtime.unbindSurfaceFrameTick(slot.nodeId);
       }
     }
 
     const tlvPatch: TlvEntry[] = [];
     const seenKeys = new Set<string>();
+    const seenEventKinds = new Set<number>();
 
     for (const [k, rawVal] of Object.entries(nextProps)) {
       if (k === "children" || k === "key" || k === "inputRef" || k === "surfaceRef" || k === "onFrame") continue;
@@ -438,6 +462,7 @@ export class RetainedReconciler {
       const eventKind = EVENT_PROP_MAP[k];
       if (eventKind !== undefined) {
         if (typeof rawVal === "function") {
+          seenEventKinds.add(eventKind);
           const userFn = rawVal as (arg: any) => void;
           const wrapped = (ev: DispatchedUiEvent) => {
             if (eventKind === EventKind.PRESS || eventKind === EventKind.SUBMIT) {
@@ -507,15 +532,34 @@ export class RetainedReconciler {
           if (!Object.is(slot.props[k], resolved)) {
             slot.props[k] = resolved;
             this.runtime.patchProps(slot.nodeId, [
-              { propId, value: encodePropToTlv(k, propId, resolved) },
+              { propId, value: encodePropToTlv(k, propId, resolved, slot.kind) },
             ]);
           }
         });
         slot.propCleanups.push(stop);
       } else if (!Object.is(slot.props[k], rawVal)) {
         slot.props[k] = rawVal;
-        tlvPatch.push({ propId, value: encodePropToTlv(k, propId, rawVal) });
+        tlvPatch.push({ propId, value: encodePropToTlv(k, propId, rawVal, slot.kind) });
       }
+    }
+
+    // Unbind any previously bound event handlers that disappeared from nextProps
+    for (const prevKind of Array.from(slot.handlerFns.keys())) {
+      if (!seenEventKinds.has(prevKind)) {
+        slot.handlerFns.delete(prevKind);
+        this.runtime.unbindHandler(slot.nodeId, prevKind);
+      }
+    }
+
+    // Reset text value on text/richText if value prop disappeared
+    if (
+      !seenKeys.has("value") &&
+      (slot.kind === NodeKind.TEXT || slot.kind === NodeKind.RICH_TEXT) &&
+      slot.text !== undefined &&
+      slot.text !== ""
+    ) {
+      slot.text = "";
+      this.runtime.setText(slot.nodeId, "", 0);
     }
 
     // Unset any previously set prop that disappeared

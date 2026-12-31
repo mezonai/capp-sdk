@@ -121,11 +121,17 @@ class ByteReader {
   }
 }
 
+const MAX_TLV_DEPTH = 16;
+
 function decodeTlvList(
   reader: ByteReader,
   count: number,
-  strings: string[]
+  strings: string[],
+  depth = 0
 ): DecodedTlvValue[] {
+  if (depth > MAX_TLV_DEPTH) {
+    throw new WireDecodeError(`TLV_STRUCT nesting exceeds max depth ${MAX_TLV_DEPTH}`);
+  }
   const out: DecodedTlvValue[] = [];
   for (let i = 0; i < count; i++) {
     const propId = reader.readU16();
@@ -189,7 +195,7 @@ function decodeTlvList(
         break;
       case TypeTag.TLV_STRUCT: {
         const nestedCount = sub.readU16();
-        const fields = decodeTlvList(sub, nestedCount, strings);
+        const fields = decodeTlvList(sub, nestedCount, strings, depth + 1);
         if (sub.remaining !== 0) {
           throw new WireDecodeError("Trailing bytes in TLV_STRUCT");
         }

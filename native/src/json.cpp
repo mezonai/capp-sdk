@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 namespace mezon::capp {
 
@@ -67,6 +68,12 @@ void dump_impl(std::string& out, const JsonValue& v, bool canonical) {
         case JsonValue::Kind::Int: {
             char buf[32];
             std::snprintf(buf, sizeof(buf), "%lld", static_cast<long long>(v.as_i64()));
+            out += buf;
+            break;
+        }
+        case JsonValue::Kind::UInt: {
+            char buf[32];
+            std::snprintf(buf, sizeof(buf), "%llu", static_cast<unsigned long long>(v.as_u64()));
             out += buf;
             break;
         }
@@ -258,11 +265,23 @@ private:
         }
         std::string num_str(s_.substr(start, pos_ - start));
         if (!is_float) {
-            char* endp = nullptr;
-            errno = 0;
-            long long val = std::strtoll(num_str.c_str(), &endp, 10);
-            if (errno == 0 && endp == num_str.c_str() + num_str.size()) {
-                return JsonValue(static_cast<int64_t>(val));
+            if (!num_str.empty() && num_str.front() == '-') {
+                char* endp = nullptr;
+                errno = 0;
+                long long val = std::strtoll(num_str.c_str(), &endp, 10);
+                if (errno == 0 && endp == num_str.c_str() + num_str.size()) {
+                    return JsonValue(static_cast<int64_t>(val));
+                }
+            } else {
+                char* endp = nullptr;
+                errno = 0;
+                unsigned long long uval = std::strtoull(num_str.c_str(), &endp, 10);
+                if (errno == 0 && endp == num_str.c_str() + num_str.size()) {
+                    if (uval <= static_cast<unsigned long long>(INT64_MAX)) {
+                        return JsonValue(static_cast<int64_t>(uval));
+                    }
+                    return JsonValue(static_cast<uint64_t>(uval));
+                }
             }
         }
         char* endp = nullptr;
@@ -320,6 +339,7 @@ private:
         if (c == '{') {
             ++pos_;
             JsonValue::ObjectType obj;
+            std::unordered_map<std::string, size_t> key_index;
             skip_ws();
             if (peek() == '}') {
                 ++pos_;
@@ -331,16 +351,13 @@ private:
                 skip_ws();
                 if (next() != ':') throw std::runtime_error("Expected ':' in JSON object");
                 JsonValue v = parse_value(depth + 1);
-                bool replaced = false;
-                for (auto& kv : obj) {
-                    if (kv.first == k) {
-                        kv.second = std::move(v);
-                        replaced = true;
-                        break;
-                    }
-                }
-                if (!replaced) {
-                    obj.emplace_back(std::move(k), std::move(v));
+                auto it = key_index.find(k);
+                if (it != key_index.end()) {
+                    obj[it->second].second = std::move(v);
+                } else {
+                    size_t idx = obj.size();
+                    obj.emplace_back(k, std::move(v));
+                    key_index.emplace(std::move(k), idx);
                 }
                 skip_ws();
                 char sep = next();

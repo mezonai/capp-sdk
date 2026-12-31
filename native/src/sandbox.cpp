@@ -124,6 +124,12 @@ constexpr const char* kBootstrapShim = R"JS(
   if (!g.crypto) {
     g.crypto = {
       getRandomValues(arr) {
+        if (!arr || typeof arr.byteLength !== "number") {
+          throw new TypeError("Expected TypedArray");
+        }
+        if (arr.byteLength > 65536) {
+          throw new RangeError("QuotaExceededError: getRandomValues byteLength exceeds 65536");
+        }
         const bytes = g.__mezon_random_bytes(arr.byteLength);
         new Uint8Array(arr.buffer, arr.byteOffset, arr.byteLength).set(bytes);
         return arr;
@@ -215,6 +221,9 @@ JSValue js_send_commit(JSContext* ctx, JSValueConst, int argc, JSValueConst* arg
     if (argc < 1) return JS_UNDEFINED;
     std::vector<uint8_t> buf;
     if (!read_uint8_array_arg(ctx, argv[0], buf)) return JS_EXCEPTION;
+    if (buf.size() > 1024 * 1024) {
+        return JS_ThrowRangeError(ctx, "Commit payload exceeds 1 MiB limit");
+    }
     if (auto* sb = get_sandbox(ctx)) sb->push_commit(std::move(buf));
     return JS_UNDEFINED;
 }
@@ -223,6 +232,9 @@ JSValue js_send_cap_call(JSContext* ctx, JSValueConst, int argc, JSValueConst* a
     if (argc < 1) return JS_UNDEFINED;
     std::vector<uint8_t> buf;
     if (!read_uint8_array_arg(ctx, argv[0], buf)) return JS_EXCEPTION;
+    if (buf.size() > 2 * 1024 * 1024) {
+        return JS_ThrowRangeError(ctx, "CAP_CALL payload exceeds 2 MiB limit");
+    }
     if (auto* sb = get_sandbox(ctx)) sb->push_cap_call(std::move(buf));
     return JS_UNDEFINED;
 }
@@ -231,6 +243,9 @@ JSValue js_send_surface_frame(JSContext* ctx, JSValueConst, int argc, JSValueCon
     if (argc < 1) return JS_UNDEFINED;
     std::vector<uint8_t> buf;
     if (!read_uint8_array_arg(ctx, argv[0], buf)) return JS_EXCEPTION;
+    if (buf.size() > MAX_SURFACE2D_BYTES) {
+        return JS_ThrowRangeError(ctx, "Surface2D frame exceeds 256 KiB limit");
+    }
     if (auto* sb = get_sandbox(ctx)) sb->push_surface_frame(std::move(buf));
     return JS_UNDEFINED;
 }
@@ -239,16 +254,16 @@ JSValue js_log(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
     std::string lvl = "info";
     std::string msg;
     if (argc >= 1) {
-        if (const char* s = JS_ToCString(ctx, argv[0])) {
-            lvl = s;
-            JS_FreeCString(ctx, s);
-        }
+        const char* s = JS_ToCString(ctx, argv[0]);
+        if (!s) return JS_EXCEPTION;
+        lvl = s;
+        JS_FreeCString(ctx, s);
     }
     if (argc >= 2) {
-        if (const char* s = JS_ToCString(ctx, argv[1])) {
-            msg = s;
-            JS_FreeCString(ctx, s);
-        }
+        const char* s = JS_ToCString(ctx, argv[1]);
+        if (!s) return JS_EXCEPTION;
+        msg = s;
+        JS_FreeCString(ctx, s);
     }
     if (auto* sb = get_sandbox(ctx)) sb->push_log(std::move(lvl), std::move(msg));
     return JS_UNDEFINED;
@@ -277,7 +292,10 @@ JSValue js_random_bytes(JSContext* ctx, JSValueConst, int argc, JSValueConst* ar
     if (argc >= 1 && JS_ToInt64(ctx, &req, argv[0]) != 0) {
         return JS_EXCEPTION;
     }
-    size_t n = (req <= 0) ? 0 : std::min<size_t>(static_cast<size_t>(req), 4096);
+    if (req < 0 || req > 65536) {
+        return JS_ThrowRangeError(ctx, "getRandomValues byteLength must be 0..65536");
+    }
+    size_t n = static_cast<size_t>(req);
     std::vector<uint8_t> buf(n, 0);
     if (n > 0) random_bytes(buf.data(), n);
     return JS_NewUint8ArrayCopy(ctx, buf.data(), n);
@@ -420,22 +438,34 @@ void QuickJsSandbox::disarm_deadline() {
 }
 
 void QuickJsSandbox::push_commit(std::vector<uint8_t> bytes) {
+    static constexpr size_t kMaxQueued = 256;
     std::lock_guard<std::mutex> lock(mu_);
+    if (commits_.size() >= kMaxQueued) return;
     commits_.push_back(std::move(bytes));
 }
 
 void QuickJsSandbox::push_cap_call(std::vector<uint8_t> bytes) {
+    static constexpr size_t kMaxQueued = 256;
     std::lock_guard<std::mutex> lock(mu_);
+    if (cap_calls_.size() >= kMaxQueued) return;
     cap_calls_.push_back(std::move(bytes));
 }
 
 void QuickJsSandbox::push_surface_frame(std::vector<uint8_t> bytes) {
+    static constexpr size_t kMaxQueued = 64;
     std::lock_guard<std::mutex> lock(mu_);
+    if (surface_frames_.size() >= kMaxQueued) return;
     surface_frames_.push_back(std::move(bytes));
 }
 
 void QuickJsSandbox::push_log(std::string level, std::string msg) {
+    static constexpr size_t kMaxLogEntries = 256;
+    static constexpr size_t kMaxLogMsgBytes = 4096;
+    if (msg.size() > kMaxLogMsgBytes) msg.resize(kMaxLogMsgBytes);
     std::lock_guard<std::mutex> lock(mu_);
+    if (logs_.size() >= kMaxLogEntries) {
+        logs_.erase(logs_.begin());
+    }
     logs_.emplace_back(std::move(level), std::move(msg));
 }
 
@@ -462,8 +492,9 @@ void QuickJsSandbox::pump_jobs() {
 }
 
 void QuickJsSandbox::eval_script(std::string_view code, const char* filename) {
+    std::string nul_code(code);
     arm_deadline();
-    JSValue val = JS_Eval(ctx_, code.data(), code.size(), filename, JS_EVAL_TYPE_GLOBAL);
+    JSValue val = JS_Eval(ctx_, nul_code.c_str(), nul_code.size(), filename, JS_EVAL_TYPE_GLOBAL);
     bool is_exc = JS_IsException(val);
     std::string exc_msg;
     if (is_exc) {
@@ -497,7 +528,7 @@ void QuickJsSandbox::mount_app(
     const std::string& channel_id) {
     mount_app_with_features(
         instance_id, user_id, display_name, channel_id,
-        {"surface2d", "wasm_compute", "sfu_audio_meter", "sfu_remote_video", "payments"});
+        {"surface2d", "wasm_compute", "chat_card_post", "sfu_audio_meter", "sfu_remote_video", "payments"});
 }
 
 void QuickJsSandbox::mount_app_with_features(
@@ -505,7 +536,8 @@ void QuickJsSandbox::mount_app_with_features(
     const std::string& user_id,
     const std::string& display_name,
     const std::string& channel_id,
-    const std::vector<std::string>& supported_features) {
+    const std::vector<std::string>& supported_features,
+    std::string_view platform_name) {
     JsonValue feat_arr = JsonValue::array();
     for (const auto& f : supported_features) feat_arr.push_back(JsonValue(f));
 
@@ -516,10 +548,18 @@ void QuickJsSandbox::mount_app_with_features(
               "  if (typeof mountFn !== \"function\") {\n"
               "    throw new Error(\"Bundle did not register globalThis.__MEZON_MOUNT__ via defineApp()\");\n"
               "  }\n"
+              "  const _sendCommit = globalThis.__mezon_send_commit;\n"
+              "  const _sendCapCall = globalThis.__mezon_send_cap_call;\n"
+              "  const _sendSurface = globalThis.__mezon_send_surface_frame;\n"
+              "  delete globalThis.__mezon_send_commit;\n"
+              "  delete globalThis.__mezon_send_cap_call;\n"
+              "  delete globalThis.__mezon_send_surface_frame;\n"
               "  const mounted = mountFn({\n"
               "    instanceId: ";
     script += JsonValue(instance_id).dump();
-    script += ",\n    platform: \"desktop\",\n"
+    script += ",\n    platform: ";
+    script += JsonValue(std::string(platform_name)).dump();
+    script += ",\n"
               "    hostVersion: \"2.4.0\",\n"
               "    supportedFeatures: ";
     script += feat_arr.dump();
@@ -531,9 +571,9 @@ void QuickJsSandbox::mount_app_with_features(
     script += JsonValue(channel_id).dump();
     script += ", type: \"channel\" },\n"
               "    bridge: {\n"
-              "      sendCommit: (u8) => globalThis.__mezon_send_commit(u8),\n"
-              "      sendCapCall: (u8) => globalThis.__mezon_send_cap_call(u8),\n"
-              "      sendSurfaceFrame: (u8) => globalThis.__mezon_send_surface_frame(u8),\n"
+              "      sendCommit: (u8) => _sendCommit(u8),\n"
+              "      sendCapCall: (u8) => _sendCapCall(u8),\n"
+              "      sendSurfaceFrame: (u8) => _sendSurface(u8),\n"
               "    },\n"
               "  });\n"
               "  globalThis.__MEZON_MOUNTED_INSTANCE__ = mounted;\n"
@@ -627,6 +667,11 @@ void QuickJsSandbox::set_timer_hook(std::unique_ptr<TimerFireHook> hook) {
     timer_hook_ = std::move(hook);
 }
 
+void QuickJsSandbox::sync_clock(uint64_t elapsed_ms) {
+    std::lock_guard<std::mutex> lock(mu_);
+    if (elapsed_ms > clock_ms_) clock_ms_ = elapsed_ms;
+}
+
 bool QuickJsSandbox::schedule_timer(uint32_t id, uint64_t delay_ms, bool repeat) {
     static constexpr size_t kMaxTimers = 64;
     static constexpr uint64_t kMaxDelayMs = 3'600'000ULL;
@@ -636,7 +681,8 @@ bool QuickJsSandbox::schedule_timer(uint32_t id, uint64_t delay_ms, bool repeat)
     if (timers_.size() >= kMaxTimers && timers_.count(id) == 0) {
         return false;
     }
-    timers_[id] = ScheduledTimer{id, clock_ms_ + clamped, clamped, repeat};
+    uint64_t due = (clock_ms_ > UINT64_MAX - clamped) ? UINT64_MAX : (clock_ms_ + clamped);
+    timers_[id] = ScheduledTimer{id, due, clamped, repeat};
     return true;
 }
 
@@ -678,13 +724,14 @@ int32_t QuickJsSandbox::tick_timers(uint64_t elapsed_ms) {
             due_ids.push_back(id);
             if (it->second.repeat) {
                 uint64_t iv = std::max<uint64_t>(it->second.interval_ms, 50ULL);
-                it->second.due_ms = clock_ms_ + iv;
+                it->second.due_ms = (clock_ms_ > UINT64_MAX - iv) ? UINT64_MAX : (clock_ms_ + iv);
             } else {
                 timers_.erase(it);
             }
         }
     }
 
+    last_tick_had_exception_ = false;
     if (due_ids.empty() || !timer_hook_ || JS_IsUndefined(timer_hook_->fn)) return 0;
 
     arm_deadline();
@@ -710,6 +757,7 @@ int32_t QuickJsSandbox::tick_timers(uint64_t elapsed_ms) {
                                    tick_timeout_ms_);
             }
             if (is_exc) {
+                last_tick_had_exception_ = true;
                 push_log("error", exc_msg);
                 continue;
             }
@@ -720,6 +768,7 @@ int32_t QuickJsSandbox::tick_timers(uint64_t elapsed_ms) {
                 if (e.kind == SandboxError::Kind::Timeout || timed_out_.load(std::memory_order_relaxed)) {
                     throw;
                 }
+                last_tick_had_exception_ = true;
                 push_log("error", e.what());
             }
             if (timed_out_.load(std::memory_order_relaxed)) {

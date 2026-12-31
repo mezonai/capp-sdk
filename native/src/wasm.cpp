@@ -14,6 +14,9 @@ inline constexpr uint8_t WASM_MAGIC[4] = {0x00, 0x61, 0x73, 0x6D};
 inline constexpr uint32_t MAX_WASM_MEMORY_PAGES = 256;  // 16 MiB cap
 inline constexpr size_t WASM_PAGE_SIZE = 65536;
 inline constexpr size_t MAX_CALL_DEPTH = 256;
+inline constexpr uint32_t MAX_WASM_SECTION_ITEMS = 4096;
+inline constexpr uint32_t MAX_WASM_LOCALS = 16384;
+inline constexpr uint32_t MAX_WASM_TABLE_ELEMENTS = 16384;
 
 class WasmReader {
 public:
@@ -292,6 +295,9 @@ void build_ctrl_targets(FuncBody& body, const std::vector<FuncType>& types) {
                 break;
             case 0x0E: {  // br_table
                 uint32_t cnt = r.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "br_table exceeds cap");
+                }
                 for (uint32_t i = 0; i <= cnt; ++i) (void)r.read_leb_u32();
                 break;
             }
@@ -362,6 +368,9 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
                 break;
             case 1: {  // Type
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "Wasm type count exceeds cap");
+                }
                 mod.types.reserve(cnt);
                 for (uint32_t i = 0; i < cnt; ++i) {
                     if (sr.read_u8() != 0x60) {
@@ -369,8 +378,16 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
                     }
                     FuncType ft;
                     uint32_t pc = sr.read_leb_u32();
+                    if (pc > MAX_WASM_SECTION_ITEMS) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Wasm param count exceeds cap");
+                    }
+                    ft.params.reserve(pc);
                     for (uint32_t j = 0; j < pc; ++j) ft.params.push_back(parse_valtype(sr.read_u8()));
                     uint32_t rc = sr.read_leb_u32();
+                    if (rc > MAX_WASM_SECTION_ITEMS) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Wasm result count exceeds cap");
+                    }
+                    ft.results.reserve(rc);
                     for (uint32_t j = 0; j < rc; ++j) ft.results.push_back(parse_valtype(sr.read_u8()));
                     mod.types.push_back(std::move(ft));
                 }
@@ -385,6 +402,9 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
             }
             case 3: {  // Function
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "Wasm func count exceeds cap");
+                }
                 mod.func_type_indices.reserve(cnt);
                 for (uint32_t i = 0; i < cnt; ++i) {
                     uint32_t tid = sr.read_leb_u32();
@@ -397,11 +417,21 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
             }
             case 4: {  // Table
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > 1) throw WasmError(WasmError::Kind::InvalidModule, "Multiple tables unsupported");
                 for (uint32_t i = 0; i < cnt; ++i) {
                     (void)sr.read_u8();  // funcref 0x70
                     uint8_t flags = sr.read_u8();
                     uint32_t init = sr.read_leb_u32();
-                    if (flags & 0x01) (void)sr.read_leb_u32();
+                    uint32_t max_tbl = MAX_WASM_TABLE_ELEMENTS;
+                    if (flags & 0x01) {
+                        max_tbl = sr.read_leb_u32();
+                        if (max_tbl < init) {
+                            throw WasmError(WasmError::Kind::InvalidModule, "Table max < initial");
+                        }
+                    }
+                    if (init > MAX_WASM_TABLE_ELEMENTS) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Initial table size exceeds cap");
+                    }
                     mod.table_initial = init;
                 }
                 break;
@@ -414,9 +444,14 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
                     uint8_t flags = sr.read_u8();
                     mod.mem_initial_pages = sr.read_leb_u32();
                     if (flags & 0x01) {
-                        mod.mem_max_pages = std::min(sr.read_leb_u32(), MAX_WASM_MEMORY_PAGES);
+                        uint32_t raw_max = sr.read_leb_u32();
+                        if (raw_max < mod.mem_initial_pages) {
+                            throw WasmError(WasmError::Kind::InvalidModule, "Memory max < initial");
+                        }
+                        mod.mem_max_pages = std::min(raw_max, MAX_WASM_MEMORY_PAGES);
                     }
-                    if (mod.mem_initial_pages > MAX_WASM_MEMORY_PAGES) {
+                    if (mod.mem_initial_pages > MAX_WASM_MEMORY_PAGES ||
+                        mod.mem_initial_pages > mod.mem_max_pages) {
                         throw WasmError(WasmError::Kind::InvalidModule, "Initial memory exceeds cap");
                     }
                 }
@@ -424,17 +459,26 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
             }
             case 6: {  // Global
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "Wasm global count exceeds cap");
+                }
                 mod.globals.reserve(cnt);
                 for (uint32_t i = 0; i < cnt; ++i) {
                     ValType vt = parse_valtype(sr.read_u8());
                     bool mut = (sr.read_u8() != 0);
                     WasmValue init = eval_const_expr(sr);
+                    if (init.type != vt) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Global init type mismatch");
+                    }
                     mod.globals.push_back(GlobalDef{vt, mut, init});
                 }
                 break;
             }
             case 7: {  // Export
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "Wasm export count exceeds cap");
+                }
                 for (uint32_t i = 0; i < cnt; ++i) {
                     std::string name = sr.read_name();
                     uint8_t kind = sr.read_u8();
@@ -450,10 +494,20 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
             }
             case 9: {  // Element
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "Wasm elem count exceeds cap");
+                }
                 for (uint32_t i = 0; i < cnt; ++i) {
                     (void)sr.read_leb_u32();  // table idx
                     WasmValue off = eval_const_expr(sr);
+                    if (off.type != ValType::I32 || off.v.i32 < 0) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Invalid elem offset type");
+                    }
                     uint32_t n = sr.read_leb_u32();
+                    if (n > MAX_WASM_TABLE_ELEMENTS ||
+                        static_cast<uint64_t>(static_cast<uint32_t>(off.v.i32)) + n > MAX_WASM_TABLE_ELEMENTS) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Wasm element segment exceeds table cap");
+                    }
                     ElemSegment seg{static_cast<uint32_t>(off.v.i32), {}};
                     seg.func_indices.reserve(n);
                     for (uint32_t j = 0; j < n; ++j) seg.func_indices.push_back(sr.read_leb_u32());
@@ -463,7 +517,7 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
             }
             case 10: {  // Code
                 uint32_t cnt = sr.read_leb_u32();
-                if (cnt != mod.func_type_indices.size()) {
+                if (cnt > MAX_WASM_SECTION_ITEMS || cnt != mod.func_type_indices.size()) {
                     throw WasmError(WasmError::Kind::InvalidModule, "Code/Function section count mismatch");
                 }
                 mod.bodies.reserve(cnt);
@@ -473,9 +527,17 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
                     WasmReader br(bp, bsz);
                     FuncBody body;
                     uint32_t decl_cnt = br.read_leb_u32();
+                    if (decl_cnt > MAX_WASM_LOCALS) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Wasm local decl count exceeds cap");
+                    }
+                    uint64_t total_locals = mod.types[mod.func_type_indices[i]].params.size();
                     for (uint32_t d = 0; d < decl_cnt; ++d) {
                         uint32_t n = br.read_leb_u32();
                         ValType vt = parse_valtype(br.read_u8());
+                        total_locals += n;
+                        if (total_locals > MAX_WASM_LOCALS) {
+                            throw WasmError(WasmError::Kind::InvalidModule, "Wasm total locals exceed cap");
+                        }
                         for (uint32_t k = 0; k < n; ++k) body.locals.push_back(vt);
                     }
                     const uint8_t* cp = br.read_slice(br.remaining());
@@ -487,9 +549,15 @@ CompiledWasmModule compile_module(const uint8_t* bytes, size_t len, size_t max_b
             }
             case 11: {  // Data
                 uint32_t cnt = sr.read_leb_u32();
+                if (cnt > MAX_WASM_SECTION_ITEMS) {
+                    throw WasmError(WasmError::Kind::InvalidModule, "Wasm data segment count exceeds cap");
+                }
                 for (uint32_t i = 0; i < cnt; ++i) {
                     (void)sr.read_leb_u32();  // mem idx
                     WasmValue off = eval_const_expr(sr);
+                    if (off.type != ValType::I32 || off.v.i32 < 0) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Invalid data offset type");
+                    }
                     uint32_t dlen = sr.read_leb_u32();
                     const uint8_t* dp = sr.read_slice(dlen);
                     mod.data_segments.push_back(DataSegment{
@@ -515,8 +583,12 @@ public:
         }
         table_.resize(mod_.table_initial, UINT32_MAX);
         for (const auto& elem : mod_.elems) {
-            if (static_cast<size_t>(elem.offset) + elem.func_indices.size() > table_.size()) {
-                table_.resize(static_cast<size_t>(elem.offset) + elem.func_indices.size(), UINT32_MAX);
+            uint64_t end_elem = static_cast<uint64_t>(elem.offset) + elem.func_indices.size();
+            if (end_elem > MAX_WASM_TABLE_ELEMENTS) {
+                throw WasmError(WasmError::Kind::InvalidModule, "Table element segment exceeds cap");
+            }
+            if (end_elem > table_.size()) {
+                table_.resize(static_cast<size_t>(end_elem), UINT32_MAX);
             }
             for (size_t i = 0; i < elem.func_indices.size(); ++i) {
                 table_[elem.offset + i] = elem.func_indices[i];
@@ -524,7 +596,8 @@ public:
         }
         for (const auto& g : mod_.globals) globals_.push_back(g.init);
         for (const auto& seg : mod_.data_segments) {
-            if (static_cast<size_t>(seg.offset) + seg.bytes.size() > memory_.size()) {
+            uint64_t seg_end = static_cast<uint64_t>(seg.offset) + seg.bytes.size();
+            if (!mod_.has_memory || seg_end > memory_.size()) {
                 throw WasmError(WasmError::Kind::InvalidModule, "Data segment OOB");
             }
             if (!seg.bytes.empty()) {
@@ -581,14 +654,28 @@ public:
         };
         auto pop_i32 = [&]() -> int32_t { return pop().v.i32; };
         auto pop_i64 = [&]() -> int64_t { return pop().v.i64; };
-        auto read_mem_addr = [&](uint32_t offset) -> size_t {
-            uint32_t base = static_cast<uint32_t>(pop_i32());
-            return static_cast<size_t>(base) + static_cast<size_t>(offset);
+        auto collect_returns = [&]() -> std::vector<WasmValue> {
+            size_t needed = ftype.results.size();
+            if (stack.size() < needed) {
+                throw WasmError(WasmError::Kind::Runtime, "Wasm return stack underflow");
+            }
+            std::vector<WasmValue> ret;
+            ret.reserve(needed);
+            for (size_t i = 0; i < needed; ++i) {
+                ret.push_back(stack[stack.size() - needed + i]);
+            }
+            return ret;
         };
-        auto check_mem = [&](size_t addr, size_t size) {
-            if (addr > memory_.size() || size > memory_.size() - addr) {
+        auto read_mem_addr = [&](uint32_t offset) -> uint64_t {
+            uint64_t base = static_cast<uint32_t>(pop_i32());
+            return base + static_cast<uint64_t>(offset);
+        };
+        auto check_mem = [&](uint64_t addr, size_t size) -> size_t {
+            if (!mod_.has_memory || addr > memory_.size() ||
+                static_cast<uint64_t>(size) > static_cast<uint64_t>(memory_.size()) - addr) {
                 throw WasmError(WasmError::Kind::Runtime, "Wasm linear memory out of bounds");
             }
+            return static_cast<size_t>(addr);
         };
 
         WasmReader r(body.code.data(), body.code.size());
@@ -660,19 +747,21 @@ public:
                     break;
                 }
                 case 0x05: {  // else (reached only when finishing 'then' branch)
+                    if (labels.empty()) {
+                        throw WasmError(WasmError::Kind::Runtime, "Wasm label underflow at else");
+                    }
                     size_t end_pc = body.ctrl_targets.at(pc).match_end;
                     labels.pop_back();
                     r.seek(end_pc + 1);
                     break;
                 }
                 case 0x0B: {  // end
+                    if (labels.empty()) {
+                        throw WasmError(WasmError::Kind::Runtime, "Wasm label underflow at end");
+                    }
                     labels.pop_back();
                     if (labels.empty()) {
-                        std::vector<WasmValue> ret;
-                        for (size_t i = 0; i < ftype.results.size(); ++i) {
-                            ret.push_back(stack[stack.size() - ftype.results.size() + i]);
-                        }
-                        return ret;
+                        return collect_returns();
                     }
                     break;
                 }
@@ -680,11 +769,7 @@ public:
                     uint32_t l = r.read_leb_u32();
                     do_branch(l);
                     if (labels.empty()) {
-                        std::vector<WasmValue> ret;
-                        for (size_t i = 0; i < ftype.results.size(); ++i) {
-                            ret.push_back(stack[stack.size() - ftype.results.size() + i]);
-                        }
-                        return ret;
+                        return collect_returns();
                     }
                     break;
                 }
@@ -693,37 +778,28 @@ public:
                     if (pop_i32() != 0) {
                         do_branch(l);
                         if (labels.empty()) {
-                            std::vector<WasmValue> ret;
-                            for (size_t i = 0; i < ftype.results.size(); ++i) {
-                                ret.push_back(stack[stack.size() - ftype.results.size() + i]);
-                            }
-                            return ret;
+                            return collect_returns();
                         }
                     }
                     break;
                 }
                 case 0x0E: {  // br_table
                     uint32_t cnt = r.read_leb_u32();
+                    if (cnt > MAX_WASM_SECTION_ITEMS) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "br_table exceeds cap");
+                    }
                     std::vector<uint32_t> tbl(cnt + 1);
                     for (uint32_t i = 0; i <= cnt; ++i) tbl[i] = r.read_leb_u32();
                     uint32_t idx = static_cast<uint32_t>(pop_i32());
                     uint32_t l = tbl[idx < cnt ? idx : cnt];
                     do_branch(l);
                     if (labels.empty()) {
-                        std::vector<WasmValue> ret;
-                        for (size_t i = 0; i < ftype.results.size(); ++i) {
-                            ret.push_back(stack[stack.size() - ftype.results.size() + i]);
-                        }
-                        return ret;
+                        return collect_returns();
                     }
                     break;
                 }
                 case 0x0F: {  // return
-                    std::vector<WasmValue> ret;
-                    for (size_t i = 0; i < ftype.results.size(); ++i) {
-                        ret.push_back(stack[stack.size() - ftype.results.size() + i]);
-                    }
-                    return ret;
+                    return collect_returns();
                 }
                 case 0x10: {  // call
                     uint32_t target = r.read_leb_u32();
@@ -764,49 +840,58 @@ public:
                 case 0x21: locals.at(r.read_leb_u32()) = pop(); break;         // local.set
                 case 0x22: {  // local.tee
                     uint32_t idx = r.read_leb_u32();
+                    if (stack.empty()) throw WasmError(WasmError::Kind::Runtime, "Wasm stack underflow at local.tee");
                     locals.at(idx) = stack.back();
                     break;
                 }
                 case 0x23: stack.push_back(globals_.at(r.read_leb_u32())); break;  // global.get
-                case 0x24: globals_.at(r.read_leb_u32()) = pop(); break;           // global.set
+                case 0x24: {  // global.set
+                    uint32_t gidx = r.read_leb_u32();
+                    if (gidx >= mod_.globals.size()) throw WasmError(WasmError::Kind::Runtime, "Global index OOB");
+                    if (!mod_.globals[gidx].is_mut) {
+                        throw WasmError(WasmError::Kind::InvalidModule, "Cannot mutate immutable Wasm global");
+                    }
+                    globals_.at(gidx) = pop();
+                    break;
+                }
 
                 // Loads
                 case 0x28: {  // i32.load
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 4);
+                    size_t a = check_mem(read_mem_addr(off), 4);
                     int32_t v; std::memcpy(&v, memory_.data() + a, 4);
                     stack.push_back(WasmValue::from_i32(v));
                     break;
                 }
                 case 0x2C: {  // i32.load8_s
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 1);
+                    size_t a = check_mem(read_mem_addr(off), 1);
                     stack.push_back(WasmValue::from_i32(static_cast<int8_t>(memory_[a])));
                     break;
                 }
                 case 0x2D: {  // i32.load8_u
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 1);
+                    size_t a = check_mem(read_mem_addr(off), 1);
                     stack.push_back(WasmValue::from_i32(static_cast<int32_t>(memory_[a])));
                     break;
                 }
                 case 0x2E: {  // i32.load16_s
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 2);
+                    size_t a = check_mem(read_mem_addr(off), 2);
                     int16_t v; std::memcpy(&v, memory_.data() + a, 2);
                     stack.push_back(WasmValue::from_i32(v));
                     break;
                 }
                 case 0x2F: {  // i32.load16_u
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 2);
+                    size_t a = check_mem(read_mem_addr(off), 2);
                     uint16_t v; std::memcpy(&v, memory_.data() + a, 2);
                     stack.push_back(WasmValue::from_i32(static_cast<int32_t>(v)));
                     break;
                 }
                 case 0x29: {  // i64.load
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 8);
+                    size_t a = check_mem(read_mem_addr(off), 8);
                     int64_t v; std::memcpy(&v, memory_.data() + a, 8);
                     stack.push_back(WasmValue::from_i64(v));
                     break;
@@ -814,41 +899,43 @@ public:
                 case 0x36: {  // i32.store
                     int32_t v = pop_i32();
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 4);
+                    size_t a = check_mem(read_mem_addr(off), 4);
                     std::memcpy(memory_.data() + a, &v, 4);
                     break;
                 }
                 case 0x37: {  // i64.store
                     int64_t v = pop_i64();
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 8);
+                    size_t a = check_mem(read_mem_addr(off), 8);
                     std::memcpy(memory_.data() + a, &v, 8);
                     break;
                 }
                 case 0x3A: {  // i32.store8
                     int32_t v = pop_i32();
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 1);
+                    size_t a = check_mem(read_mem_addr(off), 1);
                     memory_[a] = static_cast<uint8_t>(v & 0xFF);
                     break;
                 }
                 case 0x3B: {  // i32.store16
                     uint16_t v = static_cast<uint16_t>(pop_i32());
                     (void)r.read_leb_u32(); uint32_t off = r.read_leb_u32();
-                    size_t a = read_mem_addr(off); check_mem(a, 2);
+                    size_t a = check_mem(read_mem_addr(off), 2);
                     std::memcpy(memory_.data() + a, &v, 2);
                     break;
                 }
                 case 0x3F: {  // memory.size
+                    if (!mod_.has_memory) throw WasmError(WasmError::Kind::InvalidModule, "memory.size without memory");
                     (void)r.read_u8();
                     stack.push_back(WasmValue::from_i32(static_cast<int32_t>(memory_.size() / WASM_PAGE_SIZE)));
                     break;
                 }
                 case 0x40: {  // memory.grow
+                    if (!mod_.has_memory) throw WasmError(WasmError::Kind::InvalidModule, "memory.grow without memory");
                     (void)r.read_u8();
                     uint32_t delta = static_cast<uint32_t>(pop_i32());
                     uint32_t cur_pages = static_cast<uint32_t>(memory_.size() / WASM_PAGE_SIZE);
-                    if (delta > mod_.mem_max_pages - cur_pages) {
+                    if (cur_pages > mod_.mem_max_pages || delta > mod_.mem_max_pages - cur_pages) {
                         stack.push_back(WasmValue::from_i32(-1));
                     } else {
                         memory_.resize(static_cast<size_t>(cur_pages + delta) * WASM_PAGE_SIZE, 0);
@@ -1008,7 +1095,7 @@ std::vector<uint8_t> WasmComputeEngine::invoke(
     WasmInstance inst(*mod, fuel_limit_);
     int32_t in_len = static_cast<int32_t>(input_len);
     int32_t out_cap = static_cast<int32_t>(
-        std::min<size_t>(std::max<size_t>(input_len * 2, 4096), 1024 * 1024));
+        std::min<size_t>(std::max<size_t>(input_len * 2, 65536), 1024 * 1024));
 
     int32_t in_ptr = 0;
     if (in_len > 0) {

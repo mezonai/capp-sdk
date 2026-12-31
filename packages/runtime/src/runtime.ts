@@ -249,6 +249,8 @@ export class CappRuntime {
       this.nodeChildren.delete(cur);
       this.nodeParent.delete(cur);
       this.inputRevisions.delete(cur);
+      this.surfaceFrameListeners.delete(cur);
+      this.surfaceFrameSeq.delete(cur);
       const hm = this.nodeHandlers.get(cur);
       if (hm) {
         for (const hid of hm.values()) this.handlers.delete(hid);
@@ -335,11 +337,10 @@ export class CappRuntime {
     if (this.pendingOps.length === 0 || !this.credits.canSend()) {
       return null;
     }
+    const packet = encodeCommit(this.commitSeq + 1, this.lastAckEventSeq, this.pendingOps);
     this.credits.consume();
     this.commitSeq += 1;
-    const ops = this.pendingOps;
     this.pendingOps = [];
-    const packet = encodeCommit(this.commitSeq, this.lastAckEventSeq, ops);
     this.bridge.sendCommit(packet);
     return packet;
   }
@@ -528,8 +529,15 @@ export class CappRuntime {
 
   async triggerSuspend(deadlineMs = 200): Promise<void> {
     const work = Promise.all(this.suspendHooks.map((h) => Promise.resolve(h())));
-    const timeout = new Promise<void>((resolve) => setTimeout(resolve, deadlineMs));
-    await Promise.race([work, timeout]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, deadlineMs);
+    });
+    try {
+      await Promise.race([work, timeout]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
     this.flushNow();
   }
 
@@ -539,8 +547,15 @@ export class CappRuntime {
 
   async triggerUnmount(): Promise<void> {
     const work = Promise.all(this.unmountHooks.map((h) => Promise.resolve(h())));
-    const timeout = new Promise<void>((resolve) => setTimeout(resolve, 100));
-    await Promise.race([work, timeout]);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(resolve, 100);
+    });
+    try {
+      await Promise.race([work, timeout]);
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
     this.flushNow();
   }
 

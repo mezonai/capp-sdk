@@ -4,6 +4,7 @@ import {
   MAX_SURFACE2D_COMMANDS,
   MAX_SURFACE2D_STACK_DEPTH,
   PROTOCOL_VERSION,
+  PathVerb,
   SURFACE2D_HEADER_SIZE,
   SURFACE2D_MAGIC,
   Surface2dOp,
@@ -121,12 +122,40 @@ export function validateSurface2dCommands(commands: Surface2dCommand[]): void {
           throw new WireDecodeError("surface2d FILL_RECT negative dimension");
         }
         break;
-      case Surface2dOp.STROKE_PATH:
+      case Surface2dOp.STROKE_PATH: {
         assertFinite([cmd.strokeWidth, ...cmd.points], "STROKE_PATH");
-        if (cmd.strokeWidth < 0 || cmd.points.length % 2 !== 0) {
+        if (
+          cmd.strokeWidth < 0 ||
+          cmd.points.length % 2 !== 0 ||
+          cmd.verbs.length > 0xffff ||
+          cmd.points.length > 0xffff
+        ) {
           throw new WireDecodeError("Invalid surface2d STROKE_PATH geometry");
         }
+        let expectedPoints = 0;
+        for (const v of cmd.verbs) {
+          switch (v) {
+            case PathVerb.MOVE_TO:
+            case PathVerb.LINE_TO:
+              expectedPoints += 2;
+              break;
+            case PathVerb.QUAD_TO:
+              expectedPoints += 4;
+              break;
+            case PathVerb.CUBIC_TO:
+              expectedPoints += 6;
+              break;
+            case PathVerb.CLOSE:
+              break;
+            default:
+              throw new WireDecodeError(`Invalid surface2d PathVerb: ${v}`);
+          }
+        }
+        if (expectedPoints !== cmd.points.length) {
+          throw new WireDecodeError("surface2d STROKE_PATH point count does not match verbs");
+        }
         break;
+      }
       case Surface2dOp.DRAW_TEXT:
         assertFinite([cmd.x, cmd.y, cmd.sizeDp], "DRAW_TEXT");
         if (cmd.sizeDp <= 0) {
@@ -145,6 +174,9 @@ export function validateSurface2dCommands(commands: Surface2dCommand[]): void {
       default:
         throw new WireDecodeError(`Unknown surface2d op ${(cmd as { op: number }).op}`);
     }
+  }
+  if (stackDepth !== 0) {
+    throw new WireDecodeError("surface2d unbalanced SAVE/RESTORE");
   }
 }
 

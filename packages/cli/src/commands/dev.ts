@@ -18,13 +18,33 @@ export async function startDevServer(
   let built = await buildProject(projectDir);
 
   const sandboxBootstrapJs = `
+const sandboxFrameEl = window.frameElement;
+let expectedHostOrigin = null;
+try {
+  const qs = new URLSearchParams(window.location.search);
+  const ho = qs.get("hostOrigin");
+  if (ho) expectedHostOrigin = new URL(ho).origin;
+} catch {}
 window.addEventListener("message", (ev) => {
-  if (!ev.data || ev.data.type !== "mezon:eval") return;
+  if (ev.source !== window.parent) return;
+  if (expectedHostOrigin && ev.origin !== expectedHostOrigin) return;
+  if (!ev.data || ev.data.type !== "mezon:eval" || typeof ev.data.code !== "string") return;
   try {
-    (0, eval)(ev.data.code);
-    window.parent.postMessage({ type: "mezon:ready" }, ev.origin);
+    const blob = new Blob([ev.data.code], { type: "application/javascript" });
+    const blobUrl = URL.createObjectURL(blob);
+    const s = document.createElement("script");
+    s.src = blobUrl;
+    s.onload = () => {
+      URL.revokeObjectURL(blobUrl);
+      window.parent.postMessage({ type: "mezon:ready" }, expectedHostOrigin || ev.origin);
+    };
+    s.onerror = () => {
+      URL.revokeObjectURL(blobUrl);
+      window.parent.postMessage({ type: "mezon:error", error: "Failed to load sandbox script blob" }, expectedHostOrigin || ev.origin);
+    };
+    document.body.appendChild(s);
   } catch (err) {
-    window.parent.postMessage({ type: "mezon:error", error: String(err) }, ev.origin);
+    window.parent.postMessage({ type: "mezon:error", error: String(err) }, expectedHostOrigin || ev.origin);
   }
 });
 `;
@@ -47,22 +67,29 @@ window.addEventListener("message", (ev) => {
 
   const hostServer = http.createServer(async (req, res) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    if (req.url === "/bundle.js") {
-      built = await buildProject(projectDir);
-      res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-      res.end(fs.readFileSync(built.bundleJsPath, "utf8"));
-      return;
-    }
-    if (req.url === "/app.mza") {
-      built = await buildProject(projectDir);
-      res.writeHead(200, { "Content-Type": "application/vnd.mezon.capp" });
-      res.end(built.mzaBytes);
-      return;
-    }
-    if (req.url === "/manifest.json") {
-      built = await buildProject(projectDir);
-      res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
-      res.end(JSON.stringify(built.manifest, null, 2));
+    try {
+      const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (reqUrl.pathname === "/bundle.js") {
+        built = await buildProject(projectDir);
+        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
+        res.end(fs.readFileSync(built.bundleJsPath, "utf8"));
+        return;
+      }
+      if (reqUrl.pathname === "/app.mza") {
+        built = await buildProject(projectDir);
+        res.writeHead(200, { "Content-Type": "application/vnd.mezon.capp" });
+        res.end(built.mzaBytes);
+        return;
+      }
+      if (reqUrl.pathname === "/manifest.json") {
+        built = await buildProject(projectDir);
+        res.writeHead(200, { "Content-Type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify(built.manifest, null, 2));
+        return;
+      }
+    } catch (err) {
+      res.writeHead(500, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(`Build failed: ${err instanceof Error ? err.message : String(err)}`);
       return;
     }
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });

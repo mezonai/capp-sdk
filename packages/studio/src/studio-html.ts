@@ -614,7 +614,11 @@ export function renderStudioHtml(): string {
         $("btn-dl-png").disabled = false;
       } catch (err) {
         currentQrSvg = "";
-        box.innerHTML = '<span style="color:#dc2626;font-size:12px;">QR error: ' + String(err) + "</span>";
+        const errSpan = document.createElement("span");
+        errSpan.style.color = "#dc2626";
+        errSpan.style.fontSize = "12px";
+        errSpan.textContent = "QR error: " + String(err);
+        box.replaceChildren(errSpan);
       }
     }
 

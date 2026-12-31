@@ -681,3 +681,163 @@ test("SDK exposes sfu_voice_room join/camera/screen/leave capabilities with gest
   assert.deepEqual(updates, ["connected:true:true"]);
   stopSub();
 });
+
+test("P0/P1/P2 regressions: button variant STRING_REF, handler unbinding, disposed effect guard, logout/401 race", async () => {
+  const commits: Uint8Array[] = [];
+  const capCalls: Uint8Array[] = [];
+  let pressCount = 0;
+
+  const [showPress, setShowPress] = createSignal(true);
+  const [label, setLabel] = createSignal<string | undefined>("Initial");
+
+  const app = defineApp({
+    setup() {
+      return () => (
+        <column>
+          <button
+            key="act"
+            label="Go"
+            variant="primary"
+            onPress={showPress() ? () => { pressCount += 1; } : undefined}
+          />
+          <text key="txt" value={label()!} />
+        </column>
+      );
+    },
+  });
+
+  const mounted = mountApp(app, {
+    instanceId: "inst-reg",
+    platform: "web",
+    hostVersion: "2.5.0",
+    user: { scopedId: "u1", displayName: "U" },
+    channel: { scopedId: "c1", type: "channel" },
+    bridge: {
+      sendCommit: (p) => commits.push(p),
+      sendCapCall: (p) => capCalls.push(p),
+    },
+  });
+  mounted.runtime.flushNow();
+
+  const tree = new HostTree();
+  tree.applyCommitBytes(commits[0]!);
+  const btnId = mounted.runtime.getNodeIdByKey("act")!;
+  const variantTlv = tree.getNode(btnId)!.props.get(PropId.VARIANT);
+  assert.equal(variantTlv?.value?.tag, 0x04 /* TypeTag.STRING_REF */);
+  if (variantTlv?.value?.tag === 0x04) {
+    assert.equal(variantTlv.value.text, "primary");
+  }
+
+  // Removing onPress must unbind handler on runtime + host
+  setShowPress(false);
+  mounted.runtime.flushNow();
+  assert.ok(commits.length >= 2);
+  tree.applyCommitBytes(commits[1]!);
+  assert.equal(tree.getNode(btnId)?.handlers.has(EventKind.PRESS), false);
+  assert.equal(pressCount, 0);
+
+  // Omitting value / updating to empty resets text cleanly
+  setLabel(undefined);
+  mounted.runtime.flushNow();
+  if (commits[2]) {
+    tree.applyCommitBytes(commits[2]);
+    const txtId = mounted.runtime.getNodeIdByKey("txt")!;
+    assert.equal(tree.getNode(txtId)?.text, "");
+  }
+
+  // Disposed child effect must not resurrect when parent runs
+  const [sharedSig, setSharedSig] = createSignal(1);
+  let childRuns = 0;
+  let disposeChild: (() => void) | null = null;
+  const disposeParent = sdk.createEffect(() => {
+    const v = sharedSig();
+    if (v === 2 && disposeChild) {
+      disposeChild();
+      disposeChild = null;
+    }
+  });
+  disposeChild = sdk.createEffect(() => {
+    sharedSig();
+    childRuns += 1;
+  });
+  assert.equal(childRuns, 1);
+  setSharedSig(2);
+  assert.equal(childRuns, 1);
+  setSharedSig(3);
+  assert.equal(childRuns, 1);
+  disposeParent();
+
+  // AutoSession logout invalidates in-flight login & deduplicates concurrent 401 refreshes
+  let resolveSlowSession!: (v: any) => void;
+  const slowAuth = {
+    getToken: async () => "jwt",
+    getHostSession: () =>
+      new Promise<any>((res) => {
+        resolveSlowSession = res;
+      }),
+    createAutoSession: () => {
+      throw new Error("unused");
+    },
+  };
+  let netCallCount = 0;
+  const slowNet = {
+    fetch: async () => {
+      netCallCount += 1;
+      return { status: 200, headers: {}, body: JSON.stringify({ accessToken: "t-after-logout", expiresInSec: 60 }) };
+    },
+  };
+  const logoutClient = createAutoSessionClient(slowAuth, slowNet, { loginUrl: "https://api.example.com/login" });
+  const pLogin = logoutClient.ensureLoggedIn();
+  logoutClient.logout();
+  resolveSlowSession({ webAppData: "raw", queryId: "q", authDate: 100, expiresAtMs: Date.now() + 60_000, user: { id: "1", username: "u", displayName: "U" } });
+  await assert.rejects(pLogin, /logged out/i);
+  assert.equal(logoutClient.status(), "idle");
+  assert.equal(netCallCount, 0);
+
+  // Concurrent 401s deduplicate login refresh
+  let sessionFetches = 0;
+  let tokenIdx = 0;
+  const fastAuth = {
+    getToken: async () => "jwt",
+    getHostSession: async () => {
+      sessionFetches += 1;
+      tokenIdx += 1;
+      return {
+        webAppData: `raw-${tokenIdx}`,
+        queryId: "q",
+        authDate: Math.floor(Date.now() / 1000),
+        expiresAtMs: Date.now() + 120_000,
+        user: { id: "1", username: "u", displayName: "U" },
+      };
+    },
+    createAutoSession: () => {
+      throw new Error("unused");
+    },
+  };
+  let loginRpcs = 0;
+  const dedupNet = {
+    fetch: async (url: string, init?: { headers?: Record<string, string> }) => {
+      if (url.endsWith("/login")) {
+        loginRpcs += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { status: 200, headers: {}, body: JSON.stringify({ accessToken: `tok-${loginRpcs}`, expiresInSec: 120 }) };
+      }
+      const authHdr = init?.headers?.Authorization ?? "";
+      if (authHdr === "Bearer tok-1") {
+        return { status: 401, headers: {}, body: "unauthorized" };
+      }
+      return { status: 200, headers: {}, body: "ok" };
+    },
+  };
+  const dedupClient = createAutoSessionClient(fastAuth, dedupNet, { loginUrl: "https://api.example.com/login" });
+  const initial = await dedupClient.ensureLoggedIn();
+  assert.equal(initial, "tok-1");
+  const [r1, r2] = await Promise.all([
+    dedupClient.fetch("https://api.example.com/data1"),
+    dedupClient.fetch("https://api.example.com/data2"),
+  ]);
+  assert.equal(r1.status, 200);
+  assert.equal(r2.status, 200);
+  assert.equal(loginRpcs, 2); // 1 initial login + 1 deduplicated 401 refresh
+  assert.equal(sessionFetches, 2);
+});

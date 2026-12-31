@@ -282,7 +282,9 @@ std::vector<uint8_t> aes256_gcm_encrypt(
     const std::array<uint8_t, 32>& key,
     const std::array<uint8_t, 12>& nonce,
     const uint8_t* plaintext,
-    size_t len) {
+    size_t len,
+    const uint8_t* aad,
+    size_t aad_len) {
     EvpCipherCtxPtr ctx(EVP_CIPHER_CTX_new());
     if (!ctx) throw std::runtime_error("EVP_CIPHER_CTX_new failed");
     if (EVP_EncryptInit_ex(ctx.get(), EVP_aes_256_gcm(), nullptr, nullptr, nullptr) != 1 ||
@@ -290,8 +292,14 @@ std::vector<uint8_t> aes256_gcm_encrypt(
         EVP_EncryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) != 1) {
         throw std::runtime_error("AES-256-GCM encrypt init failed");
     }
-    std::vector<uint8_t> out(len + 16);
     int out_len = 0;
+    if (aad && aad_len > 0) {
+        if (EVP_EncryptUpdate(ctx.get(), nullptr, &out_len, aad, static_cast<int>(aad_len)) != 1) {
+            throw std::runtime_error("AES-256-GCM AAD failed");
+        }
+    }
+    std::vector<uint8_t> out(len + 16);
+    out_len = 0;
     if (len > 0) {
         if (EVP_EncryptUpdate(ctx.get(), out.data(), &out_len, plaintext, static_cast<int>(len)) != 1) {
             throw std::runtime_error("AES-256-GCM EncryptUpdate failed");
@@ -313,7 +321,9 @@ std::vector<uint8_t> aes256_gcm_decrypt(
     const std::array<uint8_t, 32>& key,
     const std::array<uint8_t, 12>& nonce,
     const uint8_t* ciphertext_and_tag,
-    size_t len) {
+    size_t len,
+    const uint8_t* aad,
+    size_t aad_len) {
     if (len < 16) {
         throw std::runtime_error("AES-256-GCM ciphertext missing 16-byte tag");
     }
@@ -325,8 +335,14 @@ std::vector<uint8_t> aes256_gcm_decrypt(
         EVP_DecryptInit_ex(ctx.get(), nullptr, nullptr, key.data(), nonce.data()) != 1) {
         throw std::runtime_error("AES-256-GCM decrypt init failed");
     }
-    std::vector<uint8_t> out(ct_len);
     int out_len = 0;
+    if (aad && aad_len > 0) {
+        if (EVP_DecryptUpdate(ctx.get(), nullptr, &out_len, aad, static_cast<int>(aad_len)) != 1) {
+            throw std::runtime_error("AES-256-GCM decrypt AAD failed");
+        }
+    }
+    std::vector<uint8_t> out(ct_len);
+    out_len = 0;
     if (ct_len > 0) {
         if (EVP_DecryptUpdate(ctx.get(), out.data(), &out_len, ciphertext_and_tag, static_cast<int>(ct_len)) != 1) {
             throw std::runtime_error("AES-256-GCM DecryptUpdate failed");

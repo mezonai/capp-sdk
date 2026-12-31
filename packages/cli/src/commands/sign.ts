@@ -10,7 +10,8 @@ export function keygenCommand(outPath?: string): Ed25519KeyPairHex {
   const kp = generateEd25519KeyPair();
   if (outPath) {
     fs.mkdirSync(path.dirname(outPath), { recursive: true });
-    fs.writeFileSync(outPath, JSON.stringify(kp, null, 2) + "\n", "utf8");
+    fs.writeFileSync(outPath, JSON.stringify(kp, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(outPath, 0o600);
   }
   return kp;
 }

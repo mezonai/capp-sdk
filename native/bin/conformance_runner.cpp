@@ -6,6 +6,7 @@
 #include "wire.hpp"
 
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <map>
@@ -109,10 +110,11 @@ int main(int argc, char** argv) {
             auto mza_bytes = read_file_bytes(argv[2]);
             auto auth_kp = generate_keypair();
 
+            const std::string now_sec = std::to_string(static_cast<long long>(std::time(nullptr)));
             const std::string white_web_app_data =
-                "query_id=q-w&user=%7B%22id%22%3A%22user-white%22%2C%22username%22%3A%22alice%22%2C%22display_name%22%3A%22Alice%22%7D&auth_date=1767000000&signature=c2ln&hash=abcd";
+                "query_id=q-w&user=%7B%22id%22%3A%22user-white%22%2C%22username%22%3A%22alice%22%2C%22display_name%22%3A%22Alice%22%7D&auth_date=" + now_sec + "&signature=c2ln&hash=abcd";
             const std::string black_web_app_data =
-                "query_id=q-b&user=%7B%22id%22%3A%22user-black%22%2C%22username%22%3A%22bob%22%2C%22display_name%22%3A%22Bob%22%7D&auth_date=1767000000&signature=c2ln&hash=ef01";
+                "query_id=q-b&user=%7B%22id%22%3A%22user-black%22%2C%22username%22%3A%22bob%22%2C%22display_name%22%3A%22Bob%22%7D&auth_date=" + now_sec + "&signature=c2ln&hash=ef01";
             std::map<std::string, std::string> session_token_to_color;
             uint64_t session_seq = 0;
 

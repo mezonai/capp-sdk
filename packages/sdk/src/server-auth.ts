@@ -62,7 +62,7 @@ export function generateMezonWebAppData(params: {
     encodeURIComponent(v).replace(/%20/g, "+");
 
   const strWebAppData = [
-    `query_id=${queryId}`,
+    `query_id=${encodeGoQuery(queryId)}`,
     `user=${encodeGoQuery(userJson)}`,
     `auth_date=${authDate}`,
     `signature=${encodeGoQuery(signature)}`,

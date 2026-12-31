@@ -623,18 +623,26 @@ void encode_tlv_entry(
         case TlvValue::Kind::InlineUtf8:
             out.insert(out.end(), tlv.value.text.begin(), tlv.value.text.end());
             break;
-        case TlvValue::Kind::TlvStruct:
+        case TlvValue::Kind::TlvStruct: {
+            if (tlv.value.struct_fields.size() > 0xFFFFu) {
+                throw WireError("TLV_STRUCT field count exceeds uint16 limit");
+            }
             write_u16(out, static_cast<uint16_t>(tlv.value.struct_fields.size()));
             for (const auto& f : tlv.value.struct_fields) {
-                encode_tlv_entry(out, f, nullptr, nullptr);
+                encode_tlv_entry(out, f, intern, strings);
             }
             break;
+        }
         case TlvValue::Kind::Unknown:
             out.insert(out.end(), tlv.value.raw_bytes.begin(), tlv.value.raw_bytes.end());
             break;
     }
 
-    patch_u16(out, len_pos, static_cast<uint16_t>(out.size() - start));
+    size_t tlv_len = out.size() - start;
+    if (tlv_len > 0xFFFFu) {
+        throw WireError("TLV entry byte length exceeds uint16 limit");
+    }
+    patch_u16(out, len_pos, static_cast<uint16_t>(tlv_len));
 }
 
 void validate_tlv(const DecodedTlv& tlv) {
@@ -1462,6 +1470,30 @@ void validate_surface2d_commands(const std::vector<Surface2dCommand>& commands) 
                 if (cmd.stroke_width < 0.0f || (cmd.points.size() % 2 != 0)) {
                     throw WireError("Invalid surface2d StrokePath geometry");
                 }
+                {
+                    size_t need_coords = 0;
+                    for (uint8_t v : cmd.verbs) {
+                        switch (v) {
+                            case path_verb::MOVE_TO:
+                            case path_verb::LINE_TO:
+                                need_coords += 2;
+                                break;
+                            case path_verb::QUAD_TO:
+                                need_coords += 4;
+                                break;
+                            case path_verb::CUBIC_TO:
+                                need_coords += 6;
+                                break;
+                            case path_verb::CLOSE:
+                                break;
+                            default:
+                                throw WireError("Unknown surface2d StrokePath verb");
+                        }
+                    }
+                    if (need_coords != cmd.points.size()) {
+                        throw WireError("surface2d StrokePath coordinate count mismatch");
+                    }
+                }
                 break;
             case Surface2dCommand::Kind::DrawText:
                 check_finite_floats({cmd.x, cmd.y, cmd.size_dp}, "DrawText");
@@ -1476,6 +1508,9 @@ void validate_surface2d_commands(const std::vector<Surface2dCommand>& commands) 
                 }
                 break;
         }
+    }
+    if (stack_depth != 0) {
+        throw WireError("Unbalanced surface2d SAVE without RESTORE");
     }
 }
 

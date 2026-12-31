@@ -58,12 +58,14 @@ public:
 
     static EncryptedKvStore open_in_memory_with_dek(
         const std::array<uint8_t, 32>& dek,
-        size_t quota_bytes);
+        size_t quota_bytes,
+        std::string scope_aad = {});
 
     static EncryptedKvStore open_file(
         const std::string& db_path,
         const std::array<uint8_t, 32>& dek,
-        size_t quota_bytes);
+        size_t quota_bytes,
+        std::string scope_aad = {});
 
     size_t usage_bytes() const;
     std::optional<std::string> get(const std::string& key) const;
@@ -75,17 +77,24 @@ private:
     EncryptedKvStore(
         std::array<uint8_t, 32> dek,
         size_t quota,
-        std::optional<std::string> file_path)
-        : quota_bytes(quota), dek_(dek), file_path_(std::move(file_path)) {}
+        std::optional<std::string> file_path,
+        std::string scope_aad)
+        : quota_bytes(quota),
+          dek_(dek),
+          file_path_(std::move(file_path)),
+          scope_aad_(std::move(scope_aad)) {}
 
-    std::vector<uint8_t> encrypt(const std::string& plaintext) const;
-    std::string decrypt(const std::vector<uint8_t>& blob) const;
+    std::string build_aad(const std::string& key) const;
+    std::vector<uint8_t> encrypt(const std::string& key, const std::string& plaintext) const;
+    std::string decrypt(const std::string& key, const std::vector<uint8_t>& blob, bool use_aad) const;
     void load_from_disk_locked();
-    void flush_to_disk_locked() const;
+    void flush_to_disk_locked(const std::map<std::string, std::vector<uint8_t>>& entries) const;
 
     mutable std::mutex mu_;
     std::array<uint8_t, 32> dek_{};
     std::optional<std::string> file_path_;
+    std::string scope_aad_;
+    uint16_t disk_version_ = 2;
     std::map<std::string, std::vector<uint8_t>> entries_;
 };
 

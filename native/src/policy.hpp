@@ -59,7 +59,8 @@ private:
 JsonValue verify_jwt_ed25519(
     std::string_view jwt,
     std::string_view public_key_hex,
-    std::string_view expected_audience);
+    std::string_view expected_audience,
+    std::optional<std::string_view> expected_issuer = std::nullopt);
 
 class ChatGestureGuard {
 public:
@@ -67,6 +68,8 @@ public:
 
     uint64_t mint_token();
     void consume_and_check(uint64_t token);
+    void consume_gesture_token(uint64_t token);
+    void record_post_rate_limit();
 
 private:
     bool enabled_;
@@ -112,9 +115,9 @@ public:
     bool is_remote_video_enabled() const { return sfu_remote_video_enabled_ || sfu_voice_room_enabled_; }
     bool is_voice_room_enabled() const { return sfu_voice_room_enabled_; }
     void check_voice_room() const;
-    void check_voice_room_gesture(uint64_t gesture_token) const;
+    void check_voice_room_gesture(ChatGestureGuard& gesture_guard, uint64_t gesture_token) const;
     bool is_track_authorized(const RemoteVideoTracksSnapshot& snapshot, std::string_view track_id) const;
-    void check_media_picker(const ChatGestureGuard& gesture_guard, uint64_t gesture_token) const;
+    void check_media_picker(ChatGestureGuard& gesture_guard, uint64_t gesture_token) const;
 
 private:
     bool sfu_audio_meter_enabled_;
@@ -146,7 +149,11 @@ public:
     PaymentsPolicyGuard(bool enabled, HostPlatformKind platform)
         : enabled_(enabled), platform_(platform) {}
 
+    void set_platform(HostPlatformKind platform) { platform_ = platform; }
+    HostPlatformKind platform() const { return platform_; }
+
     PaymentAuthResult authorize_purchase(
+        ChatGestureGuard& gesture_guard,
         uint64_t gesture_token,
         std::string_view product_id,
         int64_t amount_minor,

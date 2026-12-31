@@ -50,7 +50,8 @@ public:
         const std::string& user_id,
         const std::string& display_name,
         const std::string& channel_id,
-        const std::vector<std::string>& supported_features);
+        const std::vector<std::string>& supported_features,
+        std::string_view platform_name = "desktop");
 
     void receive_host_message(const uint8_t* bytes, size_t len);
     void receive_host_message(const std::vector<uint8_t>& bytes) {
@@ -62,8 +63,10 @@ public:
     std::vector<std::vector<uint8_t>> drain_surface_frames();
     std::vector<std::pair<std::string, std::string>> logs() const;
 
+    void sync_clock(uint64_t elapsed_ms);
     int32_t tick_timers(uint64_t elapsed_ms);
     int64_t next_timer_delay_ms() const;
+    bool last_tick_had_exception() const { return last_tick_had_exception_; }
 
     // Internal callbacks used by C hooks
     bool on_interrupt();
@@ -96,6 +99,7 @@ private:
     std::vector<std::vector<uint8_t>> surface_frames_;
     std::vector<std::pair<std::string, std::string>> logs_;
     uint64_t clock_ms_ = 0;
+    bool last_tick_had_exception_ = false;
     std::map<uint32_t, ScheduledTimer> timers_;
     std::unique_ptr<TimerFireHook> timer_hook_;
 

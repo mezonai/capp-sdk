@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstring>
 
 namespace mezon::capp {
 
@@ -51,7 +52,7 @@ std::optional<DimSpec> resolve_size_dim(const HostNode& node, uint16_t pid) {
     }
 }
 
-enum class FlexDir { Column, Row, RowReverse };
+enum class FlexDir { Column, Row, RowReverse, Stack };
 enum class FlexAlign { Stretch, FlexStart, Center, FlexEnd };
 enum class FlexJustify { FlexStart, Center, FlexEnd, SpaceBetween };
 
@@ -82,8 +83,11 @@ NodeStyle build_style(const HostNode& node, LayoutDir dir, float viewport_width)
         case node_kind::ROOT:
         case node_kind::COLUMN:
         case node_kind::SCROLL_LIST:
-        case node_kind::STACK:
             st.flex_dir = FlexDir::Column;
+            st.is_container = true;
+            break;
+        case node_kind::STACK:
+            st.flex_dir = FlexDir::Stack;
             st.is_container = true;
             break;
         case node_kind::ROW:
@@ -252,7 +256,18 @@ private:
     float vh_;
     LayoutDir dir_;
     std::unordered_map<uint32_t, NodeStyle> styles_;
+    std::unordered_map<uint64_t, MeasuredSize> measure_cache_;
     std::unordered_map<uint32_t, LayoutRect> out_;
+
+    static uint64_t pack_measure_key(uint32_t id, float w, float h, bool dw, bool dh) {
+        uint64_t h1 = static_cast<uint64_t>(id);
+        uint32_t wu = 0, hu = 0;
+        std::memcpy(&wu, &w, 4);
+        std::memcpy(&hu, &h, 4);
+        uint64_t mix = (h1 * 0x9E3779B97F4A7C15ULL) ^ (static_cast<uint64_t>(wu) << 32) ^ hu ^
+                       (dw ? 1ULL : 0ULL) ^ (dh ? 2ULL : 0ULL);
+        return mix;
+    }
 
     const NodeStyle& get_style(uint32_t id) {
         auto it = styles_.find(id);
@@ -265,10 +280,10 @@ private:
     MeasuredSize measure(
         uint32_t id, float avail_w, float avail_h,
         bool definite_w, bool definite_h) {
-        const HostNode* node = tree_.get_node(id);
-        if (!node) throw LayoutError("Missing host node during measure");
         const NodeStyle& st = get_style(id);
         if (st.display_none) return {0.0f, 0.0f};
+        const HostNode* node = tree_.get_node(id);
+        if (!node) throw LayoutError("Missing host node during measure");
 
         std::optional<float> expl_w = definite_w ? st.width.resolve(avail_w) :
             (st.width.kind == DimSpec::Kind::Length ? std::optional<float>(st.width.value) : std::nullopt);
@@ -283,8 +298,38 @@ private:
             return {w, h};
         }
 
+        uint64_t cache_key = pack_measure_key(id, avail_w, avail_h, definite_w, definite_h);
+        if (auto cit = measure_cache_.find(cache_key); cit != measure_cache_.end()) {
+            return cit->second;
+        }
+
         float inner_avail_w = std::max(0.0f, expl_w.value_or(avail_w) - st.pad_left - st.pad_right);
         float inner_avail_h = std::max(0.0f, expl_h.value_or(avail_h) - st.pad_top - st.pad_bottom);
+
+        if (st.flex_dir == FlexDir::Stack) {
+            float max_w = 0.0f;
+            float max_h = 0.0f;
+            for (uint32_t cid : node->children) {
+                const NodeStyle& cst = get_style(cid);
+                if (cst.display_none) continue;
+                MeasuredSize cs = measure(
+                    cid,
+                    inner_avail_w,
+                    inner_avail_h,
+                    expl_w.has_value() || definite_w,
+                    expl_h.has_value() || definite_h);
+                max_w = std::max(max_w, cs.width);
+                max_h = std::max(max_h, cs.height);
+            }
+            float total_w = clamp_dim(expl_w.value_or(max_w + st.pad_left + st.pad_right),
+                                      st.min_width, st.max_width, avail_w);
+            float total_h = clamp_dim(expl_h.value_or(max_h + st.pad_top + st.pad_bottom),
+                                      st.min_height, st.max_height, avail_h);
+            MeasuredSize res{total_w, total_h};
+            measure_cache_.emplace(cache_key, res);
+            return res;
+        }
+
         bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
 
         float sum_main = 0.0f;
@@ -321,7 +366,9 @@ private:
         float total_h = expl_h.value_or((is_row ? max_cross : sum_main) + st.pad_top + st.pad_bottom);
         total_w = clamp_dim(total_w, st.min_width, st.max_width, avail_w);
         total_h = clamp_dim(total_h, st.min_height, st.max_height, avail_h);
-        return {total_w, total_h};
+        MeasuredSize res{total_w, total_h};
+        measure_cache_.emplace(cache_key, res);
+        return res;
     }
 
     void zero_subtree(uint32_t id) {
@@ -347,6 +394,32 @@ private:
         float inner_y = abs_y + st.pad_top;
         float inner_w = std::max(0.0f, width - st.pad_left - st.pad_right);
         float inner_h = std::max(0.0f, height - st.pad_top - st.pad_bottom);
+
+        if (st.flex_dir == FlexDir::Stack) {
+            for (uint32_t cid : node->children) {
+                const NodeStyle& cst = get_style(cid);
+                if (cst.display_none) {
+                    zero_subtree(cid);
+                    continue;
+                }
+                MeasuredSize ms = measure(cid, inner_w, inner_h, true, true);
+                float cw = clamp_dim(cst.width.resolve(inner_w).value_or(ms.width),
+                                     cst.min_width, cst.max_width, inner_w);
+                float ch = clamp_dim(cst.height.resolve(inner_h).value_or(ms.height),
+                                     cst.min_height, cst.max_height, inner_h);
+                float cx = inner_x;
+                float cy = inner_y;
+                if (st.align_items == FlexAlign::Center) {
+                    cx += std::max(0.0f, (inner_w - cw) * 0.5f);
+                    cy += std::max(0.0f, (inner_h - ch) * 0.5f);
+                } else if (st.align_items == FlexAlign::FlexEnd) {
+                    cx += std::max(0.0f, inner_w - cw);
+                    cy += std::max(0.0f, inner_h - ch);
+                }
+                layout_node(cid, cx, cy, cw, ch);
+            }
+            return;
+        }
 
         bool is_row = (st.flex_dir == FlexDir::Row || st.flex_dir == FlexDir::RowReverse);
         bool reverse = (st.flex_dir == FlexDir::RowReverse);
@@ -574,6 +647,15 @@ std::vector<ElementDescriptor> CappViewModel::descriptors() const {
                     case token_id::TYPE_SUBTITLE: variant = "subtitle"; break;
                     case token_id::TYPE_CAPTION: variant = "caption"; break;
                     case token_id::TYPE_MONO: variant = "mono"; break;
+                    case token_id::TEXT_PRIMARY:
+                        variant = (node->kind == node_kind::BUTTON) ? "primary" : "body";
+                        break;
+                    case token_id::TEXT_SECONDARY:
+                        variant = (node->kind == node_kind::BUTTON) ? "secondary" : "body";
+                        break;
+                    case token_id::TEXT_DANGER:
+                        variant = (node->kind == node_kind::BUTTON) ? "danger" : "body";
+                        break;
                     default: variant = "body"; break;
                 }
             }

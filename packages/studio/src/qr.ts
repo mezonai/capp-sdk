@@ -498,13 +498,22 @@ export function encodeQrMatrix(text: string): QrMatrix {
   return { version, size, mask: bestMask, modules };
 }
 
+function sanitizeSvgColor(raw: string | undefined, fallback: string): string {
+  if (!raw) return fallback;
+  const trimmed = raw.trim();
+  if (/^#[0-9a-fA-F]{3,8}$/.test(trimmed) || /^[a-zA-Z]{1,32}$/.test(trimmed)) {
+    return trimmed;
+  }
+  throw new Error(`Invalid SVG color value: ${raw}`);
+}
+
 export function renderQrSvg(text: string, opts: QrSvgOptions = {}): string {
   const matrix = encodeQrMatrix(text);
   const margin = Math.max(0, Math.floor(opts.margin ?? 4));
   const totalUnits = matrix.size + margin * 2;
   const pxSize = Math.max(64, Math.floor(opts.size ?? 280));
-  const fg = opts.fg ?? "#111827";
-  const bg = opts.bg ?? "#ffffff";
+  const fg = sanitizeSvgColor(opts.fg, "#111827");
+  const bg = sanitizeSvgColor(opts.bg, "#ffffff");
 
   const pathParts: string[] = [];
   for (let r = 0; r < matrix.size; r++) {

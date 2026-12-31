@@ -3,7 +3,7 @@ import { createStudioServer } from "./studio-server.js";
 
 function parseArgs(): { port: number; host: string; publicUrl?: string; dataDir?: string } {
   let port = Number(process.env.PORT ?? 4330);
-  let host = process.env.HOST ?? "0.0.0.0";
+  let host = process.env.HOST ?? "127.0.0.1";
   let publicUrl = process.env.PUBLIC_URL;
   let dataDir = process.env.STUDIO_DATA_DIR;
 

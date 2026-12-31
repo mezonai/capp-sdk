@@ -70,7 +70,14 @@ function encodeBase64(bytes: Uint8Array): string {
 }
 
 function decodeBase64(b64: string): Uint8Array {
+  if (typeof b64 !== "string") {
+    throw new Error("Invalid base64 input");
+  }
   const clean = b64.replace(/=+$/, "");
+  const padLen = b64.length - clean.length;
+  if (padLen > 2 || clean.length % 4 === 1) {
+    throw new Error("Invalid base64 input length");
+  }
   const out = new Uint8Array(Math.floor((clean.length * 3) / 4));
   let j = 0;
   for (let i = 0; i < clean.length; i += 4) {
@@ -78,6 +85,9 @@ function decodeBase64(b64: string): Uint8Array {
     const c1 = B64_ALPHA.indexOf(clean[i + 1]!);
     const c2 = i + 2 < clean.length ? B64_ALPHA.indexOf(clean[i + 2]!) : 0;
     const c3 = i + 3 < clean.length ? B64_ALPHA.indexOf(clean[i + 3]!) : 0;
+    if (c0 < 0 || c1 < 0 || c2 < 0 || c3 < 0) {
+      throw new Error("Invalid base64 character");
+    }
     const trip = (c0 << 18) | (c1 << 12) | (c2 << 6) | c3;
     out[j++] = (trip >> 16) & 0xff;
     if (i + 2 < clean.length) out[j++] = (trip >> 8) & 0xff;
@@ -89,6 +99,7 @@ function decodeBase64(b64: string): Uint8Array {
 function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>): Capabilities {
   let cachedHostSession: HostSessionAssertion | null = null;
   let inFlightHostSession: Promise<HostSessionAssertion> | null = null;
+  let hostSessionSeq = 0;
 
   const net: Capabilities["net"] = {
     fetch: (url: string, init?: NetRequestInit) =>
@@ -103,16 +114,25 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
       if (!forceRefresh && cachedHostSession && nowMs < cachedHostSession.expiresAtMs - 15_000) {
         return cachedHostSession;
       }
-      if (!forceRefresh && inFlightHostSession) {
-        return inFlightHostSession;
-      }
-      if (forceRefresh && inFlightHostSession) {
+      if (inFlightHostSession) {
+        const seqBefore = hostSessionSeq;
+        if (!forceRefresh) {
+          return inFlightHostSession;
+        }
         await inFlightHostSession.catch(() => undefined);
+        if (
+          hostSessionSeq !== seqBefore &&
+          cachedHostSession &&
+          Date.now() < cachedHostSession.expiresAtMs - 15_000
+        ) {
+          return cachedHostSession;
+        }
       }
       const pending = runtime
         .callCapability<HostSessionAssertion>(CapId.AUTH, 2, { forceRefresh })
         .then((res) => {
           cachedHostSession = res;
+          hostSessionSeq += 1;
           return res;
         })
         .finally(() => {
@@ -137,7 +157,7 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
     auth,
     net,
     chat: {
-      canPostCard: () => true,
+      canPostCard: () => features.has("chat_card_post"),
       postCard: (card, options) =>
         runtime.callCapability<void>(CapId.CHAT, 2, { card }, options.gestureToken),
       replyInteraction: (payload, options) =>

@@ -12,7 +12,7 @@ namespace mezon::capp {
 
 class JsonValue {
 public:
-    enum class Kind { Null, Bool, Int, Double, String, Array, Object };
+    enum class Kind { Null, Bool, Int, UInt, Double, String, Array, Object };
 
     using ArrayType = std::vector<JsonValue>;
     using ObjectEntry = std::pair<std::string, JsonValue>;
@@ -23,8 +23,8 @@ public:
     explicit JsonValue(bool b) : kind_(Kind::Bool), bool_val_(b) {}
     explicit JsonValue(int i) : kind_(Kind::Int), int_val_(i) {}
     explicit JsonValue(int64_t i) : kind_(Kind::Int), int_val_(i) {}
-    explicit JsonValue(uint32_t i) : kind_(Kind::Int), int_val_(static_cast<int64_t>(i)) {}
-    explicit JsonValue(uint64_t i) : kind_(Kind::Int), int_val_(static_cast<int64_t>(i)) {}
+    explicit JsonValue(uint32_t i) : kind_(Kind::UInt), uint_val_(static_cast<uint64_t>(i)) {}
+    explicit JsonValue(uint64_t i) : kind_(Kind::UInt), uint_val_(i) {}
     explicit JsonValue(double d) : kind_(Kind::Double), double_val_(d) {}
     explicit JsonValue(const char* s) : kind_(Kind::String), str_val_(s ? s : "") {}
     explicit JsonValue(std::string s) : kind_(Kind::String), str_val_(std::move(s)) {}
@@ -38,8 +38,8 @@ public:
     Kind kind() const { return kind_; }
     bool is_null() const { return kind_ == Kind::Null; }
     bool is_bool() const { return kind_ == Kind::Bool; }
-    bool is_int() const { return kind_ == Kind::Int; }
-    bool is_number() const { return kind_ == Kind::Int || kind_ == Kind::Double; }
+    bool is_int() const { return kind_ == Kind::Int || kind_ == Kind::UInt; }
+    bool is_number() const { return kind_ == Kind::Int || kind_ == Kind::UInt || kind_ == Kind::Double; }
     bool is_string() const { return kind_ == Kind::String; }
     bool is_array() const { return kind_ == Kind::Array; }
     bool is_object() const { return kind_ == Kind::Object; }
@@ -49,10 +49,12 @@ public:
     }
     int64_t as_i64(int64_t fallback = 0) const {
         if (kind_ == Kind::Int) return int_val_;
+        if (kind_ == Kind::UInt) return uint_val_ <= static_cast<uint64_t>(INT64_MAX) ? static_cast<int64_t>(uint_val_) : fallback;
         if (kind_ == Kind::Double) return static_cast<int64_t>(double_val_);
         return fallback;
     }
     uint64_t as_u64(uint64_t fallback = 0) const {
+        if (kind_ == Kind::UInt) return uint_val_;
         if (kind_ == Kind::Int && int_val_ >= 0) return static_cast<uint64_t>(int_val_);
         if (kind_ == Kind::Double && double_val_ >= 0.0) return static_cast<uint64_t>(double_val_);
         return fallback;
@@ -60,6 +62,7 @@ public:
     double as_double(double fallback = 0.0) const {
         if (kind_ == Kind::Double) return double_val_;
         if (kind_ == Kind::Int) return static_cast<double>(int_val_);
+        if (kind_ == Kind::UInt) return static_cast<double>(uint_val_);
         return fallback;
     }
     const std::string& as_string() const {
@@ -114,6 +117,7 @@ private:
     Kind kind_ = Kind::Null;
     bool bool_val_ = false;
     int64_t int_val_ = 0;
+    uint64_t uint_val_ = 0;
     double double_val_ = 0.0;
     std::string str_val_;
     ArrayType arr_val_;

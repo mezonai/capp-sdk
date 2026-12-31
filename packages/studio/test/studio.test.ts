@@ -133,6 +133,7 @@ test("Studio server builds & signs templates cleanly without mutating workspace 
   const studio = createStudioServer({
     dataDir: path.join(tmpDir, "studio-data"),
     examplesDir,
+    allowPrivateApiUrl: true,
   });
 
   try {
@@ -295,6 +296,7 @@ test("Studio Web UI renders in headless Chrome, builds & signs .mza, and renders
   const studio = createStudioServer({
     dataDir: path.join(tmpDir, "studio-data"),
     examplesDir,
+    allowPrivateApiUrl: true,
   });
 
   // Serve a tiny test driver wrapper around Chrome OR drive Studio UI via a lightweight injected script:

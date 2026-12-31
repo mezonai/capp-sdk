@@ -27,8 +27,42 @@ bool is_blocked_ipv4_bytes(const uint8_t o[4]) {
            o[0] >= 224;
 }
 
+bool is_dotted_quad_ipv4(std::string_view h) {
+    int dots = 0;
+    int seg_digits = 0;
+    for (unsigned char c : h) {
+        if (c == '.') {
+            if (seg_digits == 0) return false;
+            ++dots;
+            seg_digits = 0;
+        } else if (c >= '0' && c <= '9') {
+            ++seg_digits;
+            if (seg_digits > 3) return false;
+        } else {
+            return false;
+        }
+    }
+    return dots == 3 && seg_digits > 0;
+}
+
 bool parse_ip_check_literal(std::string_view host, bool* out_is_ip) {
     std::string h(host);
+    // Reject ambiguous IPv4 integer/hex/octal/short-form literals if numeric/hex-looking.
+    if (!h.empty() && std::isdigit(static_cast<unsigned char>(h.front())) && h.find(':') == std::string::npos) {
+        if (!is_dotted_quad_ipv4(h)) {
+            bool all_num_or_dot_or_hex = true;
+            for (unsigned char c : h) {
+                if (!(std::isxdigit(c) || c == '.' || c == 'x' || c == 'X')) {
+                    all_num_or_dot_or_hex = false;
+                    break;
+                }
+            }
+            if (all_num_or_dot_or_hex) {
+                if (out_is_ip) *out_is_ip = true;
+                return true;
+            }
+        }
+    }
     struct in_addr v4{};
     if (inet_pton(AF_INET, h.c_str(), &v4) == 1) {
         if (out_is_ip) *out_is_ip = true;
@@ -51,6 +85,14 @@ bool parse_ip_check_literal(std::string_view host, bool* out_is_ip) {
         }
         if (is_loopback && b[15] == 1) return true;  // ::1
         if (b[0] == 0xFF) return true;               // ff00::/8 multicast
+
+        // ::/96 deprecated IPv4-compatible
+        bool zero_96 = true;
+        for (int i = 0; i < 12; ++i) {
+            if (b[i] != 0) { zero_96 = false; break; }
+        }
+        if (zero_96) return is_blocked_ipv4_bytes(b + 12);
+
         // ::ffff:0:0/96 IPv4-mapped
         bool v4_mapped = true;
         for (int i = 0; i < 10; ++i) {
@@ -59,9 +101,41 @@ bool parse_ip_check_literal(std::string_view host, bool* out_is_ip) {
         if (v4_mapped && b[10] == 0xFF && b[11] == 0xFF) {
             return is_blocked_ipv4_bytes(b + 12);
         }
+        // ::ffff:0:0:0/96 IPv4-translated (SIIT)
+        bool v4_translated = true;
+        for (int i = 0; i < 8; ++i) {
+            if (b[i] != 0) { v4_translated = false; break; }
+        }
+        if (v4_translated && b[8] == 0xFF && b[9] == 0xFF && b[10] == 0 && b[11] == 0) {
+            return is_blocked_ipv4_bytes(b + 12);
+        }
+        // 64:ff9b::/96 NAT64 well-known
+        if (b[0] == 0x00 && b[1] == 0x64 && b[2] == 0xFF && b[3] == 0x9B) {
+            bool nat64_wk = true;
+            for (int i = 4; i < 12; ++i) {
+                if (b[i] != 0) { nat64_wk = false; break; }
+            }
+            if (nat64_wk) return is_blocked_ipv4_bytes(b + 12);
+            // 64:ff9b:1::/48 NAT64 local-use
+            if (b[4] == 0x00 && b[5] == 0x01) return true;
+        }
         uint16_t seg0 = (static_cast<uint16_t>(b[0]) << 8) | b[1];
+        if (seg0 == 0x2002) {  // 2002::/16 6to4 embeds IPv4 in bytes 2..5
+            return is_blocked_ipv4_bytes(b + 2);
+        }
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x00 && b[3] == 0x00) {
+            // 2001::/32 Teredo embeds inverted IPv4 in bytes 12..15
+            uint8_t teredo_v4[4] = {
+                static_cast<uint8_t>(b[12] ^ 0xFF),
+                static_cast<uint8_t>(b[13] ^ 0xFF),
+                static_cast<uint8_t>(b[14] ^ 0xFF),
+                static_cast<uint8_t>(b[15] ^ 0xFF),
+            };
+            if (is_blocked_ipv4_bytes(teredo_v4)) return true;
+        }
         if ((seg0 & 0xFE00) == 0xFC00) return true;  // fc00::/7 ULA
         if ((seg0 & 0xFFC0) == 0xFE80) return true;  // fe80::/10 link-local
+        if ((seg0 & 0xFFC0) == 0xFEC0) return true;  // fec0::/10 deprecated site-local
         return false;
     }
     if (out_is_ip) *out_is_ip = false;
@@ -268,13 +342,27 @@ std::string AuthTokenBroker::mint_jwt(std::string_view audience) const {
 JsonValue verify_jwt_ed25519(
     std::string_view jwt,
     std::string_view public_key_hex,
-    std::string_view expected_audience) {
+    std::string_view expected_audience,
+    std::optional<std::string_view> expected_issuer) {
     size_t d1 = jwt.find('.');
     if (d1 == std::string_view::npos) throw PolicyError(PolicyError::Kind::Denied, "Malformed JWT");
     size_t d2 = jwt.find('.', d1 + 1);
     if (d2 == std::string_view::npos || jwt.find('.', d2 + 1) != std::string_view::npos) {
         throw PolicyError(PolicyError::Kind::Denied, "Malformed JWT");
     }
+    std::vector<uint8_t> header_bytes;
+    try {
+        header_bytes = base64url_decode_nopad(jwt.substr(0, d1));
+    } catch (const std::exception& e) {
+        throw PolicyError(PolicyError::Kind::Denied, e.what());
+    }
+    JsonValue header = parse_json(std::string_view(
+        reinterpret_cast<const char*>(header_bytes.data()), header_bytes.size()));
+    const auto* alg = header.get("alg");
+    if (!alg || !alg->is_string() || alg->as_string() != "EdDSA") {
+        throw PolicyError(PolicyError::Kind::Denied, "JWT alg must be EdDSA");
+    }
+
     std::string_view signing_input = jwt.substr(0, d2);
     std::vector<uint8_t> sig;
     try {
@@ -298,9 +386,31 @@ JsonValue verify_jwt_ed25519(
     }
     JsonValue claims = parse_json(std::string_view(
         reinterpret_cast<const char*>(payload_bytes.data()), payload_bytes.size()));
+    if (!claims.is_object()) {
+        throw PolicyError(PolicyError::Kind::Denied, "JWT claims must be object");
+    }
     const auto* aud = claims.get("aud");
     if (!aud || !aud->is_string() || aud->as_string() != expected_audience) {
         throw PolicyError(PolicyError::Kind::Denied, "JWT audience mismatch");
+    }
+    int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+    const auto* exp = claims.get("exp");
+    if (!exp || !exp->is_number()) {
+        throw PolicyError(PolicyError::Kind::Denied, "JWT missing numeric exp");
+    }
+    if (now_sec > exp->as_i64(0)) {
+        throw PolicyError(PolicyError::Kind::Denied, "JWT expired");
+    }
+    if (const auto* nbf = claims.get("nbf")) {
+        if (!nbf->is_number() || now_sec < nbf->as_i64(0)) {
+            throw PolicyError(PolicyError::Kind::Denied, "JWT not yet valid");
+        }
+    }
+    if (expected_issuer.has_value()) {
+        const auto* iss = claims.get("iss");
+        if (!iss || !iss->is_string() || iss->as_string() != *expected_issuer) {
+            throw PolicyError(PolicyError::Kind::Denied, "JWT issuer mismatch");
+        }
     }
     return claims;
 }
@@ -311,15 +421,20 @@ uint64_t ChatGestureGuard::mint_token() {
     uint64_t tok = 0;
     for (int i = 0; i < 8; ++i) tok |= static_cast<uint64_t>(buf[i]) << (i * 8);
     if (tok == 0) tok = 1;
+    auto now = std::chrono::steady_clock::now();
     std::lock_guard<std::mutex> lock(mu_);
-    tokens_.emplace(tok, std::chrono::steady_clock::now());
+    for (auto it = tokens_.begin(); it != tokens_.end();) {
+        if (now - it->second > std::chrono::seconds(5)) {
+            it = tokens_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    tokens_.emplace(tok, now);
     return tok;
 }
 
-void ChatGestureGuard::consume_and_check(uint64_t token) {
-    if (!enabled_) {
-        throw PolicyError(PolicyError::Kind::Denied, "chat_card_post disabled in manifest");
-    }
+void ChatGestureGuard::consume_gesture_token(uint64_t token) {
     if (token == 0) {
         throw PolicyError(PolicyError::Kind::GestureRequired, "Missing user_gesture_token");
     }
@@ -331,9 +446,21 @@ void ChatGestureGuard::consume_and_check(uint64_t token) {
     }
     auto issued = it->second;
     tokens_.erase(it);
+    for (auto sit = tokens_.begin(); sit != tokens_.end();) {
+        if (now - sit->second > std::chrono::seconds(5)) {
+            sit = tokens_.erase(sit);
+        } else {
+            ++sit;
+        }
+    }
     if (now - issued > std::chrono::seconds(5)) {
         throw PolicyError(PolicyError::Kind::GestureRequired, "Expired user_gesture_token");
     }
+}
+
+void ChatGestureGuard::record_post_rate_limit() {
+    auto now = std::chrono::steady_clock::now();
+    std::lock_guard<std::mutex> lock(mu_);
     while (!recent_posts_.empty() && now - recent_posts_.front() > std::chrono::seconds(10)) {
         recent_posts_.pop_front();
     }
@@ -341,6 +468,14 @@ void ChatGestureGuard::consume_and_check(uint64_t token) {
         throw PolicyError(PolicyError::Kind::RateLimited, "Chat post rate limit exceeded");
     }
     recent_posts_.push_back(now);
+}
+
+void ChatGestureGuard::consume_and_check(uint64_t token) {
+    if (!enabled_) {
+        throw PolicyError(PolicyError::Kind::Denied, "chat_card_post disabled in manifest");
+    }
+    consume_gesture_token(token);
+    record_post_rate_limit();
 }
 
 RemoteVideoTracksSnapshot remote_video_snapshot_from_json(const JsonValue& v) {
@@ -420,11 +555,9 @@ void MediaPolicyGuard::check_voice_room() const {
     }
 }
 
-void MediaPolicyGuard::check_voice_room_gesture(uint64_t gesture_token) const {
-    if (gesture_token == 0) {
-        throw PolicyError(PolicyError::Kind::GestureRequired,
-                          "Private voice room control requires a user gesture token");
-    }
+void MediaPolicyGuard::check_voice_room_gesture(
+    ChatGestureGuard& gesture_guard, uint64_t gesture_token) const {
+    gesture_guard.consume_gesture_token(gesture_token);
 }
 
 bool MediaPolicyGuard::is_track_authorized(
@@ -441,14 +574,12 @@ bool MediaPolicyGuard::is_track_authorized(
 }
 
 void MediaPolicyGuard::check_media_picker(
-    const ChatGestureGuard&, uint64_t gesture_token) const {
-    if (gesture_token == 0) {
-        throw PolicyError(PolicyError::Kind::GestureRequired,
-                          "Media picker requires a user gesture token");
-    }
+    ChatGestureGuard& gesture_guard, uint64_t gesture_token) const {
+    gesture_guard.consume_gesture_token(gesture_token);
 }
 
 PaymentAuthResult PaymentsPolicyGuard::authorize_purchase(
+    ChatGestureGuard& gesture_guard,
     uint64_t gesture_token,
     std::string_view product_id,
     int64_t amount_minor,
@@ -459,10 +590,7 @@ PaymentAuthResult PaymentsPolicyGuard::authorize_purchase(
     if (!enabled_) {
         throw PolicyError(PolicyError::Kind::Denied, "payments disabled in manifest");
     }
-    if (gesture_token == 0) {
-        throw PolicyError(PolicyError::Kind::GestureRequired,
-                          "Payment request requires a user_gesture_token");
-    }
+    gesture_guard.consume_gesture_token(gesture_token);
     if (product_id.empty() || amount_minor <= 0 || idempotency_key.empty()) {
         throw PolicyError(PolicyError::Kind::Denied, "Invalid purchase parameters");
     }

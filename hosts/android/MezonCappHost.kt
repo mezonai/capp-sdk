@@ -308,6 +308,7 @@ class HostNodeState(
 ) {
     var text by mutableStateOf("")
     var label by mutableStateOf("")
+    var iconName by mutableStateOf("")
     var placeholder by mutableStateOf("")
     var checked by mutableStateOf(false)
     var disabled by mutableStateOf(false)
@@ -334,11 +335,19 @@ class HostNodeState(
     val textFieldState = TextFieldState()
     var inputRevision by mutableIntStateOf(0)
     var imeComposing by mutableStateOf(false)
+    var lastObservedUserText: String = ""
+    var isApplyingHostText: Boolean = false
 
     fun applyHostOwnedText(nextText: String, expectedRevision: Int) {
         if (imeComposing || inputRevision != expectedRevision) return
         if (textFieldState.text.toString() != nextText) {
-            textFieldState.setTextAndPlaceCursorAtEnd(nextText)
+            isApplyingHostText = true
+            try {
+                lastObservedUserText = nextText
+                textFieldState.setTextAndPlaceCursorAtEnd(nextText)
+            } finally {
+                isApplyingHostText = false
+            }
         }
     }
 }
@@ -448,7 +457,8 @@ private fun RenderNode(
             Box(modifier = mod.size(64.dp).background(Color.LightGray.copy(alpha = 0.25f)))
         }
         NodeKind.ICON -> {
-            Text(text = "[${node.label}]", modifier = mod)
+            val iconDisplay = node.iconName.ifEmpty { node.label }
+            Text(text = "[$iconDisplay]", modifier = mod)
         }
         NodeKind.BUTTON -> {
             Button(
@@ -460,11 +470,18 @@ private fun RenderNode(
             }
         }
         NodeKind.INPUT -> {
-            LaunchedEffect(node.textFieldState.text) {
+            LaunchedEffect(node.textFieldState.text, node.textFieldState.composition) {
                 val txt = node.textFieldState.text.toString()
-                if (!node.imeComposing) {
+                val composing = node.textFieldState.composition != null
+                node.imeComposing = composing
+                if (node.isApplyingHostText) return@LaunchedEffect
+                if (txt == node.lastObservedUserText && !composing) return@LaunchedEffect
+                node.lastObservedUserText = txt
+                if (!composing) {
                     node.inputRevision += 1
                     MezonCappNativeBridge.hostCommitInput(hostHandle, node.id, txt, false)
+                } else {
+                    MezonCappNativeBridge.hostCommitInput(hostHandle, node.id, txt, true)
                 }
             }
             BasicTextField(

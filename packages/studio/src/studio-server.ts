@@ -7,9 +7,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   generateEd25519KeyPair,
+  keyIdFromPublicKeyHex,
   openMza,
+  signEd25519,
   signMza,
   validateManifest,
+  verifyEd25519,
   type CappManifest,
   type Ed25519KeyPairHex,
 } from "@mezon/capp-bundle";
@@ -57,6 +60,7 @@ export interface StudioServerOptions {
   examplesDir?: string;
   publicUrl?: string;
   mezonFetcher?: typeof fetch;
+  allowPrivateApiUrl?: boolean;
 }
 
 export interface StudioServerHandle {
@@ -128,6 +132,15 @@ function validateKeyPair(raw: unknown): Ed25519KeyPairHex {
     !/^[0-9a-f]{64}$/i.test(kp.privateKeyHex)
   ) {
     throw new Error("Invalid Ed25519KeyPairHex format (expected hex keyIdHex, publicKeyHex, privateKeyHex)");
+  }
+  const expectedKeyId = Buffer.from(keyIdFromPublicKeyHex(kp.publicKeyHex)).toString("hex");
+  if (kp.keyIdHex.toLowerCase() !== expectedKeyId) {
+    throw new Error("Ed25519 keyIdHex does not match publicKeyHex");
+  }
+  const probe = new TextEncoder().encode("mezon-studio-keypair-verify");
+  const sig = signEd25519(probe, kp.privateKeyHex);
+  if (!verifyEd25519(probe, sig, kp.publicKeyHex)) {
+    throw new Error("Ed25519 privateKeyHex does not correspond to publicKeyHex");
   }
   return {
     keyIdHex: kp.keyIdHex.toLowerCase(),
@@ -218,7 +231,8 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
     devKey = validateKeyPair(JSON.parse(fs.readFileSync(devKeyPath, "utf8")));
   } else {
     devKey = generateEd25519KeyPair();
-    fs.writeFileSync(devKeyPath, JSON.stringify(devKey, null, 2) + "\n", "utf8");
+    fs.writeFileSync(devKeyPath, JSON.stringify(devKey, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+    fs.chmodSync(devKeyPath, 0o600);
   }
 
   let registryKey: Ed25519KeyPairHex | null = null;
@@ -229,7 +243,8 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
   const ensureRegistryKey = (): Ed25519KeyPairHex => {
     if (!registryKey) {
       registryKey = generateEd25519KeyPair();
-      fs.writeFileSync(regKeyPath, JSON.stringify(registryKey, null, 2) + "\n", "utf8");
+      fs.writeFileSync(regKeyPath, JSON.stringify(registryKey, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+      fs.chmodSync(regKeyPath, 0o600);
     }
     return registryKey;
   };
@@ -343,9 +358,53 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
     return { candidateBaseUrls: deduped, defaultBaseUrl };
   };
 
+  const isLoopbackAddr = (addr?: string): boolean =>
+    addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
+
+  const isSameOrLoopbackOrigin = (originHeader: string, reqHost?: string): boolean => {
+    try {
+      const parsed = new URL(originHeader);
+      if (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]") {
+        return true;
+      }
+      if (reqHost && parsed.host === reqHost) return true;
+      return false;
+    } catch {
+      return false;
+    }
+  };
+
   const server = http.createServer(async (req, res) => {
-    const u = new URL(req.url ?? "/", `http://${req.headers.host || "127.0.0.1"}`);
+    let u: URL;
+    try {
+      const safeHost = req.headers.host || "127.0.0.1";
+      u = new URL(req.url ?? "/", `http://${safeHost}`);
+    } catch {
+      sendJson(res, 400, { error: "Malformed request URL or Host header" });
+      return;
+    }
     const pathname = u.pathname;
+    const isAdminApi =
+      pathname.startsWith("/api/") &&
+      (req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" || pathname === "/api/keys/export");
+    if (isAdminApi) {
+      if (!isLoopbackAddr(req.socket.remoteAddress)) {
+        sendJson(res, 403, { error: "Studio admin APIs are restricted to loopback clients" });
+        return;
+      }
+      const originHdr = req.headers.origin;
+      if (typeof originHdr === "string" && !isSameOrLoopbackOrigin(originHdr, req.headers.host)) {
+        sendJson(res, 403, { error: "Forbidden cross-origin admin request" });
+        return;
+      }
+      if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {
+        const ct = (req.headers["content-type"] ?? "").toLowerCase();
+        if (!ct.startsWith("application/json")) {
+          sendJson(res, 415, { error: "Expected Content-Type: application/json" });
+          return;
+        }
+      }
+    }
 
     if (req.method === "OPTIONS" && pathname.startsWith("/bundles/")) {
       res.writeHead(204, {
@@ -459,10 +518,12 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
         const kp = generateEd25519KeyPair();
         if (kind === "registry") {
           registryKey = kp;
-          fs.writeFileSync(regKeyPath, JSON.stringify(kp, null, 2) + "\n", "utf8");
+          fs.writeFileSync(regKeyPath, JSON.stringify(kp, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+          fs.chmodSync(regKeyPath, 0o600);
         } else {
           devKey = kp;
-          fs.writeFileSync(devKeyPath, JSON.stringify(kp, null, 2) + "\n", "utf8");
+          fs.writeFileSync(devKeyPath, JSON.stringify(kp, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+          fs.chmodSync(devKeyPath, 0o600);
         }
         sendJson(res, 200, { kind, keyIdHex: kp.keyIdHex, publicKeyHex: kp.publicKeyHex });
       } catch (err) {
@@ -478,10 +539,12 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
         const kp = validateKeyPair(body.keyPair);
         if (kind === "registry") {
           registryKey = kp;
-          fs.writeFileSync(regKeyPath, JSON.stringify(kp, null, 2) + "\n", "utf8");
+          fs.writeFileSync(regKeyPath, JSON.stringify(kp, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+          fs.chmodSync(regKeyPath, 0o600);
         } else {
           devKey = kp;
-          fs.writeFileSync(devKeyPath, JSON.stringify(kp, null, 2) + "\n", "utf8");
+          fs.writeFileSync(devKeyPath, JSON.stringify(kp, null, 2) + "\n", { encoding: "utf8", mode: 0o600 });
+          fs.chmodSync(devKeyPath, 0o600);
         }
         sendJson(res, 200, { kind, keyIdHex: kp.keyIdHex, publicKeyHex: kp.publicKeyHex });
       } catch (err) {
@@ -616,6 +679,9 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
           requireDeveloperSig: false,
           requireRegistrySig: false,
         });
+        for (const p of parsed.listPaths()) {
+          parsed.readFile(p);
+        }
         const includeRegistrySig = Boolean(body.includeRegistrySig);
         const signed = signAndVerifyBytes(rawBytes, includeRegistrySig);
         const filename = typeof body.filename === "string" ? body.filename : parsed.manifest.id;
@@ -712,6 +778,7 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
           appUrl,
           aboutMe: `Signed Capp ${meta.manifest.id} v${meta.manifest.version}`,
           fetcher: opts.mezonFetcher,
+          allowPrivateApiUrl: opts.allowPrivateApiUrl,
         });
 
         meta.mezonAppId = created.id;
@@ -758,7 +825,7 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
     get lanUrls() {
       return [...lanUrls];
     },
-    listen: async (port = opts.port ?? 4330, host = opts.host ?? "0.0.0.0") => {
+    listen: async (port = opts.port ?? 4330, host = opts.host ?? "127.0.0.1") => {
       await new Promise<void>((resolve) => server.listen(port, host, resolve));
       const addr = server.address() as AddressInfo;
       boundPort = addr.port;
