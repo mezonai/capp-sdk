@@ -22,6 +22,7 @@ npm test
 Individual test suites:
 - TypeScript packages & example tests: `npm run test:ts`
 - Native C/C++17 WAMR runtime & C-FFI suite: `npm run test:native`
+- Native Rust `capp` CLI suite: `npm run test:cli`
 - Cross-platform conformance (Rust/C -> `.wasm` -> `.mza` -> Native WAMR -> Web Shadow DOM + `WasmCappSandbox`): `npm run test:conformance`
 
 Verify the iOS-parity zero-JIT Fast-Interpreter build:

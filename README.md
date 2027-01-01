@@ -19,22 +19,31 @@ Full-featured 3D/WebGL/WebGPU games continue to use `"ui_mode": "webview"` with 
 
 ---
 
-## Quick Start
+## Quick Start (Native `capp` CLI — No Node.js / `npx` Required)
+
+Install the standalone Rust binary from this repo (or use prebuilt release binaries once published):
+
+```bash
+cargo install --path cli
+# or build locally at ./cli/target/release/capp:
+cargo build --manifest-path cli/Cargo.toml --release
+```
 
 ```bash
 # 1. Scaffold a new Channel App (Rust by default, or --lang c)
-npx @mezon/capp-cli init my-poll-app --id ai.mezon.my-poll --lang rust
+capp init my-poll-app --id ai.mezon.my-poll --lang rust
 # or C/C++:
-npx @mezon/capp-cli init my-counter --id ai.mezon.my-counter --lang c
+capp init my-counter --id ai.mezon.my-counter --lang c
 
 # 2. Build & validate locally (requires Rust wasm32-unknown-unknown or clang + lld/rust-lld)
-node packages/cli/dist/src/cli.js build my-poll-app
-node packages/cli/dist/src/cli.js doctor my-poll-app
-node packages/cli/dist/src/cli.js dev my-poll-app --port 4310
+capp build my-poll-app
+capp doctor my-poll-app
+capp dev my-poll-app --port 4310
 
-# 3. Sign a distributable .mza bundle
-node packages/cli/dist/src/cli.js keygen --out dev.key.json
-node packages/cli/dist/src/cli.js sign my-poll-app/dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out my-poll-app/dist/ai.mezon.my-poll.signed.mza
+# 3. Generate Ed25519 keys, sign, and verify a distributable .mza bundle
+capp keygen --out dev.key.json
+capp sign my-poll-app/dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out my-poll-app/dist/ai.mezon.my-poll.signed.mza
+capp verify my-poll-app/dist/ai.mezon.my-poll.signed.mza --dev-key dev.key.json
 ```
 
 Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)**.
@@ -49,10 +58,15 @@ Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)*
 | **`mezon-capp-sdk`** | Rust (`wasm32-unknown-unknown`, zero deps) | [`sdks/rust/mezon-capp-sdk/`](sdks/rust/mezon-capp-sdk) |
 | **`mezon_capp.h`** | Freestanding C11 / C++17 single header | [`sdks/c/mezon_capp.h`](sdks/c/mezon_capp.h) |
 
+### Developer CLI (Native Single Binary — No Node.js Required)
+| Tool | Language | Location |
+| :--- | :--- | :--- |
+| **`capp`** (`mezon-capp-cli`) | Rust (`cli/target/release/capp`) | [`cli/`](cli) |
+
 ### TypeScript Host & Tooling Packages
 | Package | Description |
 | :--- | :--- |
-| [`@mezon/capp-cli`](packages/cli) | Developer CLI (`capp-cli init --lang rust\|c`, `dev`, `build`, `sign`, `keygen`, `doctor`) |
+| [`@mezon/capp-cli`](packages/cli) | Internal TS helper library consumed by `@mezon/capp-studio` and the TS conformance harness (end-user CLI moved to [`cli/`](cli)) |
 | [`@mezon/capp-host-web`](packages/host-web) | Web `WasmCappSandbox`, Shadow DOM renderer, capability broker, and browser-pure host export |
 | [`@mezon/capp-bundle`](packages/bundle) | Signed indexed `.mza` (`MZA1`/`MZAS`) archive packer, reader, and manifest validator (enforces `.wasm` in retained mode) |
 | [`@mezon/capp-wire`](packages/wire) | Versioned little-endian binary TLV Wire v1 (`MZUI`/`MZMS`/`MZ2D`) codec |
