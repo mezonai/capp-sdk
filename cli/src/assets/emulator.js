@@ -1394,7 +1394,9 @@
   function postToSandboxRaw(msg, transfer) {
     const win = elSandbox.contentWindow;
     if (!win) return;
-    const target = SANDBOX_ORIGIN || "*";
+    // <iframe sandbox="allow-scripts"> runs in an opaque ("null") origin, so posting
+    // directly to elSandbox.contentWindow requires targetOrigin "*".
+    const target = "*";
     if (transfer && transfer.length > 0) {
       try {
         win.postMessage(msg, target, transfer);
@@ -2739,7 +2741,7 @@
   // ---------------------------------------------------------------------------
   window.addEventListener("message", (ev) => {
     if (ev.source !== elSandbox.contentWindow) return;
-    if (SANDBOX_ORIGIN && ev.origin !== SANDBOX_ORIGIN) return;
+    if (ev.origin !== "null" && (!SANDBOX_ORIGIN || ev.origin !== SANDBOX_ORIGIN)) return;
     const data = ev.data;
     if (!data || typeof data.type !== "string") return;
 
