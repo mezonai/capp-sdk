@@ -128,6 +128,11 @@ public final class MezonCappHostViewController: UIViewController, UITextFieldDel
         return true
     }
 
+    public static var wasmEngineMode: String {
+        guard let ptr = mza_host_wasm_engine_mode() else { return "unknown" }
+        return String(cString: ptr)
+    }
+
     public func lastError() -> String? {
         guard let h = hostHandle, let errPtr = mza_host_last_error(h) else { return nil }
         return String(cString: errPtr)

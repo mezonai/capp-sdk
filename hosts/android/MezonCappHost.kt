@@ -104,6 +104,7 @@ internal interface MezonCappCffi : Library {
         out_len: NativeLongByReference
     ): Pointer?
     fun mza_host_bytes_free(ptr: Pointer?, len: NativeLong)
+    fun mza_host_wasm_engine_mode(): String?
     fun mza_host_last_error(handle: Pointer?): Pointer?
     fun mza_host_string_free(ptr: Pointer?)
 }
@@ -142,6 +143,8 @@ object MezonCappNativeBridge {
     fun hostDestroy(handle: MzaHostHandle) {
         cffi.mza_host_destroy(handle)
     }
+
+    fun wasmEngineMode(): String = cffi.mza_host_wasm_engine_mode() ?: "unknown"
 
     fun hostLoadBundle(
         handle: MzaHostHandle,
