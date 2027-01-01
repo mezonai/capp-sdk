@@ -153,6 +153,10 @@ void validate_manifest(CappManifest& m) {
     if (m.sdk_api_version < 1) throw BundleError("sdk_api_version must be >= 1");
     if (!is_semver(m.min_host_version)) throw BundleError("Invalid min_host_version: " + m.min_host_version);
     m.entry = canonicalize_bundle_path(m.entry);
+    if (m.ui_mode == UiMode::Retained &&
+        (m.entry.size() < 5 || m.entry.compare(m.entry.size() - 5, 5, ".wasm") != 0)) {
+        throw BundleError("Retained ui_mode requires a .wasm entry: " + m.entry);
+    }
     if (!std::isfinite(m.capabilities.kv_local_quota_mb) || m.capabilities.kv_local_quota_mb < 0.0) {
         throw BundleError("kv_local_quota_mb must be >= 0");
     }

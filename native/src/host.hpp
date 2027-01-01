@@ -108,7 +108,7 @@ JsonValue pending_payment_request_to_json(const PendingPaymentRequest& p);
 class CappHost {
 public:
     CappManifest manifest;
-    std::unique_ptr<QuickJsSandbox> sandbox;
+    std::unique_ptr<WasmSandbox> sandbox;
     CappViewModel view_model;
     EncryptedKvStore kv;
     AuthTokenBroker auth;
@@ -181,7 +181,7 @@ private:
 
     CappHost(
         CappManifest manifest_in,
-        std::unique_ptr<QuickJsSandbox> sandbox_in,
+        std::unique_ptr<WasmSandbox> sandbox_in,
         CappViewModel vm_in,
         EncryptedKvStore kv_in,
         AuthTokenBroker auth_in,

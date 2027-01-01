@@ -144,6 +144,7 @@ int32_t mza_host_resolve_payment_response(
 
 uint8_t *mza_host_read_asset(MzaHostHandle *handle, const char *asset_path, size_t *out_len);
 void mza_host_bytes_free(uint8_t *ptr, size_t len);
+const char *mza_host_wasm_engine_mode(void);
 const char *mza_host_last_error(const MzaHostHandle *handle);
 void mza_host_string_free(char *ptr);
 

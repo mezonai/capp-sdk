@@ -4,7 +4,6 @@
 #include <chrono>
 #include <cstdint>
 #include <map>
-#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -12,16 +11,15 @@
 #include <utility>
 #include <vector>
 
-struct JSRuntime;
-struct JSContext;
+struct WASMModuleCommon;
+struct WASMModuleInstanceCommon;
+struct WASMExecEnv;
 
 namespace mezon::capp {
 
-struct TimerFireHook;
-
 class SandboxError : public std::runtime_error {
 public:
-    enum class Kind { Js, Timeout };
+    enum class Kind { Wasm, Timeout };
     Kind kind;
     uint64_t timeout_ms = 0;
 
@@ -29,15 +27,13 @@ public:
         : std::runtime_error(msg), kind(k), timeout_ms(tmo) {}
 };
 
-class QuickJsSandbox {
+class WasmSandbox {
 public:
-    QuickJsSandbox(size_t max_heap_bytes, uint64_t tick_timeout_ms);
-    ~QuickJsSandbox();
+    WasmSandbox(std::vector<uint8_t> wasm_bytes, size_t max_heap_bytes, uint64_t tick_timeout_ms);
+    ~WasmSandbox();
 
-    QuickJsSandbox(const QuickJsSandbox&) = delete;
-    QuickJsSandbox& operator=(const QuickJsSandbox&) = delete;
-
-    void eval_script(std::string_view code, const char* filename = "<capp>");
+    WasmSandbox(const WasmSandbox&) = delete;
+    WasmSandbox& operator=(const WasmSandbox&) = delete;
 
     void mount_app(
         const std::string& instance_id,
@@ -58,6 +54,8 @@ public:
         receive_host_message(bytes.data(), bytes.size());
     }
 
+    void call_void_export(const char* name);
+
     std::vector<std::vector<uint8_t>> drain_commits();
     std::vector<std::vector<uint8_t>> drain_cap_calls();
     std::vector<std::vector<uint8_t>> drain_surface_frames();
@@ -68,15 +66,14 @@ public:
     int64_t next_timer_delay_ms() const;
     bool last_tick_had_exception() const { return last_tick_had_exception_; }
 
-    // Internal callbacks used by C hooks
-    bool on_interrupt();
+    // Internal callbacks invoked by "mezon" WAMR host imports
     void push_commit(std::vector<uint8_t> bytes);
     void push_cap_call(std::vector<uint8_t> bytes);
     void push_surface_frame(std::vector<uint8_t> bytes);
     void push_log(std::string level, std::string msg);
     bool schedule_timer(uint32_t id, uint64_t delay_ms, bool repeat);
     void cancel_timer(uint32_t id);
-    void set_timer_hook(std::unique_ptr<TimerFireHook> hook);
+    uint64_t clock_ms() const;
 
 private:
     struct ScheduledTimer {
@@ -86,12 +83,20 @@ private:
         bool repeat = false;
     };
 
-    JSRuntime* rt_ = nullptr;
-    JSContext* ctx_ = nullptr;
-    std::chrono::steady_clock::time_point start_time_;
-    std::atomic<uint64_t> deadline_ms_{UINT64_MAX};
+    // Keep raw_bytes_ declared before WAMR handles or destroyed strictly after them.
+    std::vector<uint8_t> raw_bytes_;
+    WASMModuleCommon* module_ = nullptr;
+    WASMModuleInstanceCommon* module_inst_ = nullptr;
+    WASMExecEnv* exec_env_ = nullptr;
+    void* fn_alloc_ = nullptr;
+    void* fn_dealloc_ = nullptr;
+    void* fn_mount_ = nullptr;
+    void* fn_on_host_message_ = nullptr;
+    void* fn_on_timer_ = nullptr;
+    void* fn_unmount_ = nullptr;
+
+    uint64_t tick_timeout_ms_ = 50;
     std::atomic<bool> timed_out_{false};
-    uint64_t tick_timeout_ms_;
 
     mutable std::mutex mu_;
     std::vector<std::vector<uint8_t>> commits_;
@@ -101,11 +106,20 @@ private:
     uint64_t clock_ms_ = 0;
     bool last_tick_had_exception_ = false;
     std::map<uint32_t, ScheduledTimer> timers_;
-    std::unique_ptr<TimerFireHook> timer_hook_;
 
-    void arm_deadline();
-    void disarm_deadline();
-    void pump_jobs();
+    uint32_t guest_alloc_and_copy(const uint8_t* data, size_t len);
+    void guest_dealloc(uint32_t ptr, uint32_t len);
+    void invoke_void_guarded(void* fn, uint32_t argc, uint32_t* argv, const char* label);
 };
+
+// Free callbacks called by WAMR native symbol registrations in wamr_runtime.cpp
+int32_t wasm_host_send_commit(WASMExecEnv* exec_env, int32_t ptr, int32_t len);
+int32_t wasm_host_send_cap_call(WASMExecEnv* exec_env, int32_t ptr, int32_t len);
+int32_t wasm_host_send_surface_frame(WASMExecEnv* exec_env, int32_t ptr, int32_t len);
+void wasm_host_log(WASMExecEnv* exec_env, int32_t level, int32_t ptr, int32_t len);
+int32_t wasm_host_schedule_timer(WASMExecEnv* exec_env, int32_t timer_id, int32_t delay_ms, int32_t repeat);
+void wasm_host_cancel_timer(WASMExecEnv* exec_env, int32_t timer_id);
+int32_t wasm_host_random_bytes(WASMExecEnv* exec_env, int32_t ptr, int32_t len);
+int64_t wasm_host_now_ms(WASMExecEnv* exec_env);
 
 }  // namespace mezon::capp

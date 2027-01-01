@@ -166,6 +166,9 @@ export function validateManifest(input: unknown): CappManifest {
     throw new ManifestValidationError("Manifest entry must be a string path");
   }
   const entry = canonicalizeBundlePath(m.entry);
+  if (m.ui_mode === "retained" && !entry.endsWith(".wasm")) {
+    throw new ManifestValidationError(`Retained ui_mode requires a .wasm entry: ${entry}`);
+  }
 
   if (m.requested_tier !== "standard" && m.requested_tier !== "elevated") {
     throw new ManifestValidationError(`Invalid requested_tier: ${String(m.requested_tier)}`);

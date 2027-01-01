@@ -34,6 +34,14 @@ import {
   buildSandboxIframeHtml,
 } from "./sandbox-iframe.js";
 import { SHADOW_STYLESHEET } from "./tokens.js";
+import { CoreWasmComputeRunner, WasmComputeError, type CoreWasmComputeOptions } from "./wasm-compute.js";
+import {
+  WasmCappSandbox,
+  WasmSandboxError,
+  type WasmCappSandboxOptions,
+  type WasmMountConfig,
+  type WasmSandboxLogEntry,
+} from "./wasm-sandbox.js";
 import {
   WebViewStageError,
   WebViewStageManager,
@@ -50,11 +58,19 @@ export {
   SandboxWatchdog,
   buildSandboxCsp,
   buildSandboxIframeHtml,
+  CoreWasmComputeRunner,
+  WasmComputeError,
+  WasmCappSandbox,
+  WasmSandboxError,
   WebViewStageError,
   WebViewStageManager,
   isRemoteVideoTrackAuthorized,
 };
 export type {
+  CoreWasmComputeOptions,
+  WasmCappSandboxOptions,
+  WasmMountConfig,
+  WasmSandboxLogEntry,
   ShadowRendererOptions,
   OpenWebViewStageOptions,
   WebViewStagePlacement,
@@ -196,6 +212,9 @@ export function validateManifestBrowser(raw: unknown): CappManifest {
     throw new Error("Manifest missing string entry path");
   }
   const entry = canonicalizeBrowserPath(m.entry);
+  if (m.ui_mode === "retained" && !entry.endsWith(".wasm")) {
+    throw new Error(`Retained ui_mode requires a .wasm entry (got ${entry})`);
+  }
   if (m.requested_tier !== "standard" && m.requested_tier !== "elevated") {
     throw new Error(`Invalid requested_tier: ${String(m.requested_tier)}`);
   }
@@ -571,6 +590,7 @@ export interface BrowserCapabilityDelegates {
   voiceRoom?: BrowserVoiceRoomDelegate;
   resolveRemoteVideoStream?: (trackId: string, quality: VideoQualityName) => unknown | null;
   onAttachRemoteVideo?: (videoEl: HTMLVideoElement, binding: RemoteVideoAttachBinding) => void;
+  wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
   onLog?: (entry: Record<string, unknown>) => void;
 }
 
@@ -585,6 +605,7 @@ export class BrowserCappHost {
   private readonly voiceSessionSubscriptions = new Map<number, number>();
   private remoteVideoSnapshot: RemoteVideoTracksSnapshot = { callActive: false, tracks: [] };
   private voiceSessionSnapshot: VoiceSessionSnapshot = { ...EMPTY_VOICE_SESSION_SNAPSHOT, participants: [] };
+  private readonly wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
 
   private pruneExpiredGestures(now = Date.now()): void {
     for (const [tok, ts] of this.gestures.entries()) {
@@ -644,6 +665,14 @@ export class BrowserCappHost {
     });
     if (videoTileCapEnabled) {
       this.renderer.setAuthorizedRemoteVideoTracks([]);
+    }
+    if (delegates.wasmRunner) {
+      this.wasmRunner = delegates.wasmRunner;
+    } else if (manifest.integrity?.wasm_compute && bundleReader) {
+      const wasmPath = manifest.integrity.wasm_compute;
+      this.wasmRunner = new CoreWasmComputeRunner({
+        loadBytes: () => bundleReader.readFile(wasmPath),
+      });
     }
   }
 
@@ -1009,6 +1038,28 @@ export class BrowserCappHost {
           throw Object.assign(new Error(`Unsupported MEDIA method ${msg.methodId}`), {
             statusCode: CapStatus.INVALID_ARGS,
           });
+        }
+        case CapId.COMPUTE: {
+          if (!this.manifest.integrity?.wasm_compute || !this.wasmRunner) {
+            throw Object.assign(new Error("wasm_compute module not configured on host"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const fnName = String(payload.fnName ?? "");
+          const inputB64 = String(payload.inputBase64 ?? "");
+          if (!fnName) {
+            throw Object.assign(new Error("compute fnName required"), {
+              statusCode: CapStatus.INVALID_ARGS,
+            });
+          }
+          const rawBin = atob(inputB64);
+          const inputBytes = new Uint8Array(rawBin.length);
+          for (let i = 0; i < rawBin.length; i++) inputBytes[i] = rawBin.charCodeAt(i);
+          const outBytes = await this.wasmRunner.invoke(fnName, inputBytes);
+          let outBin = "";
+          for (let i = 0; i < outBytes.byteLength; i++) outBin += String.fromCharCode(outBytes[i]!);
+          result = { outputBase64: btoa(outBin) };
+          break;
         }
         case CapId.LOG:
           this.delegates.onLog?.(payload);

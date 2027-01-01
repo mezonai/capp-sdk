@@ -3,6 +3,7 @@
 #include "host.hpp"
 #include "json.hpp"
 #include "policy.hpp"
+#include "wamr_runtime.hpp"
 
 #include <cstdlib>
 #include <cstring>
@@ -761,6 +762,10 @@ uint8_t* mza_host_read_asset(MzaHostHandle* handle, const char* asset_path, size
 
 void mza_host_bytes_free(uint8_t* ptr, size_t) {
     std::free(ptr);
+}
+
+const char* mza_host_wasm_engine_mode(void) {
+    return mezon::capp::wamr_engine_mode();
 }
 
 const char* mza_host_last_error(const MzaHostHandle* handle) {

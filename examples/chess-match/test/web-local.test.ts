@@ -322,8 +322,7 @@ async function mountPlayer(opts) {
             displayName: opts.displayName,
             channelId: "chan-web-local",
             supportedFeatures: ["surface2d", "chat_card_post", "sfu_remote_video", "sfu_voice_room"],
-            entrySource: opts.entrySource,
-            isModule: opts.bundle.manifest.entry.toLowerCase().endsWith(".mjs"),
+            entryWasmBytes: opts.entryWasmBytes,
           },
         },
         "*"
@@ -388,12 +387,12 @@ async function run() {
   if (!mzaResp.ok) throw new Error("Failed to fetch /app.mza: " + mzaResp.status);
   const mzaBytes = new Uint8Array(await mzaResp.arrayBuffer());
   const bundle = parseMzaBrowser(mzaBytes);
-  const entrySource = bundle.readText(bundle.manifest.entry);
+  const entryWasmBytes = bundle.readFile(bundle.manifest.entry);
 
   const white = await mountPlayer({
     mountEl: document.getElementById("mount-white"),
     bundle,
-    entrySource,
+    entryWasmBytes,
     sandboxUrl: meta.sandboxUrl,
     sandboxOrigin: meta.sandboxOrigin,
     instanceId: "chess-web-white",
@@ -403,7 +402,7 @@ async function run() {
   const black = await mountPlayer({
     mountEl: document.getElementById("mount-black"),
     bundle,
-    entrySource,
+    entryWasmBytes,
     sandboxUrl: meta.sandboxUrl,
     sandboxOrigin: meta.sandboxOrigin,
     instanceId: "chess-web-black",
@@ -413,7 +412,7 @@ async function run() {
   const spectator = await mountPlayer({
     mountEl: document.getElementById("mount-spectator"),
     bundle,
-    entrySource,
+    entryWasmBytes,
     sandboxUrl: meta.sandboxUrl,
     sandboxOrigin: meta.sandboxOrigin,
     instanceId: "chess-web-spectator",
@@ -562,9 +561,27 @@ run().catch(async (err) => {
     const sandboxBootstrapJs = `
 (function () {
   let initialized = false;
-  const listeners = [];
-  function toU8(v) { return v instanceof Uint8Array ? v : new Uint8Array(v); }
+  let wasmExports = null;
+  const pendingMsgs = [];
+  const timers = new Map();
+  const enc = new TextEncoder();
+  const t0 = performance.now();
+
   function post(type, payload) { window.parent.postMessage({ type, payload }, "*"); }
+  function readBytes(ptr, len, max) {
+    if (ptr < 0 || len < 0 || len > max) return null;
+    if (len === 0) return new Uint8Array(0);
+    const buf = wasmExports.memory.buffer;
+    if (ptr + len > buf.byteLength) return null;
+    return new Uint8Array(buf.slice(ptr, ptr + len));
+  }
+  function dispatchHostMsg(bytes) {
+    if (!wasmExports || !bytes.byteLength) return;
+    const ptr = wasmExports.capp_alloc(bytes.byteLength);
+    new Uint8Array(wasmExports.memory.buffer, ptr, bytes.byteLength).set(bytes);
+    wasmExports.capp_on_host_message(ptr, bytes.byteLength);
+    if (wasmExports.capp_dealloc) wasmExports.capp_dealloc(ptr, bytes.byteLength);
+  }
 
   window.addEventListener("error", (ev) => {
     post("mezon:capp:runtime-error", { message: ev && ev.message ? String(ev.message) : "Script error" });
@@ -574,7 +591,7 @@ run().catch(async (err) => {
     post("mezon:capp:runtime-error", { message: r && r.message ? String(r.message) : String(r || "Unhandled rejection") });
   });
 
-  window.addEventListener("message", (ev) => {
+  window.addEventListener("message", async (ev) => {
     if (ev.source !== window.parent || !ev.data) return;
     if (ev.data.type === "mezon:capp:ping") {
       if (!initialized) post("mezon:capp:sandbox-ready", { ok: true });
@@ -583,62 +600,78 @@ run().catch(async (err) => {
     if (ev.data.type === "mezon:capp:init" && !initialized && ev.data.payload) {
       initialized = true;
       const init = ev.data.payload;
-      const bridge = Object.freeze({
-        appId: String(init.appId || ""),
-        postCommit: (b) => post("mezon:capp:commit", toU8(b)),
-        postSurface2d: (b) => post("mezon:capp:surface2d", toU8(b)),
-        postCapCall: (b) => post("mezon:capp:cap-call", toU8(b)),
-        postCapCancel: (b) => post("mezon:capp:cap-cancel", toU8(b)),
-        onHostMessage: (fn) => {
-          listeners.push(fn);
-          return () => {
-            const i = listeners.indexOf(fn);
-            if (i >= 0) listeners.splice(i, 1);
-          };
-        },
-      });
-      Object.defineProperty(globalThis, "__MEZON_CAPP__", { value: bridge, writable: false, configurable: false });
-
-      const rawSource = String(init.entrySource || "");
-      const code = init.isModule ? rawSource : "(function () {\\n" + rawSource + "\\n})();";
-      const blob = new Blob([code], { type: "text/javascript" });
-      const blobUrl = URL.createObjectURL(blob);
-      const script = document.createElement("script");
-      if (init.isModule) script.type = "module";
-      script.onload = () => {
-        URL.revokeObjectURL(blobUrl);
-        if (typeof globalThis.__MEZON_MOUNT__ === "function") {
-          const mounted = globalThis.__MEZON_MOUNT__({
-            instanceId: String(init.instanceId || init.appId || "inst"),
-            platform: "web",
-            hostVersion: String(init.hostVersion || "2.4.0"),
-            supportedFeatures: Array.isArray(init.supportedFeatures) ? init.supportedFeatures : [],
-            user: { scopedId: String(init.userId || "0"), displayName: String(init.displayName || "User") },
-            channel: { scopedId: String(init.channelId || ""), type: "channel" },
-            bridge: {
-              sendCommit: (b) => bridge.postCommit(b),
-              sendCapCall: (b) => bridge.postCapCall(b),
-              sendSurfaceFrame: (b) => bridge.postSurface2d(b),
-            },
-          });
-          bridge.onHostMessage((bytes) => mounted.runtime.receiveHostMessage(bytes));
-          Promise.resolve(mounted.runtime.triggerMount()).catch((err) => {
-            post("mezon:capp:runtime-error", { message: String((err && err.message) || err) });
-          });
-          mounted.runtime.flushNow();
+      try {
+        const wasmBytes = new Uint8Array(init.entryWasmBytes);
+        const mod = await WebAssembly.compile(wasmBytes);
+        for (const imp of WebAssembly.Module.imports(mod)) {
+          if (imp.module !== "mezon") throw new Error("Forbidden import module: " + imp.module);
         }
-      };
-      script.onerror = () => {
-        URL.revokeObjectURL(blobUrl);
-        post("mezon:capp:runtime-error", { message: "Failed to execute entry script" });
-      };
-      script.src = blobUrl;
-      document.body.appendChild(script);
+        const inst = await WebAssembly.instantiate(mod, {
+          mezon: {
+            send_commit: (p, l) => { const b = readBytes(p, l, 1048576); if (!b) return -1; post("mezon:capp:commit", b); return 0; },
+            send_cap_call: (p, l) => { const b = readBytes(p, l, 2097152); if (!b) return -1; post("mezon:capp:cap-call", b); return 0; },
+            send_surface_frame: (p, l) => { const b = readBytes(p, l, 262144); if (!b) return -1; post("mezon:capp:surface2d", b); return 0; },
+            log: (lv, p, l) => { readBytes(p, l, 4096); },
+            schedule_timer: (id, delay, rep) => {
+              const prev = timers.get(id);
+              if (prev) { prev.rep ? clearInterval(prev.h) : clearTimeout(prev.h); }
+              const d = rep ? Math.max(50, delay) : Math.max(0, delay);
+              const fire = () => {
+                try {
+                  if (!rep) timers.delete(id);
+                  if (wasmExports && wasmExports.capp_on_timer) wasmExports.capp_on_timer(id);
+                } catch (err) {
+                  post("mezon:capp:runtime-error", { message: String((err && err.message) || err) });
+                }
+              };
+              const h = rep ? setInterval(fire, d) : setTimeout(fire, d);
+              timers.set(id, { h, rep });
+              return 1;
+            },
+            cancel_timer: (id) => {
+              const t = timers.get(id);
+              if (t) { t.rep ? clearInterval(t.h) : clearTimeout(t.h); timers.delete(id); }
+            },
+            random_bytes: (p, l) => {
+              if (p < 0 || l < 0 || l > 65536) return -1;
+              crypto.getRandomValues(new Uint8Array(wasmExports.memory.buffer, p, l));
+              return l;
+            },
+            now_ms: () => BigInt(Math.floor(performance.now() - t0)),
+          },
+        });
+        wasmExports = inst.exports;
+        const cfgBytes = enc.encode(JSON.stringify({
+          instanceId: String(init.instanceId || init.appId || "inst"),
+          platform: "web",
+          hostVersion: String(init.hostVersion || "2.4.0"),
+          supportedFeatures: Array.isArray(init.supportedFeatures) ? init.supportedFeatures : [],
+          user: { scopedId: String(init.userId || "0"), displayName: String(init.displayName || "User") },
+          channel: { scopedId: String(init.channelId || ""), type: "channel" },
+        }));
+        const ptr = wasmExports.capp_alloc(cfgBytes.byteLength);
+        new Uint8Array(wasmExports.memory.buffer, ptr, cfgBytes.byteLength).set(cfgBytes);
+        wasmExports.capp_mount(ptr, cfgBytes.byteLength);
+        if (wasmExports.capp_dealloc) wasmExports.capp_dealloc(ptr, cfgBytes.byteLength);
+        while (pendingMsgs.length > 0) {
+          dispatchHostMsg(pendingMsgs.shift());
+        }
+      } catch (err) {
+        post("mezon:capp:runtime-error", { message: String((err && err.message) || err) });
+      }
       return;
     }
     if (ev.data.type === "mezon:capp:host-msg" && ev.data.payload) {
-      const bytes = toU8(ev.data.payload);
-      for (const fn of listeners) fn(bytes);
+      const bytes = new Uint8Array(ev.data.payload);
+      if (!wasmExports) {
+        pendingMsgs.push(bytes);
+      } else {
+        try {
+          dispatchHostMsg(bytes);
+        } catch (err) {
+          post("mezon:capp:runtime-error", { message: String((err && err.message) || err) });
+        }
+      }
     }
   });
 
@@ -807,6 +840,9 @@ run().catch(async (err) => {
     const hostUrl = `http://127.0.0.1:${hostPort}`;
 
     const chromeLogs: string[] = [];
+    const chromeEnv = { ...process.env };
+    delete chromeEnv.DBUS_SESSION_BUS_ADDRESS;
+    delete chromeEnv.GNOME_KEYRING_CONTROL;
     chromeProc = spawn(
       chromeBin,
       [
@@ -819,7 +855,7 @@ run().catch(async (err) => {
         `--user-data-dir=${chromeProfileDir}`,
         `${hostUrl}/host.html`,
       ],
-      { cwd: tmpDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }
+      { cwd: tmpDir, env: chromeEnv, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }
     );
     chromeProc.stdout?.on("data", (d: Buffer) => chromeLogs.push(d.toString("utf8")));
     chromeProc.stderr?.on("data", (d: Buffer) => chromeLogs.push(d.toString("utf8")));

@@ -22,7 +22,7 @@ public:
 
 struct CompiledWasmModule;
 
-/// Lazy Core Wasm (MVP) fuel-metered interpreter with zero ambient imports.
+/// Lazy zero-import Core Wasm compute engine backed by WAMR (Option 2 Fast-JIT / Fast-Interpreter).
 class WasmComputeEngine {
 public:
     WasmComputeEngine(std::vector<uint8_t> raw_bytes, size_t max_bytes, uint64_t fuel_limit);

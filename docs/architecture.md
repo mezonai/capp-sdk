@@ -2,117 +2,96 @@
 
 [Back to README](../README.md)
 
-This document defines the runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI capps and WebView games, and addresses security isolation, mobile App Store compliance, storage encryption, and lifecycle guarantees.
+This document defines the **Option 2 Hybrid WebAssembly (WAMR)** runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI Capps and WebView games, and addresses security isolation, mobile App Store compliance, Android W^X, storage encryption, and lifecycle guarantees.
 
 ---
 
 ## 1. Core Architectural Principles and UI Mode Split
 
-Capps fall into two fundamentally incompatible runtime categories. Trying to force full 3D game engines through a retained UI patch stream—or forcing simple chat utilities into per-panel WebViews—breaks performance, ergonomics, and security. Mezon cleanly splits them via the manifest `ui_mode` field:
+Capps fall into two distinct runtime categories separated via the manifest `ui_mode` field:
 
 | Aspect | `"ui_mode": "retained"` | `"ui_mode": "webview"` |
 | :--- | :--- | :--- |
-| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, charts, 2D canvases (`surface2d`), remote call camera tiles (`videoTile`). | Full 3D/physics games, Godot/Unity/Babylon.js/Pixi exports, WebGL/WebGPU scenes. |
+| **Entry Format** | Core WebAssembly (`"entry": "dist/app.wasm"`) compiled from Rust, C, or C++. | Sandboxed HTML/JS/WebGL/WebGPU (`"entry": "dist/index.html"` or `index.html`). |
+| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, turn-based games, charts, 2D canvases (`surface2d`), remote call camera tiles (`videoTile`). | Full 3D/physics games, Godot/Unity/Babylon.js/Pixi exports, WebGL/WebGPU scenes. |
 | **Placement** | Inline in chat threads, sidebars, popovers, modals. | Dedicated stage/modal container only (never inline in chat). |
 | **Rendering** | Native host widgets (`Shadow DOM`, `GPUI`, `Compose`/`Views`, `UIKit`). | Host WebView / Sandboxed `<iframe>` with WebGL/WebGPU. |
 | **Cold Start & RAM** | Target `< 50 ms` warm, `< 20 MB` RSS per instance. | Higher startup/memory overhead; strict single-active-stage limit (`maxActive = 1`). |
 
 ### Why `surface2d` Replaces Cross-Platform GPU Texture Bridging
 
-A unified raw GPU surface across Web, Desktop, and Mobile fails for two concrete reasons:
-1. **Pixel Ring Bandwidth:** Streaming raw 1080p@60Hz RGBA frames across a JS/Wasm binary ring consumes ~500 MB/s of memory bandwidth, burning mobile battery and saturating worker bridges.
-2. **GPUI Graphics Backend Fragmentation:** Rust GPUI runs on **Metal** (macOS), **Blade/Vulkan** (Linux), and **DirectX** (Windows) without a single portable external GPU texture import API. Supporting zero-copy external GPU textures in Desktop alone would require three distinct native graphics bridges, plus WebGPU/Metal/Vulkan parity across mobile.
+Streaming raw 1080p@60Hz RGBA frames across a Wasm binary ring consumes ~500 MB/s of memory bandwidth, burning mobile battery, and Rust GPUI runs on **Metal** (macOS), **Blade/Vulkan** (Linux), and **DirectX** (Windows) without a single portable external GPU texture import API.
 
-**Resolution:** [`surface2d`](wire-protocol.md#7-side-channel-binary-ring-surface2d-and-streams) provides a compact, retained/immediate **2D Draw-Command List** (`CLEAR`, `SAVE`/`RESTORE`, `TRANSFORM`, `CLIP_RECT`, `FILL_RECT`, `STROKE_PATH`, `DRAW_TEXT`, `BLIT_ASSET`) sent over a decoupled binary ring (`MZ2D`) and rasterized natively via Canvas2D (Web), GPUI/Skia paths (Desktop), Android Canvas/Skia, and CoreGraphics/Metal (iOS). Full 3D/shader engines use `"ui_mode": "webview"` in a dedicated stage/modal shell.
+**Resolution:** [`surface2d`](wire-protocol.md#7-side-channel-binary-ring-surface2d-and-streams) provides a compact **2D Draw-Command List** (`CLEAR`, `SAVE`/`RESTORE`, `TRANSFORM`, `CLIP_RECT`, `FILL_RECT`, `STROKE_PATH`, `DRAW_TEXT`, `BLIT_ASSET`) sent over a decoupled binary ring (`MZ2D`) and rasterized natively via Canvas2D (Web), GPUI/Skia paths (Desktop), Android Canvas/Skia, and CoreGraphics/Metal (iOS). Full 3D/shader engines use `"ui_mode": "webview"` in a dedicated stage/modal shell.
 
 ---
 
-## 2. 4-Target Runtime Matrix
+## 2. Option 2 Hybrid Wasm 4-Target Runtime Matrix
+
+All retained Capps run as **Core WebAssembly** implementing the `mezon_capp_v1` (`"mezon"`) ABI — there is **no `QuickJS-ng` engine** in the retained runtime. Native targets embed **WAMR 2.4.6** (`wasm-micro-runtime`) via CMake (`-DMEZON_WAMR_ROOT` override supported), exposing the active mode through `mza_host_wasm_engine_mode()` in [`include/mezon_capp_ffi.h`](../include/mezon_capp_ffi.h).
 
 | Concern | Web | Desktop (Rust GPUI) | Android | iOS |
 | :--- | :--- | :--- | :--- | :--- |
-| **Logic Sandbox** | Cross-origin sandboxed `<iframe>` + strict CSP (`connect-src 'none'`) + main-thread watchdog. | `QuickJS-ng` on dedicated worker thread with `JS_SetMemoryLimit` and `JS_SetInterruptHandler`. | `QuickJS-ng` via shared C-FFI (`libmezon_capp_ffi` / `mezon_capp_ffi.h`, JNA in Kotlin; no JNI shims) with memory/interrupt limits. | `QuickJS-ng` (or `JavaScriptCore` fallback) via shared C-FFI (`libmezon_capp_ffi` / `mezon_capp_ffi.h`, direct Swift C import; App Store 4.7/2.5.2 compliant). |
-| **Optional Compute** | Core Wasm (MVP) via `CoreWasmComputeRunner` (zero imports, typed-array ABI). | Core Wasm (MVP) via pure-interpreter `WasmComputeEngine` (`libmezon_capp_ffi`) with fuel metering. | Core Wasm (MVP) via C/C++ `WasmComputeEngine` interpreter (fuel-metered). | Core Wasm (MVP) via pure interpreter (`WasmComputeEngine`, fuel-metered; **no JIT / no downloaded AOT**). |
+| **Retained Wasm Sandbox** | Browser `WebAssembly` via `WasmCappSandbox` in cross-origin sandboxed `<iframe>` (`CSP 'wasm-unsafe-eval'`, `connect-src 'none'`). | **WAMR 2.4.6**: `wamr-fast-jit` on `x86_64`/`AMD_64` (non-Windows); `wamr-fast-interp` on `arm64`/Windows. | **WAMR 2.4.6** via `libmezon_capp_ffi` (JNA; zero JNI shims): `wamr-fast-jit` on `x86_64`; `wamr-fast-interp` on `arm64`/`arm`. | **WAMR 2.4.6** via `libmezon_capp_ffi` (direct Swift C import): **`wamr-fast-interp` only — zero JIT compiled/linked**. |
+| **Optional Compute (`integrity.wasm_compute`)** | Browser `WebAssembly` via `CoreWasmComputeRunner` (zero imports, typed-array ABI). | `WasmComputeEngine` on WAMR (strict **zero imports**, including blocking `"mezon"`, fresh instance per `invoke()`). | `WasmComputeEngine` on WAMR (strict zero imports, watchdog timeout mapped from `fuel_limit`). | `WasmComputeEngine` on WAMR Fast-Interpreter (strict zero imports; **no JIT / no downloaded AOT**). |
 | **UI Renderer** | Direct keyed DOM applicator inside a **Shadow DOM** root (`<canvas>` for `surface2d`, muted `<video>` for `videoTile`). | GPUI `Entity` holding `HashMap<NodeId, HostNode>` + **Taffy** layout + scoped `FocusHandle`/`KeyContext` + host-direct `videoTile` slot. | Native Android Views / Jetpack Compose (`TextFieldState` / composing-safe `EditText`) + host video slot. | **UIKit** native controls (`UITextField` with `markedTextRange` IME guard) + `UIScrollView` + host video container. |
 | **2D Surface (`surface2d`)** | `<canvas>` (Canvas2D) driven by `surface2d` (`MZ2D`) command ring. | GPUI canvas / Skia 2D draw-command replay. | Android `Canvas` / Skia draw-command replay. | CoreGraphics / Metal-backed `CALayer` draw-command replay. |
-| **Storage & Auth** | Origin-isolated / host-proxied AES-GCM store + Host Auth Broker (`ctx.caps.auth`). | OS keyring per-app DEK wrapping + AES-256-GCM KV store + Host Auth Broker. | Android Keystore per-app DEK wrapping + AES-256-GCM KV store + Host Auth Broker. | iOS Keychain per-app DEK wrapping + AES-256-GCM KV store + Host Auth Broker. |
+| **Storage & Auth** | Origin-isolated / host-proxied AES-GCM store + Host Auth Broker. | OS keyring per-app DEK wrapping + AES-256-GCM KV store + Host Auth Broker. | Android Keystore per-app DEK wrapping + AES-256-GCM KV store + Host Auth Broker. | iOS Keychain per-app DEK wrapping + AES-256-GCM KV store + Host Auth Broker. |
 
 ---
 
-## 3. Critical Platform Details & Fixes
+## 3. Critical Platform Details & Compliance
 
-### A. Web Sandbox Isolation (Why a Same-Origin Worker Fails)
-A standard `Worker` spawned from Mezon's main web origin (`https://app.mezon.ai`) **shares the parent origin** even though it lacks `window` and `document`. Malicious JS inside a same-origin Worker can still access Mezon's `IndexedDB`, `CacheStorage`, `BroadcastChannel`, and execute `fetch()` carrying Mezon's session cookies or CSRF tokens.
+### A. Web Sandbox Isolation
+1. Host the sandbox bootstrapper on a **dedicated, cookie-less cross-origin domain** inside an `<iframe sandbox="allow-scripts">` (never combine with `allow-same-origin` on a shared origin).
+2. Enforce strict HTTP CSP on the sandbox document (`SANDBOX_CSP`):
+   - `default-src 'none'; script-src 'self' 'unsafe-eval' blob: 'wasm-unsafe-eval'; connect-src 'none'; img-src 'none'; style-src 'none';` (`buildSandboxCsp({ enableWasm: true })` defaults to enabling `'wasm-unsafe-eval'`).
+3. `WasmCappSandbox` validates `\0asm` magic, pre-parses section 5 initial memory pages against `maxHeapBytes`, verifies every import belongs to module `"mezon"`, enforces `capp_alloc` bounds and post-call linear memory ceilings, and forwards commits/capability calls over `postMessage`.
+4. The host enforces a main-thread heartbeat watchdog to tear down unresponsive iframes.
 
-**Required Web Architecture:**
-1. Host the sandbox bootstrapper on a **dedicated, cookie-less cross-origin domain** (e.g., `https://<app-hash>.sandbox.mezon-apps.net`) inside an `<iframe sandbox="allow-scripts">` (never add `allow-same-origin` if using a shared sandbox origin; if per-app origins are used, ensure zero cookies/credentials exist on that domain).
-2. Enforce strict HTTP CSP on the sandbox document:
-   - `default-src 'none'; script-src 'self' 'unsafe-eval' blob:; connect-src 'none'; img-src 'none'; style-src 'none';` (with `'wasm-unsafe-eval'` added only when `integrity.wasm_compute` or `ui_mode: "webview"` is enabled).
-3. All capability calls (`kv`, `auth`, `net`, `chat`) and UI patches cross `MessageChannel` / `postMessage` to the Mezon host shell.
-4. Because browsers do not expose per-worker heap enforcement APIs (`JS_SetMemoryLimit`), the host runs a **main-thread heartbeat watchdog**: if a sandbox fails to respond within `tick_timeout_ms`, the host tears down the `<iframe>` and marks the instance crashed.
+### B. Compile-Time Option 2 Selection in WAMR 2.4.6
+- **iOS (`IOS` or `CMAKE_SYSTEM_NAME STREQUAL "iOS"`) or `-DMEZON_WASM_FORCE_INTERP=ON`:**
+  - `WAMR_BUILD_FAST_JIT=0`, `WAMR_BUILD_INTERP=1`, `WAMR_BUILD_FAST_INTERP=1`
+  - `MEZON_WASM_ENGINE_MODE="wamr-fast-interp"`
+  - Verified in CI by running `nm libmezon_capp_ffi_static.a | grep -i "fast_jit"` and asserting empty output.
+- **Non-iOS `X86_64` / `AMD_64` (non-Windows):**
+  - `WAMR_BUILD_FAST_JIT=1`, `WAMR_BUILD_INTERP=1`, `WAMR_BUILD_FAST_INTERP=0`
+  - `MEZON_WASM_ENGINE_MODE="wamr-fast-jit"` (lazy compilation enabled; `asmjit` fetched automatically by WAMR).
+- **Other non-iOS targets (`AARCH64` / `ARM` / Windows):**
+  - `WAMR_BUILD_FAST_JIT=0`, `WAMR_BUILD_INTERP=1`, `WAMR_BUILD_FAST_INTERP=1`
+  - `MEZON_WASM_ENGINE_MODE="wamr-fast-interp"` (WAMR 2.4.6 has no Fast-JIT backend on those targets).
+- **Common Flags Across All Builds:**
+  - `WAMR_BUILD_THREAD_MGR=1` (required so both `Mode_Fast_JIT` and `Mode_Fast_Interp` emit loop suspend checks interrupted by `wasm_runtime_terminate()` via `WasmWatchdog`).
+  - `WAMR_BUILD_BULK_MEMORY=1`, `WAMR_BUILD_REF_TYPES=1`.
+  - AOT, LLVM ORC JIT, SIMD, libc-builtin, WASI, app-framework, and multi-module are all disabled (`0`).
 
-### B. `QuickJS-ng` Across Desktop, Android & iOS
-Using `QuickJS-ng` across all native targets provides deterministic ES2023+ semantics, tiny binary footprint (~600 KB), exact heap caps (`JS_SetMemoryLimit`), and preemptive execution termination (`JS_SetInterruptHandler`) without JIT memory pages.
-
-**Tradeoffs & Constraints:**
-- **`Intl` / ICU Footprint:** Bundling full ICU into QuickJS-ng adds 15–30 MB per binary. Do **not** ship full ICU in the sandbox. Expose compact host-resolved formatting primitives (`ctx.host.locale`, host date/number formatting helpers) and keep the sandbox JS footprint minimal.
-- **Missing Browser Globals:** Provide explicit, minimal shims only for `TextEncoder`, `TextDecoder`, `console` (routed to host telemetry/dev tools), `setTimeout`/`clearTimeout` (metered), `queueMicrotask`, and `crypto.getRandomValues` (backed by host CSPRNG). Ban `eval`, `Function` constructor in production bundles, `fetch`, `XMLHttpRequest`, and `WebSocket` globals.
-- **iOS App Store Guidelines 4.7 & 2.5.2:**
-  - Validate early with a minimal App Store review prototype (see [Spike A](rollout-and-tooling.md#1-pre-implementation-de-risking-spikes)) whether shipping `QuickJS-ng` to run signed third-party `.mza` bundles passes Apple Review under Guideline 4.7 (HTML5/Capp software) and 2.5.2.
-  - Keep a **JavaScriptCore (`JSContext`) adapter fallback** scoped cleanly behind the host JS runtime trait in case App Review requires WebKit/JSC on iOS.
-
-### C. Core Wasm and Mobile Realities
-- **Core Wasm (MVP) with Typed-Array ABI:** `integrity.wasm_compute` uses a Core Wasm (MVP) module with zero ambient imports and a narrow typed-array memory ABI (`alloc`, `dealloc`, `<fn>(in_ptr, in_len, out_ptr, out_cap) -> i32`) so it runs identically across browser `WebAssembly` and the native C/C++ pure interpreter (`WasmComputeEngine`).
-- **iOS & Mobile Execution Constraints:** `MAP_JIT` is unavailable to third-party iOS apps, and Apple Guideline 2.5.2 prohibits downloading compiled native machine code. Consequently, mobile/native Core Wasm is strictly **interpreter-bound** (`WasmComputeEngine` with fuel metering) and **cannot fall back to downloaded native binaries**. Document clearly to developers that Wasm compute is intended for bounded deterministic kernels (e.g., chess engines, CRDT merges, physics steps), not unbounded heavy compute.
+### C. App Store Compliance (iOS) & Android W^X
+- **iOS App Store Guidelines 2.5.2 & 4.7:**
+  - On iOS, `WAMR` is compiled exclusively in **Fast-Interpreter mode** with zero JIT code generators (`fast_jit` / `asmjit` / LLVM JIT) and zero downloaded AOT native machine code. All `.mza` bundles are signed Core Wasm bytecode interpreted inside a strict capability sandbox (`"mezon"` imports only).
+  - If Apple App Review requires WebKit execution for specific third-party interactive experiences, Mezon retains **`WKWebView` (`"ui_mode": "webview"`)** as a fallback container.
+- **Android W^X (Write XOR Execute):**
+  - Modern Android targets restrict writable+executable pages from untrusted locations. WAMR `wamr-fast-interp` on `arm64`/`arm` avoids runtime code emission completely; on `x86_64` desktop/emulator targets where Fast-JIT runs, WAMR manages dedicated `mmap`/`mprotect` transitions strictly inside the host runtime.
 
 ### D. Native Host UI Renderer Rules
-- **iOS & Android Shared C-FFI (`mezon_capp_ffi.h`):** Both mobile reference hosts ([MezonCappHost.swift](../hosts/ios/MezonCappHost.swift) on iOS via Swift direct C import, and [MezonCappHost.kt](../hosts/android/MezonCappHost.kt) on Android via Kotlin/JNA) consume the exact same C-FFI ABI exported by [`native/`](../native/) ([`mezon_capp_ffi.h`](../include/mezon_capp_ffi.h) / `libmezon_capp_ffi`) with zero JNI `Java_*` shims.
-- **Web (`Shadow DOM` Direct Keyed DOM):** Do **not** place React behind the binary patch stream; reconciling a virtual DOM over an already-diffed patch stream wastes CPU and causes double state drift. Render a thin `<CappHost>` wrapper that attaches a closed/open **Shadow DOM** root (for strict CSS encapsulation) and applies binary opcodes directly to a `Map<NodeId, Element>` table.
-- **Desktop (Rust GPUI):**
-  - Maintain a retained `HashMap<NodeId, HostNode>` arena inside a dedicated GPUI `Entity`, calling `cx.notify()` once per valid `END_COMMIT` / atomic frame commit.
-  - Use GPUI's **Taffy** layout engine constrained to the [Portable Layout Subset](sdk-and-ui-spec.md#5-strict-portable-layout-subset).
-  - Reuse Mezon Desktop's existing IME-safe text input component and virtualized `ListState` rather than reinventing text shaping.
-  - Wrap the capp view in a scoped `FocusHandle` and `KeyContext` so capps cannot intercept global Mezon shortcuts (`Cmd/Ctrl+K`, `Esc` outside modal, navigation hotkeys).
-- **Android (Jetpack Compose):**
-  - Model retained nodes with `@Stable` snapshot-backed state holders so updates only recompose mutated leaf nodes.
-  - Use `BasicTextField` backed by `TextFieldState` (Compose 1.7+) to preserve IME composition state without asynchronous cursor jumps.
-  - Map `scrollList` directly to `LazyColumn`.
-- **iOS (UIKit + Taffy/Yoga vs. SwiftUI):**
-  - SwiftUI's type-erased `AnyView` trees, `TextField` first-responder/focus glitches, and non-deterministic dynamic list diffing can degrade rapidly under arbitrary runtime-mutated trees.
-  - Benchmark **UIKit + Taffy/Yoga** against **SwiftUI (`@Observable` per-node)** during [Spike B](rollout-and-tooling.md#1-pre-implementation-de-risking-spikes) before committing the iOS renderer implementation.
+- **iOS & Android Shared C-FFI (`mezon_capp_ffi.h`):** Both mobile reference hosts ([MezonCappHost.swift](../hosts/ios/MezonCappHost.swift) and [MezonCappHost.kt](../hosts/android/MezonCappHost.kt)) consume the single C-FFI ABI exported by [`native/`](../native/) (`libmezon_capp_ffi`). Existing C-FFI signatures are preserved; `mza_host_wasm_engine_mode()` is strictly additive.
+- **Web (`Shadow DOM` Direct Keyed DOM):** Applies binary opcodes directly to a `Map<NodeId, Element>` table inside a Shadow DOM root with zero virtual DOM double-diffing.
+- **Desktop (Rust GPUI):** Retained `HashMap<NodeId, HostNode>` arena + **Taffy** layout + scoped `FocusHandle`/`KeyContext` + IME-safe text inputs.
+- **Android (Compose) / iOS (UIKit):** Leaf-scoped state holders, `TextFieldState` / `markedTextRange` IME guards, and native virtualized scrolling (`LazyColumn` / `UIScrollView`).
 
-### E. Storage Encryption Architecture (Fixing Keychain/Keystore Misuse)
-iOS Keychain and Android Keystore are secure hardware-backed vaults designed for small cryptographic keys (< few KB)—**never** store a 16 MB general-purpose KV store directly inside Keychain or Keystore, which causes severe latency spikes, transaction size errors, and backup/migration issues.
-
-**Correct Key-Wrapping Pattern (Desktop, Android, iOS):**
-1. Generate a random 256-bit Data Encryption Key (DEK) per `(user_id, app_id)` on first write.
-2. Wrap/store **only the 32-byte DEK** inside iOS Keychain / Android Keystore / OS Keyring (with app-scoped access control).
-3. Store the actual up-to-16 MB `caps.kv` payload inside a per-app **SQLCipher / encrypted local SQLite or LMDB database** keyed by the unwrapped DEK, enforcing `kv_local_quota_mb` at write time.
-4. On **Web**, store KV inside sandbox-origin `IndexedDB` (or host-proxied AES-GCM encrypted `IndexedDB` entries keyed per app when using opaque `sandbox="allow-scripts"` origins).
+### E. Storage Encryption Architecture
+Never store multi-megabyte KV payloads directly inside iOS Keychain or Android Keystore:
+1. Generate a random 256-bit Data Encryption Key (DEK) per `(user_id, app_id)`.
+2. Wrap/store **only the 32-byte DEK** inside iOS Keychain / Android Keystore / OS Keyring.
+3. Store up-to-16 MB (Standard) / 32 MB (Elevated) KV payloads inside per-app **AES-256-GCM encrypted SQLite** (native) or host-proxied encrypted storage (web), enforcing `kv_local_quota_mb` on write.
 
 ---
 
 ## 4. Lifecycle, Multi-Instance & Cold Start
 
-### Multi-Instance Isolation
-The same capp (`app_id`) may be mounted simultaneously in two different channels or side-by-side panels.
-- Every mount receives a unique **`ctx.instanceId`** and its own isolated runtime instance (own JS heap/worker, own `NodeId` tree, own handler table).
-- `ctx.caps.kv` (local) is scoped by `(app_id, user_id)` so persisted user preferences are shared across mounts of the same app, while in-memory UI state stays isolated per `ctx.instanceId`.
-- Writes to `caps.kv` from concurrent instances are serialized through the host storage broker to avoid SQLite/IndexedDB lock races.
-
-### Strict Lifecycle & Mobile Backgrounding Deadlines
-On mobile OSes (especially iOS), background suspension happens within milliseconds.
-
-| Lifecycle Hook | Trigger | Host Deadline & Behavior |
-| :--- | :--- | :--- |
-| `onMount` | Sandbox initialized & root tree ready | Asynchronous setup; initial UI should commit within cold-start budget. |
-| `onHostUpdate` | Viewport, safe area, theme, locale, or visibility changes | Delivered via `HOST_UPDATE`; apps should avoid heavy synchronous work. |
-| `onSuspend` | App backgrounded, tab hidden, or panel collapsed | **Hard `<= 200 ms` flush budget** on Mobile; sandbox interrupt fires if exceeded. |
-| `onResume` | App returns to foreground / panel focused | Resumes event & `ACK_COMMIT` flow; re-emits `HOST_UPDATE` if environment changed. |
-| `onUnmount` | Panel closed or user leaves channel | **Best-effort** cleanup (`<= 100 ms` grace) before sandbox teardown; never rely on `onUnmount` for critical saves. |
-
-### Cold-Start Optimization Pipeline
-1. **Prefetch on Intent:** Pre-fetch `mezon.app.json` and check signature/revocation metadata on channel open or capp card hover.
-2. **Content-Hash Artifact Caching:** Cache extracted `.mza` chunks and pre-compiled `QuickJS-ng` bytecode (keyed by `(sha256_bundle, engine_bytecode_version)`) so repeat launches skip JS parsing.
-3. **Host-Direct Asset Decoding:** UI icons and images referenced via `asset://` are decoded directly by the native host from the indexed `.mza` archive without copying bytes into the sandbox JS heap.
-4. **Lazy Compute:** `wasm_compute` modules load, validate `\0asm` magic, and instantiate lazily on first `ctx.compute.invoke(...)` rather than blocking initial UI mount.
+- **Multi-Instance Isolation:** Every mount receives a unique `instanceId` with its own isolated Wasm linear memory, node tree, and handler table. Local KV storage is scoped by `(app_id, user_id)`.
+- **Lifecycle Hooks (`mezon_capp_v1`):**
+  - `capp_mount(cfg_ptr, cfg_len)` — initializes app state and emits initial `MZUI` tree.
+  - `capp_on_host_message(msg_ptr, msg_len)` — handles `UI_EVENT`, `HOST_UPDATE`, `ACK_COMMIT`, `SURFACE_FRAME_TICK`, `CAP_RESULT`, `CAP_STREAM_CHUNK`, `CAP_CANCEL`.
+  - `capp_on_timer(timer_id)` (optional) — triggered by `schedule_timer` (max 64 timers, repeat >= 50 ms).
+  - `capp_unmount()` (optional) — best-effort cleanup before Wasm instance destruction.
+- **Cold-Start Optimizations:** Prefetch manifest/signature metadata on hover, decode `asset://` directly from the indexed `.mza` archive (zero copy into Wasm linear memory), and load `integrity.wasm_compute` lazily on first `CapId.COMPUTE` invocation.

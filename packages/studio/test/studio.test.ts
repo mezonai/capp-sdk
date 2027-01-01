@@ -64,7 +64,7 @@ function encodeAppProtoResponse(fields: {
 test("Studio server builds & signs templates cleanly without mutating workspace templates, signs uploads, and registers AddApp", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-studio-test-"));
   const origChessManifest = fs.readFileSync(path.join(examplesDir, "chess-match", "mezon.app.json"), "utf8");
-  const origChessApp = fs.readFileSync(path.join(examplesDir, "chess-match", "src", "app.tsx"), "utf8");
+  const origChessApp = fs.readFileSync(path.join(examplesDir, "chess-match", "src", "lib.rs"), "utf8");
 
   let receivedAddAppReq: { appname: string; appUrl: string; about: string; authHeader: string } | null = null;
   const mockMezonApi = http.createServer(async (req, res) => {
@@ -176,7 +176,7 @@ test("Studio server builds & signs templates cleanly without mutating workspace 
 
     // Verify original template files in workspace were untouched
     assert.equal(fs.readFileSync(path.join(examplesDir, "chess-match", "mezon.app.json"), "utf8"), origChessManifest);
-    assert.equal(fs.readFileSync(path.join(examplesDir, "chess-match", "src", "app.tsx"), "utf8"), origChessApp);
+    assert.equal(fs.readFileSync(path.join(examplesDir, "chess-match", "src", "lib.rs"), "utf8"), origChessApp);
 
     // 3. Download hosted .signed.mza with CORS header and verify both Ed25519 signatures + modified origin
     const dlResp = await fetch(`${studioUrl}/bundles/${builtJson.bundle.slug}.signed.mza`);
@@ -200,7 +200,9 @@ test("Studio server builds & signs templates cleanly without mutating workspace 
     assert.equal(opened.manifest.version, "1.2.3");
     assert.equal(opened.manifest.version_code, 7);
     assert.deepEqual(opened.manifest.capabilities.network_allowlist, ["https://chess-prod.example.org"]);
-    assert.ok(opened.readText(opened.manifest.entry).includes("https://chess-prod.example.org"));
+    const wasmBytes = opened.readFile(opened.manifest.entry);
+    assert.deepEqual(Array.from(wasmBytes.slice(0, 4)), [0x00, 0x61, 0x73, 0x6d]);
+    assert.ok(Buffer.from(wasmBytes).includes(Buffer.from("https://chess-prod.example.org")));
 
     // 4. Upload unsigned .mza and sign it
     const unsignedBuild = await buildProject(
@@ -388,6 +390,9 @@ test("Studio Web UI renders in headless Chrome, builds & signs .mza, and renders
     const driverPort = (driverServer.address() as AddressInfo).port;
 
     const logs: string[] = [];
+    const chromeEnv = { ...process.env };
+    delete chromeEnv.DBUS_SESSION_BUS_ADDRESS;
+    delete chromeEnv.GNOME_KEYRING_CONTROL;
     chromeProc = spawn(
       chromeBin,
       [
@@ -400,7 +405,7 @@ test("Studio Web UI renders in headless Chrome, builds & signs .mza, and renders
         `--user-data-dir=${profileDir}`,
         `http://127.0.0.1:${driverPort}/`,
       ],
-      { cwd: tmpDir, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }
+      { cwd: tmpDir, env: chromeEnv, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"] }
     );
     chromeProc.stdout?.on("data", (d: Buffer) => logs.push(d.toString("utf8")));
     chromeProc.stderr?.on("data", (d: Buffer) => logs.push(d.toString("utf8")));

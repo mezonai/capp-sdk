@@ -28,7 +28,7 @@ function sampleManifest(overrides: Partial<CappManifest> = {}): CappManifest {
     sdk_api_version: 1,
     min_host_version: "2.4.0",
     ui_mode: "retained",
-    entry: "dist/logic.bundle.js",
+    entry: "dist/app.wasm",
     requested_tier: "standard",
     capabilities: {
       kv_local_quota_mb: 24,
@@ -56,7 +56,7 @@ test("pack, sign (dev + registry), and openMza round-trip + tier clamping", () =
   assert.equal(budgets.effectiveKvQuotaBytes, 16 * 1024 * 1024);
 
   const unsigned = packMza(manifest, [
-    { path: "dist/logic.bundle.js", data: new TextEncoder().encode("console.log('hi');") },
+    { path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) },
     { path: "assets/icon.png", data: new Uint8Array([137, 80, 78, 71]) },
   ]);
   const signed = signMza(unsigned, {
@@ -80,7 +80,10 @@ test("pack, sign (dev + registry), and openMza round-trip + tier clamping", () =
 
   const reader = openMza(signed, { trustedDeveloperKeys, trustedRegistryKeys });
   assert.equal(reader.manifest.id, "ai.mezon.test-app");
-  assert.equal(reader.readText("dist/logic.bundle.js"), "console.log('hi');");
+  assert.deepEqual(
+    Array.from(reader.readFile("dist/app.wasm")),
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  );
   assert.deepEqual(Array.from(reader.readFile("assets/icon.png")), [137, 80, 78, 71]);
 });
 
@@ -90,7 +93,7 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
   const manifest = sampleManifest();
   const signed = packMza(
     manifest,
-    [{ path: "dist/logic.bundle.js", data: new TextEncoder().encode("const x = 1;") }],
+    [{ path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) }],
     {
       developerPrivateKeyHex: dev.privateKeyHex,
       developerPublicKeyHex: dev.publicKeyHex,
@@ -106,7 +109,7 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
   const tamperIdx = signed.length - 196 - 1;
   tampered[tamperIdx] = (tampered[tamperIdx] ?? 0) ^ 0xff;
   const r = openMza(tampered, { trustedDeveloperKeys, trustedRegistryKeys });
-  assert.throws(() => r.readFile("dist/logic.bundle.js"), BundleSecurityError);
+  assert.throws(() => r.readFile("dist/app.wasm"), BundleSecurityError);
 
   // 2. Path traversal blocked
   assert.throws(
@@ -123,7 +126,7 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
   const bombCompressed = new Uint8Array(zlib.zstdCompressSync(bombData));
   const tinySigned = packMza(
     manifest,
-    [{ path: "dist/logic.bundle.js", data: new TextEncoder().encode("ok"), compress: true }],
+    [{ path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), compress: true }],
     {
       developerPrivateKeyHex: dev.privateKeyHex,
       developerPublicKeyHex: dev.publicKeyHex,
@@ -133,7 +136,10 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
   );
   // Confirm normal opens, and verify uncompressed cap enforces maxAssetBytes
   const okReader = openMza(tinySigned, { trustedDeveloperKeys, trustedRegistryKeys });
-  assert.equal(okReader.readText("dist/logic.bundle.js"), "ok");
+  assert.deepEqual(
+    Array.from(okReader.readFile("dist/app.wasm")),
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  );
   assert.ok(bombCompressed.byteLength < bombData.byteLength);
 
   // 4. Anti-downgrade VersionCodeStore
@@ -141,7 +147,7 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
   openMza(signed, { trustedDeveloperKeys, trustedRegistryKeys, versionStore: store });
   const olderSigned = packMza(
     sampleManifest({ version_code: 9 }),
-    [{ path: "dist/logic.bundle.js", data: new TextEncoder().encode("old") }],
+    [{ path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) }],
     {
       developerPrivateKeyHex: dev.privateKeyHex,
       developerPublicKeyHex: dev.publicKeyHex,
@@ -240,6 +246,11 @@ test("validateManifest normalizes sfu_remote_video and enforces TIER_CEILINGS.ma
           },
         })
       ),
+    ManifestValidationError
+  );
+
+  assert.throws(
+    () => validateManifest(sampleManifest({ entry: "dist/logic.bundle.js" })),
     ManifestValidationError
   );
 

@@ -7,18 +7,18 @@ import { fileURLToPath } from "node:url";
 import { Window } from "happy-dom";
 import { openMza } from "@mezon/capp-bundle";
 import { buildProject, keygenCommand, runDoctor, signCommand } from "@mezon/capp-cli";
-import { CapabilityBroker, ShadowDomRenderer } from "@mezon/capp-host-web";
-import { mountApp } from "@mezon/capp-sdk";
+import { CapabilityBroker, ShadowDomRenderer, WasmCappSandbox } from "@mezon/capp-host-web";
 import { generateMezonWebAppData, verifyMezonWebAppData } from "@mezon/capp-sdk/auth";
-import chessApp, {
+import {
   applyChessMove,
+  createInitialPosition,
+  oppositeColor,
   type ChessColor,
   type ChessMoveRecord,
   type ChessSeat,
   type GameOutcome,
   type PromotionPiece,
-} from "../src/app.js";
-import { createInitialPosition, oppositeColor } from "../src/chess-engine.js";
+} from "../src/chess-engine.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const exampleDir = path.resolve(here, "../..");
@@ -50,9 +50,12 @@ test("examples/chess-match passes doctor, builds, and signs cleanly", async () =
       trustedRegistryKeys: new Map([[regKp.keyIdHex, regKp.publicKeyHex]]),
     });
     assert.equal(reader.manifest.id, "ai.mezon.chess-match");
+    assert.equal(reader.manifest.entry, "dist/app.wasm");
     assert.equal(reader.manifest.capabilities.sfu_remote_video, true);
     assert.equal(reader.manifest.capabilities.sfu_voice_room, true);
     assert.deepEqual(reader.manifest.capabilities.network_allowlist, ["https://chess.example.com"]);
+    const wasmBytes = reader.readFile("dist/app.wasm");
+    assert.deepEqual(Array.from(wasmBytes.slice(0, 4)), [0x00, 0x61, 0x73, 0x6d]);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -248,7 +251,7 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
 
     const bootPlayer = async (userId: string, displayName: string, seat: ChessSeat, camTrackId?: string) => {
       const postedCards: Array<Record<string, unknown>> = [];
-      let mountedRef!: ReturnType<typeof mountApp>;
+      let sandbox!: WasmCappSandbox;
       const broker = new CapabilityBroker({
         manifest: built.manifest,
         userId,
@@ -313,7 +316,7 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
           },
         },
         onPostCard: (c) => postedCards.push(c),
-        onControlMessage: (msgBytes) => mountedRef.runtime.receiveHostMessage(msgBytes),
+        onControlMessage: (msgBytes) => sandbox.receiveHostMessage(msgBytes),
         netDeps: {
           dnsLookup: async () => ["93.184.216.34"],
           fetcher: (url, init) => handleChessApi(url, init),
@@ -334,26 +337,25 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
         resolveRemoteVideoStream: (tid) =>
           tid === camTrackId ? streamObj : tid === "screen-black" ? screenStreamObj : null,
         sendControlMessage: (msgBytes) => {
-          mountedRef.runtime.receiveHostMessage(msgBytes);
+          sandbox.receiveHostMessage(msgBytes);
         },
       });
-      mountedRef = mountApp(chessApp, {
+      sandbox = await WasmCappSandbox.create(reader.readFile("dist/app.wasm"), {
+        onCommit: (pkt) => renderer.applyCommit(pkt),
+        onCapCall: (callBytes) => {
+          void broker.handleCapCallBytes(callBytes).then((resBytes) => {
+            if (resBytes) sandbox.receiveHostMessage(resBytes);
+          });
+        },
+      });
+      sandbox.mount({
         instanceId: `chess-${seat}`,
         platform: "web",
         hostVersion: "2.4.0",
         supportedFeatures: ["surface2d", "chat_card_post", "sfu_remote_video", "sfu_voice_room"],
         user: { scopedId: userId, displayName },
         channel: { scopedId: "chan-chess", type: "channel" },
-        bridge: {
-          sendCommit: (pkt) => renderer.applyCommit(pkt),
-          sendCapCall: (callBytes) => {
-            void broker.handleCapCallBytes(callBytes).then((resBytes) => {
-              if (resBytes) mountedRef.runtime.receiveHostMessage(resBytes);
-            });
-          },
-        },
       });
-      await mountedRef.runtime.triggerMount();
 
       const findButtonByAria = (aria: string): HTMLButtonElement => {
         const all = Array.from(renderer.getShadowRoot().querySelectorAll("button")) as unknown as HTMLButtonElement[];
@@ -365,8 +367,7 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
         Array.from(renderer.getShadowRoot().querySelectorAll("span")).map((el) => el.textContent ?? "");
       const flush = async () => {
         for (let i = 0; i < 6; i++) {
-          await new Promise((r) => setTimeout(r, 10));
-          mountedRef.runtime.flushNow();
+          await new Promise((r) => setTimeout(r, 12));
         }
       };
       await flush();
@@ -395,12 +396,12 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
           ],
         });
         for (const chunk of videoChunks) {
-          mountedRef.runtime.receiveHostMessage(chunk);
+          sandbox.receiveHostMessage(chunk);
         }
         await flush();
       }
 
-      return { renderer, mountedRef, postedCards, findButtonByAria, allSpans, flush };
+      return { renderer, sandbox, postedCards, findButtonByAria, allSpans, flush };
     };
 
     const white = await bootPlayer("user-white", "Alice", "white", "cam-black");
@@ -508,12 +509,9 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
       assert.equal(white.findButtonByAria("square-e2").textContent, "♙");
       assert.equal(white.findButtonByAria("square-e4").textContent, "");
     } finally {
-      await white.mountedRef.runtime.triggerUnmount();
-      await black.mountedRef.runtime.triggerUnmount();
-      await spectator.mountedRef.runtime.triggerUnmount();
-      white.mountedRef.dispose();
-      black.mountedRef.dispose();
-      spectator.mountedRef.dispose();
+      white.sandbox.unmount();
+      black.sandbox.unmount();
+      spectator.sandbox.unmount();
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

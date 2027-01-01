@@ -15,20 +15,38 @@ import {
   startDevServer,
 } from "../src/index.js";
 
-test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async () => {
+function encodeUleb(n: number): number[] {
+  const out: number[] = [];
+  let v = n >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v) b |= 0x80;
+    out.push(b);
+  } while (v);
+  return out;
+}
+
+function encodeName(s: string): number[] {
+  const b = Array.from(new TextEncoder().encode(s));
+  return [...encodeUleb(b.length), ...b];
+}
+
+function wasmSec(id: number, body: number[]): number[] {
+  return [id, ...encodeUleb(body.length), ...body];
+}
+
+test("CLI init (rust & c) -> build -> keygen -> sign -> doctor -> dev end-to-end", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-cli-test-"));
-  const appDir = path.join(tmpDir, "my-app");
+  const rustDir = path.join(tmpDir, "my-rust-app");
+  const cDir = path.join(tmpDir, "my-c-app");
 
   try {
-    initProject(appDir, "ai.mezon.cli-demo");
-    assert.ok(fs.existsSync(path.join(appDir, "package.json")));
-    assert.ok(fs.existsSync(path.join(appDir, ".gitignore")));
-    const scaffoldedPkg = JSON.parse(fs.readFileSync(path.join(appDir, "package.json"), "utf8"));
-    assert.equal(scaffoldedPkg.scripts.dev, "capp-cli dev .");
-    assert.equal(scaffoldedPkg.scripts.build, "capp-cli build .");
-    assert.equal(scaffoldedPkg.scripts.doctor, "capp-cli doctor .");
-    assert.equal(scaffoldedPkg.dependencies["@mezon/capp-sdk"], "^0.1.0");
-    assert.equal(scaffoldedPkg.devDependencies["@mezon/capp-cli"], "^0.1.0");
+    // 1. Rust Wasm project
+    initProject(rustDir, "ai.mezon.cli-demo", "rust");
+    assert.ok(fs.existsSync(path.join(rustDir, "Cargo.toml")));
+    assert.ok(fs.existsSync(path.join(rustDir, "src/lib.rs")));
+    assert.ok(fs.existsSync(path.join(rustDir, ".gitignore")));
 
     const cliBin = path.resolve(
       path.dirname(fileURLToPath(import.meta.url)),
@@ -52,8 +70,10 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
       capturedUsage = err.stderr ?? "";
     }
     assert.match(capturedUsage, /Usage: capp-cli/);
-    const built = await buildProject(appDir);
+
+    const built = await buildProject(rustDir);
     assert.ok(fs.existsSync(built.mzaPath));
+    assert.ok(fs.existsSync(built.entryPath));
 
     const devKeyPath = path.join(tmpDir, "dev.key.json");
     const regKeyPath = path.join(tmpDir, "reg.key.json");
@@ -71,30 +91,21 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
       trustedRegistryKeys: new Map([[regKp.keyIdHex, regKp.publicKeyHex]]),
     });
     assert.equal(reader.manifest.id, "ai.mezon.cli-demo");
-    assert.match(reader.readText("dist/logic.bundle.js"), /__MEZON_CAPP__/);
+    const wasmBytes = reader.readFile("dist/app.wasm");
+    assert.deepEqual(Array.from(wasmBytes.slice(0, 4)), [0x00, 0x61, 0x73, 0x6d]);
 
-    // Clean doctor pass
-    const okReport = runDoctor(appDir);
-    assert.equal(okReport.ok, true);
+    const okReport = runDoctor(rustDir);
+    assert.equal(okReport.ok, true, JSON.stringify(okReport.findings));
 
-    // Doctor catches banned global + hardcoded color
-    fs.writeFileSync(
-      path.join(appDir, "src/bad.tsx"),
-      `export function bad() { return window.location.href + "#ff00ff"; }\n`,
-      "utf8"
-    );
-    const badReport = runDoctor(appDir);
-    assert.equal(badReport.ok, false);
-    assert.ok(badReport.findings.some((f) => f.code === "BANNED_GLOBAL_WINDOW"));
-    assert.ok(badReport.findings.some((f) => f.code === "HARDCODED_COLOR"));
-
-    // Start dual-origin dev server & verify strict CSP on sandbox origin + .mza & bundle serving
-    const devHandle = await startDevServer(appDir, 0, 0);
+    // Start dual-origin dev server & verify strict CSP ('wasm-unsafe-eval' + connect-src 'none') + /app.wasm & /app.mza
+    const devHandle = await startDevServer(rustDir, 0, 0);
     try {
       assert.notEqual(new URL(devHandle.hostUrl).origin, new URL(devHandle.sandboxUrl).origin);
       const sbResp = await fetch(devHandle.sandboxUrl);
       assert.equal(sbResp.status, 200);
-      assert.match(sbResp.headers.get("content-security-policy") ?? "", /connect-src 'none'/);
+      const csp = sbResp.headers.get("content-security-policy") ?? "";
+      assert.match(csp, /connect-src 'none'/);
+      assert.match(csp, /'wasm-unsafe-eval'/);
 
       const mzaResp = await fetch(`${devHandle.hostUrl}/app.mza`);
       assert.equal(mzaResp.status, 200);
@@ -103,51 +114,73 @@ test("CLI init -> build -> keygen -> sign -> doctor -> dev end-to-end", async ()
       const mzaBytes = new Uint8Array(await mzaResp.arrayBuffer());
       assert.deepEqual(Array.from(mzaBytes.slice(0, 4)), [0x4d, 0x5a, 0x41, 0x31]);
 
-      const jsResp = await fetch(`${devHandle.hostUrl}/bundle.js`);
-      assert.equal(jsResp.status, 200);
-      assert.match(await jsResp.text(), /__MEZON_CAPP__/);
+      const wasmResp = await fetch(`${devHandle.hostUrl}/app.wasm`);
+      assert.equal(wasmResp.status, 200);
+      assert.equal(wasmResp.headers.get("content-type"), "application/wasm");
+      const servedWasm = new Uint8Array(await wasmResp.arrayBuffer());
+      assert.deepEqual(Array.from(servedWasm.slice(0, 4)), [0x00, 0x61, 0x73, 0x6d]);
     } finally {
       await devHandle.close();
     }
+
+    // 2. C Wasm project
+    initProject(cDir, "ai.mezon.cli-c-demo", "c");
+    assert.ok(fs.existsSync(path.join(cDir, "src/app.c")));
+    const builtC = await buildProject(cDir);
+    assert.ok(fs.existsSync(builtC.mzaPath));
+    const cDoctor = runDoctor(cDir);
+    assert.equal(cDoctor.ok, true, JSON.stringify(cDoctor.findings));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 
-test("CLI build and doctor support wasm_compute and WebView stage apps", async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-cli-p23-"));
-  const wasmDir = path.join(tmpDir, "wasm-app");
+test("CLI doctor and build enforce Wasm import/export rules, wasm_compute, WebView stage, and remote video caps", async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-cli-wasm-rules-"));
+  const badWasmDir = path.join(tmpDir, "bad-wasm-app");
   const webviewDir = path.join(tmpDir, "webview-stage-app");
+  const videoDir = path.join(tmpDir, "video-app");
 
   try {
-    // 1. Core Wasm compute app
-    initProject(wasmDir, "ai.mezon.wasm-demo");
-    const manifestPath = path.join(wasmDir, "mezon.app.json");
-    const manifestJson = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
-    manifestJson.integrity = { hash_algorithm: "sha256", wasm_compute: "dist/sim.wasm" };
-    fs.writeFileSync(manifestPath, JSON.stringify(manifestJson, null, 2));
+    // 1. Entry Wasm with forbidden non-"mezon" import and missing exports
+    initProject(badWasmDir, "ai.mezon.bad-wasm", "c");
+    const badEntryWasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...wasmSec(1, [1, 0x60, 0, 0]),
+      ...wasmSec(2, [1, ...encodeName("wasi_snapshot_preview1"), ...encodeName("fd_write"), 0, 0]),
+    ]);
+    fs.mkdirSync(path.join(badWasmDir, "dist"), { recursive: true });
+    fs.writeFileSync(path.join(badWasmDir, "dist/app.wasm"), badEntryWasm);
+    const badEntryReport = runDoctor(badWasmDir);
+    assert.equal(badEntryReport.ok, false);
+    assert.ok(badEntryReport.findings.some((f) => f.code === "BANNED_WASM_IMPORT"));
+    assert.ok(badEntryReport.findings.some((f) => f.code === "MISSING_WASM_EXPORT"));
 
-    const wasmOutPath = path.join(wasmDir, "dist/sim.wasm");
-    fs.mkdirSync(path.dirname(wasmOutPath), { recursive: true });
-    fs.writeFileSync(wasmOutPath, new Uint8Array([1, 2, 3, 4]));
+    // 2. wasm_compute validation (bad magic + non-zero imports + valid zero-import)
+    const manifestPath = path.join(badWasmDir, "mezon.app.json");
+    const mJson = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as Record<string, unknown>;
+    mJson.integrity = { hash_algorithm: "sha256", wasm_compute: "dist/sim.wasm" };
+    fs.writeFileSync(manifestPath, JSON.stringify(mJson, null, 2));
 
-    const badDoctor = runDoctor(wasmDir);
-    assert.equal(badDoctor.ok, false);
-    assert.ok(badDoctor.findings.some((f) => f.code === "INVALID_WASM_MAGIC"));
+    fs.writeFileSync(path.join(badWasmDir, "dist/sim.wasm"), new Uint8Array([1, 2, 3, 4]));
+    assert.ok(runDoctor(badWasmDir).findings.some((f) => f.code === "INVALID_WASM_MAGIC"));
 
-    const validWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
-    fs.writeFileSync(wasmOutPath, validWasm);
-    const okDoctor = runDoctor(wasmDir);
-    assert.equal(okDoctor.ok, true, JSON.stringify(okDoctor.findings));
+    fs.writeFileSync(path.join(badWasmDir, "dist/sim.wasm"), badEntryWasm);
+    assert.ok(runDoctor(badWasmDir).findings.some((f) => f.code === "BANNED_COMPUTE_WASM_IMPORT"));
 
-    const builtWasm = await buildProject(wasmDir);
-    const wasmReader = openMza(builtWasm.mzaBytes, {
+    const validComputeWasm = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+    fs.writeFileSync(path.join(badWasmDir, "dist/sim.wasm"), validComputeWasm);
+    fs.unlinkSync(path.join(badWasmDir, "dist/app.wasm"));
+    assert.equal(runDoctor(badWasmDir).ok, true);
+
+    const builtWithCompute = await buildProject(badWasmDir);
+    const computeReader = openMza(builtWithCompute.mzaBytes, {
       requireDeveloperSig: false,
       requireRegistrySig: false,
     });
-    assert.deepEqual(Array.from(wasmReader.readFile("dist/sim.wasm")), Array.from(validWasm));
+    assert.deepEqual(Array.from(computeReader.readFile("dist/sim.wasm")), Array.from(validComputeWasm));
 
-    // 2. WebView Stage app
+    // 3. WebView Stage app stays supported with HTML entry
     fs.mkdirSync(path.join(webviewDir, "dist"), { recursive: true });
     fs.mkdirSync(path.join(webviewDir, "src"), { recursive: true });
     fs.writeFileSync(
@@ -186,14 +219,7 @@ test("CLI build and doctor support wasm_compute and WebView stage apps", async (
       path.join(webviewDir, "dist/index.html"),
       '<!doctype html><html><body><canvas id="game"></canvas></body></html>'
     );
-    fs.writeFileSync(
-      path.join(webviewDir, "src/game.ts"),
-      "const c = document.getElementById('game'); window.requestAnimationFrame(() => void c);\n"
-    );
-
-    const webviewDoctor = runDoctor(webviewDir);
-    assert.equal(webviewDoctor.ok, true, JSON.stringify(webviewDoctor.findings));
-
+    assert.equal(runDoctor(webviewDir).ok, true);
     const builtWebview = await buildProject(webviewDir);
     const webviewReader = openMza(builtWebview.mzaBytes, {
       requireDeveloperSig: false,
@@ -201,39 +227,16 @@ test("CLI build and doctor support wasm_compute and WebView stage apps", async (
     });
     assert.match(webviewReader.readText("dist/index.html"), /<canvas id="game">/);
 
-    // 3. Remote video doctor checks: missing sfu_remote_video capability + banned WebRTC/camera globals
-    const videoDir = path.join(tmpDir, "video-app");
-    initProject(videoDir, "ai.mezon.video-demo");
-    const initManifest = JSON.parse(fs.readFileSync(path.join(videoDir, "mezon.app.json"), "utf8"));
-    assert.equal(initManifest.capabilities.sfu_remote_video, false);
-
+    // 4. Remote video doctor check for Rust/C source using NodeKind::VideoTile / MZA_NODE_VIDEO_TILE
+    initProject(videoDir, "ai.mezon.video-demo", "c");
     fs.writeFileSync(
-      path.join(videoDir, "src/app.tsx"),
-      `import { defineApp } from "@mezon/capp-sdk";
-export default defineApp({
-  setup() {
-    return () => <videoTile trackId="cam-1" />;
-  },
-});\n`,
+      path.join(videoDir, "src/app.c"),
+      `#include "mezon_capp.h"\nvoid f(MzaCommit *c){ mza_create_node(c, 1, MZA_NODE_VIDEO_TILE, 0, 0); }\n`,
       "utf8"
     );
-    const missingCapReport = runDoctor(videoDir);
-    assert.equal(missingCapReport.ok, false);
-    assert.ok(missingCapReport.findings.some((f) => f.code === "MISSING_SFU_REMOTE_VIDEO_CAP"));
-
-    initManifest.capabilities.sfu_remote_video = true;
-    fs.writeFileSync(path.join(videoDir, "mezon.app.json"), JSON.stringify(initManifest, null, 2));
-    assert.equal(runDoctor(videoDir).ok, true);
-
-    fs.writeFileSync(
-      path.join(videoDir, "src/webrtc-leak.ts"),
-      `export function leak() { return [new RTCPeerConnection(), navigator.mediaDevices.getUserMedia()]; }\n`,
-      "utf8"
-    );
-    const leakReport = runDoctor(videoDir);
-    assert.equal(leakReport.ok, false);
-    assert.ok(leakReport.findings.some((f) => f.code === "BANNED_GLOBAL_RTCPEERCONNECTION"));
-    assert.ok(leakReport.findings.some((f) => f.code === "BANNED_GLOBAL_GETUSERMEDIA"));
+    const missingCap = runDoctor(videoDir);
+    assert.equal(missingCap.ok, false);
+    assert.ok(missingCap.findings.some((f) => f.code === "MISSING_SFU_REMOTE_VIDEO_CAP"));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

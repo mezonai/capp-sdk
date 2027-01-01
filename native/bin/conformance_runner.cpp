@@ -3,6 +3,7 @@
 #include "json.hpp"
 #include "layout.hpp"
 #include "policy.hpp"
+#include "wamr_runtime.hpp"
 #include "wire.hpp"
 
 #include <cstdlib>
@@ -97,10 +98,85 @@ int main(int argc, char** argv) {
 
             JsonValue out = JsonValue::object();
             out.set("manifest_id", JsonValue(host->manifest.id));
+            out.set("wasm_engine_mode", JsonValue(wamr_engine_mode()));
             out.set("commit_seq", JsonValue(host->view_model.tree.commit_seq()));
             out.set("node_count", JsonValue(static_cast<uint64_t>(host->view_model.tree.node_count())));
             out.set("bindings_active", std::move(bindings_active));
             out.set("bindings_disabled", std::move(bindings_disabled));
+            out.set("commits_b64", std::move(commits_arr));
+            std::cout << out.dump(false) << "\n";
+            return 0;
+        }
+
+        if (argc == 4 && std::string(argv[1]) == "--verify-counter-c") {
+            auto mza_bytes = read_file_bytes(argv[2]);
+            auto keys_raw = read_file_bytes(argv[3]);
+            JsonValue keys_val = parse_json(std::string_view(
+                reinterpret_cast<const char*>(keys_raw.data()), keys_raw.size()));
+
+            std::map<std::string, std::string> dev_keys;
+            std::map<std::string, std::string> reg_keys;
+            if (const auto* d = keys_val.get("developer"); d && d->is_object()) {
+                for (const auto& kv : d->as_object()) {
+                    if (kv.second.is_string()) dev_keys[kv.first] = kv.second.as_string();
+                }
+            }
+            if (const auto* r = keys_val.get("registry"); r && r->is_object()) {
+                for (const auto& kv : r->as_object()) {
+                    if (kv.second.is_string()) reg_keys[kv.first] = kv.second.as_string();
+                }
+            }
+
+            HostLaunchConfig cfg;
+            cfg.instance_id = "conf-counter-c";
+            cfg.user_id = "user-nguyen";
+            cfg.display_name = "Nguyen";
+            cfg.channel_id = "chan-general";
+            cfg.viewport_width = 480.0f;
+            cfg.viewport_height = 700.0f;
+            cfg.require_developer_sig = true;
+            cfg.require_registry_sig = true;
+            cfg.trusted_developer_keys = &dev_keys;
+            cfg.trusted_registry_keys = &reg_keys;
+
+            auto host = CappHost::from_mza_bytes(mza_bytes.data(), mza_bytes.size(), cfg);
+
+            auto find_btn = [&](const std::string& needle) -> uint32_t {
+                for (const auto& d : host->view_model.descriptors()) {
+                    if (d.kind != node_kind::BUTTON) continue;
+                    const HostNode* n = host->view_model.tree.get_node(d.node_id);
+                    if (!n) continue;
+                    auto it = n->props.find(prop_id::LABEL);
+                    if (it != n->props.end() && it->second.value.kind == TlvValue::Kind::StringRef &&
+                        it->second.value.text.find(needle) != std::string::npos) {
+                        return d.node_id;
+                    }
+                }
+                throw std::runtime_error("Counter button not found: " + needle);
+            };
+
+            uint32_t inc_id = find_btn("Increment");
+            uint32_t share_id = find_btn("Share Count");
+            host->press_button(inc_id);
+            host->press_button(inc_id);
+            host->press_button(share_id);
+
+            auto kv_count = host->kv.get("count");
+            JsonValue posted = JsonValue::array();
+            for (const auto& c : host->posted_cards) posted.push_back(c);
+            JsonValue commits_arr = JsonValue::array();
+            for (const auto& c : host->applied_commits) {
+                commits_arr.push_back(JsonValue(base64_encode(c.data(), c.size())));
+            }
+
+            JsonValue out = JsonValue::object();
+            out.set("manifest_id", JsonValue(host->manifest.id));
+            out.set("wasm_engine_mode", JsonValue(wamr_engine_mode()));
+            out.set("commit_seq", JsonValue(host->view_model.tree.commit_seq()));
+            out.set("node_count", JsonValue(static_cast<uint64_t>(host->view_model.tree.node_count())));
+            out.set("kv_count", kv_count ? JsonValue(*kv_count) : JsonValue::null());
+            out.set("posted_cards", std::move(posted));
+            out.set("layout_descriptors", host->view_model.descriptors_json());
             out.set("commits_b64", std::move(commits_arr));
             std::cout << out.dump(false) << "\n";
             return 0;
@@ -303,6 +379,7 @@ int main(int argc, char** argv) {
 
             JsonValue out = JsonValue::object();
             out.set("manifest_id", JsonValue(white_host->manifest.id));
+            out.set("wasm_engine_mode", JsonValue(wamr_engine_mode()));
             out.set("final_seq", JsonValue(seq));
             out.set("final_turn", JsonValue(turn));
             out.set("last_move", JsonValue(last_move));
@@ -394,6 +471,7 @@ int main(int argc, char** argv) {
 
         JsonValue out = JsonValue::object();
         out.set("manifest_id", JsonValue(host->manifest.id));
+        out.set("wasm_engine_mode", JsonValue(wamr_engine_mode()));
         out.set("commit_seq", JsonValue(host->view_model.tree.commit_seq()));
         out.set("node_count", JsonValue(static_cast<uint64_t>(host->view_model.tree.node_count())));
         out.set("kv_count", kv_count ? JsonValue(*kv_count) : JsonValue::null());

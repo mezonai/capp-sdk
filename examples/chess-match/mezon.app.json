@@ -5,7 +5,7 @@
   "sdk_api_version": 1,
   "min_host_version": "2.4.0",
   "ui_mode": "retained",
-  "entry": "dist/logic.bundle.js",
+  "entry": "dist/app.wasm",
   "requested_tier": "standard",
   "capabilities": {
     "kv_local_quota_mb": 2,

@@ -1,6 +1,7 @@
 node_modules/
 dist/
 native/build/
+target/
 .mezon-dev/
 *.tsbuildinfo
 *.mza

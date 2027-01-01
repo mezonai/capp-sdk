@@ -18,33 +18,83 @@ export async function startDevServer(
   let built = await buildProject(projectDir);
 
   const sandboxBootstrapJs = `
-const sandboxFrameEl = window.frameElement;
 let expectedHostOrigin = null;
+let wasmExports = null;
+let clockMs = 0;
 try {
   const qs = new URLSearchParams(window.location.search);
   const ho = qs.get("hostOrigin");
   if (ho) expectedHostOrigin = new URL(ho).origin;
 } catch {}
-window.addEventListener("message", (ev) => {
+const enc = new TextEncoder();
+const dec = new TextDecoder("utf-8", { fatal: false });
+const timers = new Map();
+function post(type, payload) {
+  window.parent.postMessage({ type, payload }, expectedHostOrigin || "*");
+}
+function readBytes(ptr, len, max) {
+  if (ptr < 0 || len < 0 || len > max) return null;
+  if (len === 0) return new Uint8Array(0);
+  const buf = wasmExports.memory.buffer;
+  if (ptr + len > buf.byteLength) return null;
+  return new Uint8Array(buf.slice(ptr, ptr + len));
+}
+window.addEventListener("message", async (ev) => {
   if (ev.source !== window.parent) return;
   if (expectedHostOrigin && ev.origin !== expectedHostOrigin) return;
-  if (!ev.data || ev.data.type !== "mezon:eval" || typeof ev.data.code !== "string") return;
-  try {
-    const blob = new Blob([ev.data.code], { type: "application/javascript" });
-    const blobUrl = URL.createObjectURL(blob);
-    const s = document.createElement("script");
-    s.src = blobUrl;
-    s.onload = () => {
-      URL.revokeObjectURL(blobUrl);
-      window.parent.postMessage({ type: "mezon:ready" }, expectedHostOrigin || ev.origin);
-    };
-    s.onerror = () => {
-      URL.revokeObjectURL(blobUrl);
-      window.parent.postMessage({ type: "mezon:error", error: "Failed to load sandbox script blob" }, expectedHostOrigin || ev.origin);
-    };
-    document.body.appendChild(s);
-  } catch (err) {
-    window.parent.postMessage({ type: "mezon:error", error: String(err) }, expectedHostOrigin || ev.origin);
+  const data = ev.data;
+  if (!data) return;
+  if (data.type === "mezon:wasm-init" && data.wasmBytes) {
+    try {
+      const mod = await WebAssembly.compile(new Uint8Array(data.wasmBytes));
+      for (const imp of WebAssembly.Module.imports(mod)) {
+        if (imp.module !== "mezon") throw new Error("Forbidden import module: " + imp.module);
+      }
+      const inst = await WebAssembly.instantiate(mod, {
+        mezon: {
+          send_commit: (p, l) => { const b = readBytes(p, l, 1048576); if (!b) return -1; post("mezon:commit", b); return 0; },
+          send_cap_call: (p, l) => { const b = readBytes(p, l, 2097152); if (!b) return -1; post("mezon:cap-call", b); return 0; },
+          send_surface_frame: (p, l) => { const b = readBytes(p, l, 262144); if (!b) return -1; post("mezon:surface2d", b); return 0; },
+          log: (lv, p, l) => { const b = readBytes(p, l, 4096); if (b) post("mezon:log", { level: lv, message: dec.decode(b) }); },
+          schedule_timer: (id, delay, rep) => {
+            const d = rep ? Math.max(50, delay) : Math.max(0, delay);
+            const h = rep
+              ? setInterval(() => wasmExports.capp_on_timer && wasmExports.capp_on_timer(id), d)
+              : setTimeout(() => { timers.delete(id); wasmExports.capp_on_timer && wasmExports.capp_on_timer(id); }, d);
+            timers.set(id, { h, rep });
+            return 1;
+          },
+          cancel_timer: (id) => {
+            const t = timers.get(id);
+            if (t) { t.rep ? clearInterval(t.h) : clearTimeout(t.h); timers.delete(id); }
+          },
+          random_bytes: (p, l) => {
+            if (p < 0 || l < 0 || l > 65536) return -1;
+            const view = new Uint8Array(wasmExports.memory.buffer, p, l);
+            crypto.getRandomValues(view);
+            return l;
+          },
+          now_ms: () => BigInt(Math.floor(performance.now() - clockMs)),
+        },
+      });
+      wasmExports = inst.exports;
+      const cfgBytes = enc.encode(JSON.stringify(data.config || {}));
+      const ptr = wasmExports.capp_alloc(cfgBytes.byteLength);
+      new Uint8Array(wasmExports.memory.buffer, ptr, cfgBytes.byteLength).set(cfgBytes);
+      wasmExports.capp_mount(ptr, cfgBytes.byteLength);
+      if (wasmExports.capp_dealloc) wasmExports.capp_dealloc(ptr, cfgBytes.byteLength);
+      post("mezon:ready", { ok: true });
+    } catch (err) {
+      post("mezon:error", String(err));
+    }
+    return;
+  }
+  if (data.type === "mezon:host-msg" && wasmExports && data.bytes) {
+    const bytes = new Uint8Array(data.bytes);
+    const ptr = wasmExports.capp_alloc(bytes.byteLength);
+    new Uint8Array(wasmExports.memory.buffer, ptr, bytes.byteLength).set(bytes);
+    wasmExports.capp_on_host_message(ptr, bytes.byteLength);
+    if (wasmExports.capp_dealloc) wasmExports.capp_dealloc(ptr, bytes.byteLength);
   }
 });
 `;
@@ -69,10 +119,10 @@ window.addEventListener("message", (ev) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
     try {
       const reqUrl = new URL(req.url ?? "/", "http://127.0.0.1");
-      if (reqUrl.pathname === "/bundle.js") {
+      if (reqUrl.pathname === "/app.wasm") {
         built = await buildProject(projectDir);
-        res.writeHead(200, { "Content-Type": "application/javascript; charset=utf-8" });
-        res.end(fs.readFileSync(built.bundleJsPath, "utf8"));
+        res.writeHead(200, { "Content-Type": "application/wasm" });
+        res.end(fs.readFileSync(built.entryPath));
         return;
       }
       if (reqUrl.pathname === "/app.mza") {
@@ -95,9 +145,9 @@ window.addEventListener("message", (ev) => {
     res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
     res.end(`<!doctype html>
 <html>
-  <head><meta charset="utf-8"><title>Mezon Dev Simulator — ${built.manifest.id}</title></head>
+  <head><meta charset="utf-8"><title>Mezon Wasm Dev Simulator — ${built.manifest.id}</title></head>
   <body>
-    <h1>Mezon Dev Simulator (${built.manifest.id}@${built.manifest.version})</h1>
+    <h1>Mezon Wasm Dev Simulator (${built.manifest.id}@${built.manifest.version})</h1>
     <div>
       <label>Viewport: <select id="vp"><option>regular</option><option>compact</option></select></label>
       <label>Theme: <select id="theme"><option>light</option><option>dark</option><option>high-contrast</option></select></label>
@@ -106,7 +156,7 @@ window.addEventListener("message", (ev) => {
     </div>
     <iframe id="sandbox" sandbox="allow-scripts" src="${sandboxUrl}/" style="display:none"></iframe>
     <div id="mount"></div>
-    <pre id="inspector">Retained Tree & Wire Patch Inspector ready</pre>
+    <pre id="inspector">Retained Tree &amp; Wire Patch Inspector ready (Wasm guest: /app.wasm)</pre>
   </body>
 </html>`);
   });

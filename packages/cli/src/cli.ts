@@ -21,8 +21,12 @@ async function main(): Promise<void> {
     case "init": {
       const target = path.resolve(cwd, args[0] ?? ".");
       const appId = getArg(args, "--id") ?? "ai.mezon.sample-app";
-      initProject(target, appId);
-      console.log(`Initialized capp in ${target}`);
+      const langRaw = getArg(args, "--lang") ?? "rust";
+      if (langRaw !== "rust" && langRaw !== "c") {
+        throw new Error(`Unsupported --lang '${langRaw}' (expected 'rust' or 'c')`);
+      }
+      initProject(target, appId, langRaw);
+      console.log(`Initialized ${langRaw} Wasm capp in ${target}`);
       break;
     }
     case "build": {

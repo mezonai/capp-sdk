@@ -28,6 +28,8 @@ import {
   SANDBOX_CSP,
   SANDBOX_IFRAME_ATTRS,
   ShadowDomRenderer,
+  WasmCappSandbox,
+  WasmSandboxError,
   WebViewStageError,
   WebViewStageManager,
   buildSandboxCsp,
@@ -45,7 +47,7 @@ function makeManifest(): CappManifest {
     sdk_api_version: 1,
     min_host_version: "2.4.0",
     ui_mode: "retained",
-    entry: "dist/logic.bundle.js",
+    entry: "dist/app.wasm",
     requested_tier: "standard",
     capabilities: {
       kv_local_quota_mb: 1,
@@ -301,12 +303,15 @@ test("browser-pure host entry has zero node: imports, classifies capp URLs, and 
   assert.equal(browserMod.resolveCappFetchUrl("capp://apps.mezon.ai/standup"), "https://apps.mezon.ai/standup");
 
   const mza = packMza(makeManifest(), [
-    { path: "dist/logic.bundle.js", data: new TextEncoder().encode("console.log('browser');") },
+    { path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]) },
   ]);
   assert.equal(await browserMod.verifyMzaDigestBrowser(mza), true);
   const parsed = browserMod.parseMzaBrowser(mza, (slice, max) => new Uint8Array(zlib.zstdDecompressSync(slice, { maxOutputLength: max })));
   assert.equal(parsed.manifest.id, "ai.mezon.web-test");
-  assert.equal(parsed.readText("dist/logic.bundle.js"), "console.log('browser');");
+  assert.deepEqual(
+    Array.from(parsed.readFile("dist/app.wasm")),
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  );
 
   const win = new Window();
   const doc = win.document as unknown as Document;
@@ -972,20 +977,26 @@ test("P0/P1/P2 regressions: fzstd browser openMzaBrowser, IPv6 SSRF filters, KV 
   // 1. parseMzaBrowser works without external zlib callback via fzstd, and openMzaBrowser verifies Ed25519 & SHA-256
   const devKp = generateEd25519KeyPair();
   const unsigned = packMza(makeManifest(), [
-    { path: "dist/logic.bundle.js", data: new TextEncoder().encode("console.log('fzstd-ok');"), compress: true },
+    { path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), compress: true },
   ]);
   const signed = signMza(unsigned, {
     developerPrivateKeyHex: devKp.privateKeyHex,
     developerPublicKeyHex: devKp.publicKeyHex,
   });
   const parsedDefault = browserMod.parseMzaBrowser(signed);
-  assert.equal(parsedDefault.readText("dist/logic.bundle.js"), "console.log('fzstd-ok');");
+  assert.deepEqual(
+    Array.from(parsedDefault.readFile("dist/app.wasm")),
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  );
 
   const opened = await browserMod.openMzaBrowser(signed, {
     trustedDeveloperKeys: new Map([[devKp.keyIdHex, devKp.publicKeyHex]]),
     requireDeveloperSig: true,
   });
-  assert.equal(opened.readText("dist/logic.bundle.js"), "console.log('fzstd-ok');");
+  assert.deepEqual(
+    Array.from(opened.readFile("dist/app.wasm")),
+    [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  );
 
   // Untrusted key rejected
   await assert.rejects(
@@ -1111,4 +1122,162 @@ test("P0/P1/P2 regressions: fzstd browser openMzaBrowser, IPv6 SSRF filters, KV 
   assert.equal(colEl.children.length, 2);
   assert.equal((colEl.children[0] as HTMLElement).dataset.nodeId, "2");
   assert.equal((colEl.children[1] as HTMLElement).dataset.nodeId, "4");
+});
+
+test("WasmCappSandbox enforces mezon import isolation, runs mount/event/timer ABI, and BrowserCappHost handles CapId.COMPUTE", async () => {
+  const leb = (n: number): number[] => {
+    const out: number[] = [];
+    let v = n >>> 0;
+    do {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v) b |= 0x80;
+      out.push(b);
+    } while (v);
+    return out;
+  };
+  const str = (s: string): number[] => {
+    const b = Array.from(new TextEncoder().encode(s));
+    return [...leb(b.length), ...b];
+  };
+  const sec = (id: number, body: number[]): number[] => [id, ...leb(body.length), ...body];
+
+  // Minimal guest Wasm: imports mezon.log(i32, i32, i32) & mezon.schedule_timer(i32,i32,i32)->i32;
+  // exports memory, capp_alloc, capp_mount, capp_on_host_message, capp_on_timer.
+  const msgBytes = Array.from(new TextEncoder().encode("HELLO_WASM"));
+  const wasmBytes = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [
+      4,
+      0x60, 3, 0x7f, 0x7f, 0x7f, 0,       // 0: (i32,i32,i32)->()
+      0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 1: (i32,i32,i32)->i32
+      0x60, 1, 0x7f, 1, 0x7f,             // 2: (i32)->i32
+      0x60, 2, 0x7f, 0x7f, 0,             // 3: (i32,i32)->()
+    ]),
+    ...sec(2, [
+      2,
+      ...str("mezon"), ...str("log"), 0, 0,
+      ...str("mezon"), ...str("schedule_timer"), 0, 1,
+    ]),
+    ...sec(3, [4, 2, 3, 3, 0]),
+    ...sec(5, [1, 0, 1]),
+    ...sec(6, [1, 0x7f, 1, 0x41, 0x80, 0x08, 0x0b]), // bump global = 1024
+    ...sec(7, [
+      5,
+      ...str("memory"), 2, 0,
+      ...str("capp_alloc"), 0, 2,
+      ...str("capp_mount"), 0, 3,
+      ...str("capp_on_host_message"), 0, 4,
+      ...str("capp_on_timer"), 0, 5,
+    ]),
+    ...sec(10, [
+      4,
+      ...leb(11).concat([0, 0x23, 0, 0x23, 0, 0x20, 0, 0x6a, 0x24, 0, 0x0b]), // capp_alloc
+      ...leb(17).concat([0, 0x41, 1, 0x41, 64, 0x41, msgBytes.length, 0x10, 0, 0x41, 1, 0x41, 200, 0x41, 0, 0x10, 1, 0x1a, 0x0b]),
+      ...leb(2).concat([0, 0x0b]),
+      ...leb(9).concat([0, 0x41, 1, 0x41, 64, 0x41, msgBytes.length, 0x10, 0, 0x0b]),
+    ]),
+    ...sec(11, [1, 0, 0x41, 64, 0x0b, ...leb(msgBytes.length), ...msgBytes]),
+  ]);
+  // Re-encode mount length properly (19 bytes)
+  const mountBody = [0, 0x41, 1, 0x41, 0xc0, 0x00, 0x41, msgBytes.length, 0x10, 0, 0x41, 1, 0x41, 0xc8, 0x01, 0x41, 0, 0x10, 1, 0x1a, 0x0b];
+  const validGuestWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [
+      5,
+      0x60, 3, 0x7f, 0x7f, 0x7f, 0,       // 0: log
+      0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, // 1: schedule_timer
+      0x60, 1, 0x7f, 1, 0x7f,             // 2: capp_alloc
+      0x60, 2, 0x7f, 0x7f, 0,             // 3: mount/msg
+      0x60, 1, 0x7f, 0,                   // 4: on_timer
+    ]),
+    ...sec(2, [
+      2,
+      ...str("mezon"), ...str("log"), 0, 0,
+      ...str("mezon"), ...str("schedule_timer"), 0, 1,
+    ]),
+    ...sec(3, [4, 2, 3, 3, 4]),
+    ...sec(5, [1, 0, 1]),
+    ...sec(6, [1, 0x7f, 1, 0x41, 0x80, 0x08, 0x0b]),
+    ...sec(7, [
+      5,
+      ...str("memory"), 2, 0,
+      ...str("capp_alloc"), 0, 2,
+      ...str("capp_mount"), 0, 3,
+      ...str("capp_on_host_message"), 0, 4,
+      ...str("capp_on_timer"), 0, 5,
+    ]),
+    ...sec(10, [
+      4,
+      ...leb(11), 0, 0x23, 0, 0x23, 0, 0x20, 0, 0x6a, 0x24, 0, 0x0b,
+      ...leb(mountBody.length), ...mountBody,
+      ...leb(2), 0, 0x0b,
+      ...leb(11), 0, 0x41, 1, 0x41, 0xc0, 0x00, 0x41, msgBytes.length, 0x10, 0, 0x0b,
+    ]),
+    ...sec(11, [1, 0, 0x41, 0xc0, 0x00, 0x0b, ...leb(msgBytes.length), ...msgBytes]),
+  ]);
+  void wasmBytes;
+
+  assert.match(SANDBOX_CSP, /wasm-unsafe-eval/);
+
+  const sandbox = await WasmCappSandbox.create(validGuestWasm);
+  sandbox.mount({
+    instanceId: "w-1",
+    platform: "web",
+    hostVersion: "2.4.0",
+    supportedFeatures: ["surface2d"],
+    user: { scopedId: "u-1", displayName: "Alice" },
+    channel: { scopedId: "c-1", type: "channel" },
+  });
+  assert.equal(sandbox.logs.length, 1);
+  assert.equal(sandbox.logs[0]?.message, "HELLO_WASM");
+  assert.equal(sandbox.nextTimerDelayMs(), 200);
+  assert.equal(sandbox.tickTimers(200), 1);
+  assert.equal(sandbox.logs.length, 2);
+
+  // Reject non-"mezon" import module
+  const badImportWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [1, 0x60, 0, 0]),
+    ...sec(2, [1, ...str("env"), ...str("evil"), 0, 0]),
+  ]);
+  await assert.rejects(() => WasmCappSandbox.create(badImportWasm), WasmSandboxError);
+
+  // BrowserCappHost handles CapId.COMPUTE
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+  const hostEl = doc.createElement("div");
+  const outbound: Uint8Array[] = [];
+  const computeManifest: CappManifest = {
+    ...makeManifest(),
+    integrity: { hash_algorithm: "sha256", wasm_compute: "dist/sim.wasm" },
+  };
+  const bHost = new BrowserCappHost(hostEl, computeManifest, (b) => outbound.push(b), {
+    wasmRunner: {
+      invoke: (fnName, input) => {
+        assert.equal(fnName, "echo");
+        return input.map((b) => b ^ 0x55);
+      },
+    },
+  });
+  await bHost.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 42,
+      capId: CapId.COMPUTE,
+      methodId: 1,
+      userGestureToken: 0n,
+      payload: JSON.stringify({ fnName: "echo", inputBase64: btoa("abc") }),
+    })
+  );
+  const resMsg = decodeControlMessage(outbound[0]!);
+  assert.equal(resMsg.type, ControlMsgType.CAP_RESULT);
+  if (resMsg.type === ControlMsgType.CAP_RESULT) {
+    assert.equal(resMsg.status, CapStatus.OK);
+    const outBin = atob(JSON.parse(resMsg.payload).outputBase64);
+    assert.deepEqual(
+      Array.from(outBin, (c) => c.charCodeAt(0)),
+      [97 ^ 0x55, 98 ^ 0x55, 99 ^ 0x55]
+    );
+  }
 });

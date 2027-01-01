@@ -1,44 +1,66 @@
-# Mezon Capp SDK (`@mezon/capp-sdk`)
+# Mezon Capp SDK (WebAssembly Hybrid Runtime)
 
-> **Golden Rule:** Share 1 UI contract, 1 SDK, and 1 bundle format — never share 1 renderer.
+> **Golden Rule:** Share 1 UI contract, 1 Wasm ABI (`mezon_capp_v1`), and 1 bundle format — never share 1 renderer.
 
-`@mezon/capp-sdk` lets developers build interactive, capability-scoped **Mezon Channel Apps (Capps)** once in TypeScript/TSX and run them natively inside Mezon across **Web**, **Desktop (Rust GPUI)**, **Android**, and **iOS** without embedding per-panel WebViews.
+Mezon Channel Apps (Capps) compile **Rust**, **C**, or **C++** to compact **Core WebAssembly** (`dist/app.wasm`) packaged in signed `.mza` bundles, and run natively across **Web**, **Desktop (Rust GPUI)**, **Android**, and **iOS** without embedding per-panel WebViews.
+
+---
+
+## Option 2 Hybrid Wasm Execution Model
+
+| Platform / Arch | Engine | Engine Mode (`mza_host_wasm_engine_mode()`) | Notes |
+| :--- | :--- | :--- | :--- |
+| **Desktop & Android (`x86_64` / `AMD_64`, non-Windows)** | **WAMR 2.4.6** | `wamr-fast-jit` | Fast-JIT enabled with lazy compilation + `WAMR_BUILD_THREAD_MGR=1` watchdog suspend checks. |
+| **iOS (all arches) & `-DMEZON_WASM_FORCE_INTERP=ON`** | **WAMR 2.4.6** | `wamr-fast-interp` | **Zero JIT sources or symbols compiled or linked** (App Store 2.5.2 & 4.7 aligned). |
+| **Desktop & Android (`arm64` / `arm` / Windows)** | **WAMR 2.4.6** | `wamr-fast-interp` | WAMR 2.4.6 has no Fast-JIT backend on these targets; uses Fast-Interpreter with zero JIT. |
+| **Web (Browser)** | **Browser `WebAssembly`** | Native browser Wasm | Runs inside a cookie-less cross-origin sandboxed `<iframe>` (`CSP 'wasm-unsafe-eval'`). |
+
+Full-featured 3D/WebGL/WebGPU games continue to use `"ui_mode": "webview"` with `.html` entries in a dedicated single-active stage/modal container.
 
 ---
 
 ## Quick Start
 
 ```bash
-# 1. Scaffold a new Channel App
-npx @mezon/capp-cli init my-poll-app --id ai.mezon.my-poll
-cd my-poll-app && npm install
+# 1. Scaffold a new Channel App (Rust by default, or --lang c)
+npx @mezon/capp-cli init my-poll-app --id ai.mezon.my-poll --lang rust
+# or C/C++:
+npx @mezon/capp-cli init my-counter --id ai.mezon.my-counter --lang c
 
-# 2. Validate & run locally
-npx capp-cli doctor .
-npx capp-cli dev . --port 4310
+# 2. Build & validate locally (requires Rust wasm32-unknown-unknown or clang + lld/rust-lld)
+node packages/cli/dist/src/cli.js build my-poll-app
+node packages/cli/dist/src/cli.js doctor my-poll-app
+node packages/cli/dist/src/cli.js dev my-poll-app --port 4310
 
-# 3. Build & sign a distributable .mza bundle
-npx capp-cli build .
-npx capp-cli keygen --out dev.key.json
-npx capp-cli sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
+# 3. Sign a distributable .mza bundle
+node packages/cli/dist/src/cli.js keygen --out dev.key.json
+node packages/cli/dist/src/cli.js sign my-poll-app/dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out my-poll-app/dist/ai.mezon.my-poll.signed.mza
 ```
 
 Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)**.
 
 ---
 
-## Packages
+## Guest SDKs & Packages
 
+### Guest Wasm SDKs (Authoring Retained Capps)
+| SDK | Language | Location |
+| :--- | :--- | :--- |
+| **`mezon-capp-sdk`** | Rust (`wasm32-unknown-unknown`, zero deps) | [`sdks/rust/mezon-capp-sdk/`](sdks/rust/mezon-capp-sdk) |
+| **`mezon_capp.h`** | Freestanding C11 / C++17 single header | [`sdks/c/mezon_capp.h`](sdks/c/mezon_capp.h) |
+
+### TypeScript Host & Tooling Packages
 | Package | Description |
 | :--- | :--- |
-| [`@mezon/capp-sdk`](packages/sdk) | TypeScript/TSX authoring API (`defineApp`, `createSignal`, `<For>`, `ctx.caps`) |
-| [`@mezon/capp-cli`](packages/cli) | Developer CLI (`capp-cli init`, `dev`, `build`, `sign`, `keygen`, `doctor`) |
-| [`@mezon/capp-runtime`](packages/runtime) | Retained UI tree reconciler, patch coalescing, and handler dispatch |
-| [`@mezon/capp-wire`](packages/wire) | Versioned little-endian binary TLV Wire v1 (`MZUI`/`MZMS`) codec |
-| [`@mezon/capp-bundle`](packages/bundle) | Signed indexed `.mza` (`MZA1`/`MZAS`) archive packer, reader, and manifest validator |
-| [`@mezon/capp-host-web`](packages/host-web) | Web Shadow DOM renderer, capability broker, and browser-pure host export |
+| [`@mezon/capp-cli`](packages/cli) | Developer CLI (`capp-cli init --lang rust\|c`, `dev`, `build`, `sign`, `keygen`, `doctor`) |
+| [`@mezon/capp-host-web`](packages/host-web) | Web `WasmCappSandbox`, Shadow DOM renderer, capability broker, and browser-pure host export |
+| [`@mezon/capp-bundle`](packages/bundle) | Signed indexed `.mza` (`MZA1`/`MZAS`) archive packer, reader, and manifest validator (enforces `.wasm` in retained mode) |
+| [`@mezon/capp-wire`](packages/wire) | Versioned little-endian binary TLV Wire v1 (`MZUI`/`MZMS`/`MZ2D`) codec |
+| [`@mezon/capp-studio`](packages/studio) | Local build, dual-signing, QR packaging, and Mezon registry helper UI |
+| [`@mezon/capp-sdk`](packages/sdk) | Server auth helpers (`@mezon/capp-sdk/auth`: `verifyMezonWebAppData`, `generateMezonWebAppData`) and legacy TS types |
+| [`@mezon/capp-runtime`](packages/runtime) | Retained UI tree helper package kept for compatibility and unit tests |
 
-Native host runtime modules live under [`native/`](native/) (pure C/C++17 + vendored `QuickJS-ng`, C++ Flexbox layout, Core Wasm MVP fuel-metered interpreter, `.mza` reader, and AES-256-GCM KV), and mobile reference adapters under [`hosts/`](hosts/) (Swift direct C import on iOS and Kotlin/JNA on Android) both consume the single C-FFI ABI in [`mezon_capp_ffi.h`](include/mezon_capp_ffi.h) with zero JNI shims.
+Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAMR-2.4.6` fetched via CMake, C++ Flexbox layout, zero-import `WasmComputeEngine`, `.mza` reader, and AES-256-GCM KV), and mobile reference adapters under [`hosts/`](hosts/) (Swift direct C import on iOS and Kotlin/JNA on Android) consume the single C-FFI ABI in [`mezon_capp_ffi.h`](include/mezon_capp_ffi.h) (including additive `mza_host_wasm_engine_mode()`).
 
 ---
 
@@ -46,23 +68,23 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + vend
 
 ```text
 +------------------------------------------------------------------------------+
-| Authoring Layer: @mezon/capp-sdk                                             |
-|  - Layer 1: Fine-grained reactive TSX + Signals (closure-bound handler IDs)  |
-|  - Layer 0: Retained tree & binary patch emitter (@mezon/capp-runtime)       |
-|  - Compute: Optional Core Wasm compute module (narrow typed-array ABI)       |
+| Guest Authoring: Rust (mezon-capp-sdk) | C/C++ (mezon_capp.h)                |
+|  - Compiles to Core Wasm (dist/app.wasm) using mezon_capp_v1 ("mezon") ABI   |
+|  - Compute: Optional zero-import Core Wasm module (integrity.wasm_compute)   |
 +------------------------------------------------------------------------------+
                                       |
               Signed Indexed .mza Bundle (Zstd Chunks + TOC)
       (Developer Ed25519 + Mezon Registry Countersignature + SHA-256)
                                       v
 +------------------------------------------------------------------------------+
-| Isolated Sandbox Runtime (Zero DOM, Capability-Scoped via ctx.caps, Metered) |
-|  - Web: Cross-Origin Sandboxed <iframe> (CSP connect-src 'none' + Watchdog)  |
-|  - Desktop / Android / iOS: QuickJS-ng / JSC Worker (Metered + Watchdog)     |
+| Isolated Wasm Sandbox (Zero DOM, Only "mezon" Imports, Memory + Watchdog)    |
+|  - Web: Cross-Origin Sandboxed <iframe> (CSP 'wasm-unsafe-eval', connect 'none')
+|  - Desktop & Android (x86_64): WAMR 2.4.6 Fast-JIT (wamr-fast-jit)           |
+|  - iOS / ARM64 / Windows: WAMR 2.4.6 Fast-Interpreter (wamr-fast-interp)     |
 +------------------------------------------------------------------------------+
           |                                                       |
    Bi-Directional TLV Binary Wire Protocol            Side-Channel Binary Ring
-   (UI Patch Stream <-> Host Events / Cap RPC)        (surface2d Draw Commands)
+   (MZUI Patch Stream <-> MZMS Events / Cap RPC)      (MZ2D Draw Commands)
    + Credit-Based Backpressure (No Idle Vsync)
           v                                                       v
 +---------------------------------------------+   +----------------------------+
@@ -86,21 +108,23 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + vend
 
 | Document | Description |
 | :--- | :--- |
-| **[Getting Started Guide](docs/getting-started.md)** | **Start here:** install, scaffold, write TSX, check with `doctor`, run `dev`, build `.mza`, sign, and launch in Mezon clients. |
-| [Architecture & Platform Runtimes](docs/architecture.md) | `retained` vs `webview` `ui_mode`, 4-target runtime matrix, sandbox isolation, storage encryption, and lifecycle rules. |
-| [TypeScript SDK & UI Specification](docs/sdk-and-ui-spec.md) | Reactive TSX/Signals API, `ctx.caps` object-capability security, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
-| [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`), TLV props, atomic commits, credits, and DoS limits. |
-| [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, two-layer Ed25519 trust + kill-switch. |
-| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Verification tooling, `capp-cli`, cross-platform conformance suite, telemetry, and design traceability. |
+| **[Getting Started Guide](docs/getting-started.md)** | **Start here:** install toolchains, scaffold Rust or C Capps, validate with `doctor`, build `.mza`, sign, and run locally. |
+| [Architecture & Platform Runtimes](docs/architecture.md) | Option 2 Hybrid WAMR execution modes, App Store 2.5.2/4.7 compliance, Android W^X, `retained` vs `webview`, sandbox isolation, and storage encryption. |
+| [Guest SDKs & UI Specification](docs/sdk-and-ui-spec.md) | Rust `mezon-capp-sdk`, C/C++ `mezon_capp.h`, `mezon_capp_v1` Wasm ABI, capabilities, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
+| [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`/`MZ2D`), TLV props, atomic commits, credits, and DoS limits. |
+| [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, Wasm import/memory validation, two-layer Ed25519 trust + kill-switch. |
+| [Rollout, Tooling & Traceability](docs/rollout-and-tooling.md) | Verification tooling, `capp-cli`, cross-platform WAMR conformance suite, telemetry, and design traceability. |
 
 ---
 
 ## Examples
 
-| Example | Description |
-| :--- | :--- |
-| [Standup Bot](examples/standup-bot/src/app.tsx) | Minimal counter & standup note Capp demonstrating `createSignal`, `<For>`, `ctx.caps.kv`, and gesture-gated `ctx.caps.chat.postCard`. |
-| [Team Poll & Voting](examples/team-poll/README.md) | Full-featured Capp exercising `<scrollList>`, `<switch>`, `<modal>`, `<image src="asset://...">`, `<icon>`, `<divider>`, `<spacer>`, `inputRef`, `ctx.caps.kv`, `ctx.caps.auth`, `ctx.caps.net`, and `ctx.caps.chat`. |
+| Example | Language | Description |
+| :--- | :--- | :--- |
+| [Standup Bot](examples/standup-bot/src/lib.rs) | Rust | Minimal counter & Vietnamese standup note Capp with `CapClient::kv_*` and gesture-gated `chat_post_card`. |
+| [Counter C](examples/counter-c/README.md) | C | Freestanding single-header `mezon_capp.h` counter with KV persistence and gesture-gated chat card posting. |
+| [Team Poll & Voting](examples/team-poll/README.md) | Rust | `<scrollList>`, `<switch>`, `<modal>`, `<image src="asset://...">`, `<icon>`, IME-safe `<input>`, KV, EdDSA JWT auth + HTTPS sync, and chat cards. |
+| [Chess Match](examples/chess-match/README.md) | Rust | Full turn-based chess rules, host-session auto-login + 401 refresh, 1500 ms timer polling, remote `<videoTile>`, and private SFU voice room controls. |
 
 ---
 

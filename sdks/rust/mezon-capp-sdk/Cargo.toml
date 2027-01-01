@@ -1,0 +1,11 @@
+[package]
+name = "mezon-capp-sdk"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Guest Wasm SDK for Mezon Channel Apps (Capps)"
+
+[lib]
+crate-type = ["rlib"]
+
+[dependencies]

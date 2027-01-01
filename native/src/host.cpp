@@ -218,7 +218,7 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
     MzaReader reader = open_mza(mza_bytes, mza_len, open_opts);
     CappManifest manifest = reader.manifest;
     EffectiveHostBudgets budgets = reader.budgets;
-    std::string entry_js = reader.read_text(manifest.entry);
+    std::vector<uint8_t> entry_wasm = reader.read_file(manifest.entry);
 
     InMemoryKeyring default_keyring;
     KeyringProvider& kr = keyring ? *keyring : default_keyring;
@@ -254,10 +254,10 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
     }
     CappViewModel view_model(limits, cfg.viewport_width, cfg.viewport_height);
 
-    auto sandbox = std::make_unique<QuickJsSandbox>(
+    auto sandbox = std::make_unique<WasmSandbox>(
+        std::move(entry_wasm),
         budgets.ceilings.max_heap_mb * 1024 * 1024,
         budgets.ceilings.tick_timeout_ms);
-    sandbox->eval_script(entry_js, manifest.entry.c_str());
 
     std::vector<std::string> supported_features{"surface2d"};
     if (wasm_engine.has_value()) supported_features.emplace_back("wasm_compute");

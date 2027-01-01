@@ -16,17 +16,33 @@ jobs:
           node-version: "20"
           cache: "npm"
 
-      - name: Install native C/C++ build dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake build-essential pkg-config libssl-dev libzstd-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install native C/C++ and Wasm build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential clang lld pkg-config libssl-dev libzstd-dev
 
       - name: Install npm dependencies
         run: npm ci
 
-      - name: Build TypeScript & native C/C++ targets
+      - name: Build TypeScript & native C/C++ WAMR targets
         run: npm run build
 
-      - name: Run TS, native C/C++, and Conformance test suites
+      - name: Run TS, native WAMR Fast-JIT, and Conformance test suites
         run: npm test
+
+      - name: Verify iOS-parity WAMR Fast-Interpreter build (zero JIT symbols)
+        run: |
+          cmake -S native -B /tmp/mezon-capp-interp-build -DCMAKE_BUILD_TYPE=Release \
+            -DMEZON_WASM_FORCE_INTERP=ON -DMEZON_WAMR_ROOT="$(pwd)/native/build/_deps/wamr-src"
+          cmake --build /tmp/mezon-capp-interp-build --parallel
+          /tmp/mezon-capp-interp-build/mezon_capp_native_tests
+          if nm /tmp/mezon-capp-interp-build/libmezon_capp_ffi_static.a | grep -i "fast_jit"; then
+            echo "ERROR: fast_jit symbol leaked into interpreter-only build!"
+            exit 1
+          fi
+          rm -rf /tmp/mezon-capp-interp-build
 
       - name: Verify npm publish tarballs
         run: |

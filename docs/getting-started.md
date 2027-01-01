@@ -1,125 +1,129 @@
 # Getting Started: Build Your First Mezon Channel App (Capp)
 
-A **Mezon Channel App (Capp)** is a sandboxed TypeScript/TSX app compiled into a single signed `.mza` archive that renders natively across **Mezon Web**, **Desktop (GPUI)**, **Android**, and **iOS** without per-panel WebViews.
+A **Mezon Channel App (Capp)** compiles **Rust**, **C**, or **C++** into a compact Core WebAssembly binary (`dist/app.wasm`), packaged in a signed `.mza` archive that renders natively across **Mezon Web**, **Desktop (GPUI)**, **Android**, and **iOS** via the Option 2 Hybrid WAMR runtime.
 
 ---
 
 ## 1. Prerequisites
 
 - **Node.js >= 20.0.0** and **npm**
-- **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL**, and **Zstd** (for building the native C/C++17 `libmezon_capp_ffi` runtime & running conformance tests)
+- **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** (for building `native/` with `WAMR-2.4.6` and running conformance tests)
+- **Rust** with the `wasm32-unknown-unknown` target (for Rust Capps):
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  ```
+- **Clang** and **LLD** (`wasm-ld`, or `rust-lld` bundled with Rust) (for freestanding C/C++ Capps)
 
 ---
 
-## 2. Option A — Install From npm (Standalone App Project)
+## 2. Scaffold a New Capp (`--lang rust` or `--lang c`)
 
-Scaffold a standalone Channel App project and install dependencies:
+From the repository root (after `npm run build`):
 
 ```bash
-npx @mezon/capp-cli init my-poll-app --id ai.mezon.my-poll
-cd my-poll-app
-npm install
+# Rust (default)
+node packages/cli/dist/src/cli.js init my-poll-app --id ai.mezon.my-poll --lang rust
+
+# Or freestanding C11
+node packages/cli/dist/src/cli.js init my-counter --id ai.mezon.my-counter --lang c
 ```
 
-This creates:
-- `mezon.app.json` — Declarative capability manifest (zero ambient authority)
-- `src/app.tsx` — Entry TSX component using `@mezon/capp-sdk`
+Rust scaffold contents:
+- `mezon.app.json` — Declarative capability manifest (`"ui_mode": "retained"`, `"entry": "dist/app.wasm"`)
+- `Cargo.toml` — `cdylib` crate depending on `mezon-capp-sdk` with `opt-level = "z"`, `lto = true`, `codegen-units = 1`
+- `src/lib.rs` — Guest app implementing `Capp` and exported via `export_capp!(...)`
 - `assets/icon.png` — App icon referenced via `asset://assets/icon.png`
-- `package.json`, `tsconfig.json`, and `.gitignore`
+
+C scaffold contents:
+- `mezon.app.json` — Declarative capability manifest (`"entry": "dist/app.wasm"`)
+- `src/app.c` — Freestanding C11 guest app including `mezon_capp.h` with a static `MzaCommit g_commit;` buffer
+- `assets/icon.png` — App icon
 
 ---
 
-## 3. Option B — Develop Directly From This Repository
+## 3. Build, Doctor, Sign & Dev Server
 
 ```bash
-git clone https://github.com/mezonai/capp-sdk.git
-cd capp-sdk
-npm install
-npm run build
-npm test
+# 1. Build dist/app.wasm and pack dist/<id>.mza
+node packages/cli/dist/src/cli.js build my-poll-app
 
-# Create a project or try the built-in examples
-node packages/cli/dist/src/cli.js doctor examples/team-poll
-node packages/cli/dist/src/cli.js build examples/team-poll --out /tmp/team-poll.mza
+# 2. Validate manifest, Wasm magic, imports (only "mezon"), exports, and memory limits
+node packages/cli/dist/src/cli.js doctor my-poll-app
+
+# 3. Launch local dual-origin Wasm simulator (/app.wasm, /app.mza, /manifest.json)
+node packages/cli/dist/src/cli.js dev my-poll-app --port 4310
+
+# 4. Generate Ed25519 keys and sign the .mza archive
+node packages/cli/dist/src/cli.js keygen --out dev.key.json
+node packages/cli/dist/src/cli.js sign \
+  my-poll-app/dist/ai.mezon.my-poll.mza \
+  --dev-key dev.key.json \
+  --out my-poll-app/dist/ai.mezon.my-poll.signed.mza
 ```
+
+> **Note on `build`:** Rust projects automatically compile via `cargo build --target wasm32-unknown-unknown --release` (reusing `<repoRoot>/target` unless `CARGO_TARGET_DIR` is set). C/C++ projects compile via `clang --target=wasm32 -nostdlib -O2 -mbulk-memory` and link with `wasm-ld` (falling back to `rust-lld -flavor wasm`) with `-z stack-size=262144`.
 
 ---
 
-## 4. Authoring Model (`@mezon/capp-sdk`)
+## 4. Minimal Rust Guest Example (`mezon-capp-sdk`)
 
-Channel Apps use fine-grained reactive signals (`createSignal`, `<For>`) and 17 cross-platform UI primitives (`<column>`, `<row>`, `<stack>`, `<spacer>`, `<divider>`, `<scrollList>`, `<text>`, `<richText>`, `<image>`, `<icon>`, `<button>`, `<input>`, `<switch>`, `<modal>`, `<popover>`, `<surface2d>`, `<videoTile>`).
+```rust
+use mezon_capp_sdk::{
+    export_capp, Capp, CommitBuilder, EventKind, HostMessage, MountConfig, NodeKind, PropId,
+    PropList, TokenId,
+};
 
-Every external effect runs through explicitly granted capability handles on `ctx.caps` (not browser globals like `window`, `document`, or raw `fetch`):
+#[derive(Default)]
+struct CounterApp {
+    commit_seq: u32,
+    ack_event_seq: u32,
+    count: i32,
+}
 
-```tsx
-import { defineApp, createSignal, For } from "@mezon/capp-sdk";
+impl CounterApp {
+    fn next_commit(&mut self) -> CommitBuilder {
+        self.commit_seq += 1;
+        CommitBuilder::new(self.commit_seq, self.ack_event_seq)
+    }
+}
 
-export default defineApp({
-  setup(ctx) {
-    const [items, setItems] = createSignal(["Coffee", "Tea"]);
-    const [draft, setDraft] = createSignal("");
+impl Capp for CounterApp {
+    fn mount(&mut self, _cfg: &MountConfig) {
+        let mut c = self.next_commit();
+        c.create_node(1, NodeKind::Column, 0, 0)
+            .patch_props(1, PropList::new().gap(TokenId::SpaceMd).padding(TokenId::SpaceMd).width_fill())
+            .create_node(2, NodeKind::Text, 1, 0)
+            .patch_props(2, PropList::new().token(PropId::Variant, TokenId::TypeTitle))
+            .set_text(2, "Count: 0", 0)
+            .create_node(3, NodeKind::Button, 1, 1)
+            .patch_props(3, PropList::new().label("+1").variant("primary"))
+            .bind_handler(3, EventKind::Press, 1);
+        c.send();
+    }
 
-    ctx.onMount(async () => {
-      const saved = await ctx.caps.kv.get("items");
-      if (saved) {
-        try {
-          setItems(JSON.parse(saved));
-        } catch {}
-      }
-    });
+    fn on_message(&mut self, msg: HostMessage) {
+        if let HostMessage::UiEvent(ev) = msg {
+            self.ack_event_seq = ev.event_seq;
+            if ev.handler_id == 1 {
+                self.count += 1;
+                let mut c = self.next_commit();
+                c.set_text(2, &format!("Count: {}", self.count), 0);
+                c.send();
+            }
+        }
+    }
+}
 
-    const addOption = async () => {
-      const next = draft().trim();
-      if (!next) return;
-      const updated = [...items(), next];
-      setItems(updated);
-      setDraft("");
-      await ctx.caps.kv.set("items", JSON.stringify(updated));
-    };
-
-    return () => (
-      <column gap="md" padding="md" surface="card" radius="lg" width="fill">
-        <text value={`Hi ${ctx.user.displayName}`} variant="title" tone="primary" />
-
-        <row gap="sm" width="fill">
-          <input
-            placeholder="Add option..."
-            onChange={(v) => setDraft(v)}
-            onSubmit={addOption}
-          />
-          <button label="Add" variant="primary" onPress={addOption} />
-        </row>
-
-        <For each={items} keyFn={(item) => item}>
-          {(item) => <text value={item} />}
-        </For>
-
-        <button
-          label="Share to Channel"
-          onPress={() =>
-            ctx.caps.chat.postCard({
-              title: "Poll Options",
-              subtitle: items().join(", "),
-            })
-          }
-        />
-      </column>
-    );
-  },
-});
+export_capp!(CounterApp);
 ```
 
-### Key Authoring Rules
-1. **No ambient globals:** Never call `window`, `document`, `fetch`, `XMLHttpRequest`, or `localStorage`. Run `npx capp-cli doctor` to catch banned globals or hardcoded hex colors before building.
-2. **Use semantic tokens:** Prefer `surface="canvas|card|elevated|subtle"`, `tone="primary|secondary|danger|muted"`, and spacing/radius tokens (`xs|sm|md|lg|xl`) so your app adapts automatically to light/dark themes across Web, GPUI, Android, and iOS.
-3. **Always provide `keyFn` in `<For>` loops** for minimal diff updates across Wire v1.
-4. **Gesture-gated chat cards:** `ctx.caps.chat.postCard(...)` requires an active single-use user gesture token minted automatically during user button press/submit handlers.
+See [`examples/standup-bot/src/lib.rs`](../examples/standup-bot/src/lib.rs), [`examples/counter-c/src/app.c`](../examples/counter-c/src/app.c), [`examples/team-poll/src/lib.rs`](../examples/team-poll/src/lib.rs), and [`examples/chess-match/src/lib.rs`](../examples/chess-match/src/lib.rs) for full working apps.
 
 ---
 
 ## 5. Manifest & Permissions (`mezon.app.json`)
 
-Every capability must be requested explicitly in `mezon.app.json`:
+Every capability must be declared explicitly in `mezon.app.json`:
 
 ```json
 {
@@ -129,7 +133,7 @@ Every capability must be requested explicitly in `mezon.app.json`:
   "sdk_api_version": 1,
   "min_host_version": "2.4.0",
   "ui_mode": "retained",
-  "entry": "dist/logic.bundle.js",
+  "entry": "dist/app.wasm",
   "requested_tier": "standard",
   "capabilities": {
     "kv_local_quota_mb": 4,
@@ -143,41 +147,27 @@ Every capability must be requested explicitly in `mezon.app.json`:
   },
   "assets": {
     "icon": "assets/icon.png"
+  },
+  "integrity": {
+    "hash_algorithm": "sha256",
+    "wasm_compute": null
   }
 }
 ```
 
-- `capabilities.network_allowlist`: exact HTTPS origins permitted for `ctx.caps.net.fetch(...)`. Private IPs, localhost, HTTP redirects off-origin, and non-HTTPS URLs are blocked by every host.
-- `capabilities.kv_local_quota_mb`: local Keychain/Keystore-encrypted SQLite/IndexedDB quota (`standard` ceiling: 16 MB; `elevated`: 32 MB).
+- For `"ui_mode": "retained"`, `entry` **must** end with `.wasm`.
+- For `"ui_mode": "webview"`, `entry` continues to accept `.html` web game bundles unchanged.
 
 ---
 
-## 6. Local Dev, Verification, Build & Signing
+## 6. Build & Test From Source
 
 ```bash
-# 1. Static checks (banned globals, keys, tokens, manifest schema)
-npm run doctor   # or: npx capp-cli doctor .
-
-# 2. Local simulator + live bundle server
-npm run dev      # or: npx capp-cli dev . --port 4310
-# Host simulator UI:  http://127.0.0.1:4310/
-# Live .mza bundle:   http://127.0.0.1:4310/app.mza
-
-# 3. Build redistributable .mza archive
-npm run build    # outputs dist/<id>.mza
-
-# 4. Generate Ed25519 keys and sign the .mza archive
-npx capp-cli keygen --out dev.key.json
-npx capp-cli sign dist/ai.mezon.my-poll.mza --dev-key dev.key.json --out dist/ai.mezon.my-poll.signed.mza
+npm install
+npm run build
+npm test
 ```
 
-> **Important:** Keep `*.key.json` private and out of git (`.gitignore` excludes it by default).
+> **Tip:** To verify the zero-JIT iOS-parity interpreter mode locally on Linux, see [CONTRIBUTING.md](../CONTRIBUTING.md#build--test-everything).
 
----
-
-## 7. Running Inside Mezon Clients
-
-Once your `.mza` file is hosted over **HTTPS** with CORS enabled (with `Content-Type: application/vnd.mezon.capp`, `.mza` path suffix, `?ui_mode=retained`, or `capp://` launch URL), register the URL in your Mezon Channel App settings:
-
-- **Web, Desktop (GPUI), iOS, Android:** Clients detect `.mza` / `capp://` / `?ui_mode=retained` (or `MZA1` magic bytes) and boot the retained native host automatically; legacy HTML5 apps continue working via WebView fallback.
-- For deep protocol details, read [Architecture](architecture.md), [SDK & UI Spec](sdk-and-ui-spec.md), [Wire Protocol](wire-protocol.md), and [Bundle & Security](bundle-and-security.md).
+For protocol and SDK details, continue to [Architecture](architecture.md), [Guest SDKs & UI Spec](sdk-and-ui-spec.md), [Wire Protocol](wire-protocol.md), and [Bundle & Security](bundle-and-security.md).

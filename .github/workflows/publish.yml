@@ -27,8 +27,12 @@ jobs:
           registry-url: "https://registry.npmjs.org"
           cache: "npm"
 
-      - name: Install native C/C++ build dependencies
-        run: sudo apt-get update && sudo apt-get install -y cmake build-essential pkg-config libssl-dev libzstd-dev
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install native C/C++ and Wasm build dependencies
+        run: sudo apt-get update && sudo apt-get install -y cmake build-essential clang lld pkg-config libssl-dev libzstd-dev
 
       - name: Install, build, and test
         run: |
@@ -40,7 +44,9 @@ jobs:
         run: |
           mkdir -p release-assets
           node packages/cli/dist/src/cli.js build examples/standup-bot --out release-assets/standup-bot.mza
+          node packages/cli/dist/src/cli.js build examples/counter-c --out release-assets/counter-c.mza
           node packages/cli/dist/src/cli.js build examples/team-poll --out release-assets/team-poll.mza
+          node packages/cli/dist/src/cli.js build examples/chess-match --out release-assets/chess-match.mza
 
       - name: Publish npm packages in dependency order
         if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_npm == 'true'

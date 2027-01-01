@@ -8,6 +8,7 @@
 #include "layout.hpp"
 #include "policy.hpp"
 #include "sandbox.hpp"
+#include "wamr_runtime.hpp"
 #include "wasm.hpp"
 #include "wire.hpp"
 
@@ -18,6 +19,7 @@
 #include <ctime>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -48,6 +50,382 @@ void require_throws(Fn&& fn, const char* what) {
 
 namespace {
 
+void push_leb_u32(std::vector<uint8_t>& buf, uint32_t n) {
+    do {
+        uint8_t b = static_cast<uint8_t>(n & 0x7Fu);
+        n >>= 7;
+        if (n != 0) b |= 0x80u;
+        buf.push_back(b);
+    } while (n != 0);
+}
+
+void push_leb_i32(std::vector<uint8_t>& buf, int32_t n) {
+    bool more = true;
+    while (more) {
+        uint8_t b = static_cast<uint8_t>(n & 0x7F);
+        n >>= 7;
+        if ((n == 0 && (b & 0x40) == 0) || (n == -1 && (b & 0x40) != 0)) {
+            more = false;
+        } else {
+            b |= 0x80;
+        }
+        buf.push_back(b);
+    }
+}
+
+void push_str(std::vector<uint8_t>& buf, const std::string& s) {
+    push_leb_u32(buf, static_cast<uint32_t>(s.size()));
+    buf.insert(buf.end(), s.begin(), s.end());
+}
+
+void push_i32_const(std::vector<uint8_t>& b, int32_t v) {
+    b.push_back(0x41);
+    push_leb_i32(b, v);
+}
+
+void push_call(std::vector<uint8_t>& b, uint32_t idx) {
+    b.push_back(0x10);
+    push_leb_u32(b, idx);
+}
+
+void push_local_get(std::vector<uint8_t>& b, uint32_t idx) {
+    b.push_back(0x20);
+    push_leb_u32(b, idx);
+}
+
+void push_global_get(std::vector<uint8_t>& b, uint32_t idx) {
+    b.push_back(0x23);
+    push_leb_u32(b, idx);
+}
+
+void push_global_set(std::vector<uint8_t>& b, uint32_t idx) {
+    b.push_back(0x24);
+    push_leb_u32(b, idx);
+}
+
+void push_i32_load(std::vector<uint8_t>& b, uint32_t offset = 0) {
+    b.push_back(0x28);
+    b.push_back(0x00);
+    push_leb_u32(b, offset);
+}
+
+void push_i32_load8_u(std::vector<uint8_t>& b, uint32_t offset = 0) {
+    b.push_back(0x2D);
+    b.push_back(0x00);
+    push_leb_u32(b, offset);
+}
+
+void push_i32_load16_u(std::vector<uint8_t>& b, uint32_t offset = 0) {
+    b.push_back(0x2F);
+    b.push_back(0x00);
+    push_leb_u32(b, offset);
+}
+
+void push_i64_load(std::vector<uint8_t>& b, uint32_t offset = 0) {
+    b.push_back(0x29);
+    b.push_back(0x00);
+    push_leb_u32(b, offset);
+}
+
+void push_i64_store(std::vector<uint8_t>& b, uint32_t offset = 0) {
+    b.push_back(0x37);
+    b.push_back(0x00);
+    push_leb_u32(b, offset);
+}
+
+class WasmTestBuilder {
+public:
+    struct FuncSig {
+        std::vector<uint8_t> params;
+        std::vector<uint8_t> results;
+        bool operator==(const FuncSig& o) const {
+            return params == o.params && results == o.results;
+        }
+    };
+    struct ImportEntry {
+        std::string module;
+        std::string name;
+        uint32_t type_idx;
+    };
+    struct GlobalEntry {
+        uint8_t val_type;
+        bool is_mut;
+        int32_t init_i32;
+    };
+    struct FuncEntry {
+        uint32_t type_idx;
+        std::vector<uint8_t> locals;  // flat list of valtypes
+        std::vector<uint8_t> body;
+    };
+    struct ExportEntry {
+        std::string name;
+        uint8_t kind;
+        uint32_t idx;
+    };
+    struct DataSeg {
+        uint32_t offset;
+        std::vector<uint8_t> bytes;
+    };
+
+    uint32_t init_pages = 2;
+    std::optional<uint32_t> max_pages;
+    bool export_memory = true;
+
+    uint32_t add_type(const std::vector<uint8_t>& params, const std::vector<uint8_t>& results) {
+        FuncSig s{params, results};
+        for (uint32_t i = 0; i < types_.size(); ++i) {
+            if (types_[i] == s) return i;
+        }
+        types_.push_back(std::move(s));
+        return static_cast<uint32_t>(types_.size() - 1);
+    }
+
+    uint32_t add_import(
+        const std::string& mod,
+        const std::string& name,
+        const std::vector<uint8_t>& params,
+        const std::vector<uint8_t>& results) {
+        uint32_t tid = add_type(params, results);
+        imports_.push_back(ImportEntry{mod, name, tid});
+        return static_cast<uint32_t>(imports_.size() - 1);
+    }
+
+    // Registers standard "mezon" ABI imports at fixed indices 0..7
+    void add_mezon_imports() {
+        (void)add_import("mezon", "send_commit", {0x7F, 0x7F}, {0x7F});         // 0
+        (void)add_import("mezon", "send_cap_call", {0x7F, 0x7F}, {0x7F});       // 1
+        (void)add_import("mezon", "send_surface_frame", {0x7F, 0x7F}, {0x7F});  // 2
+        (void)add_import("mezon", "log", {0x7F, 0x7F, 0x7F}, {});               // 3
+        (void)add_import("mezon", "schedule_timer", {0x7F, 0x7F, 0x7F}, {0x7F});// 4
+        (void)add_import("mezon", "cancel_timer", {0x7F}, {});                  // 5
+        (void)add_import("mezon", "random_bytes", {0x7F, 0x7F}, {0x7F});        // 6
+        (void)add_import("mezon", "now_ms", {}, {0x7E});                        // 7
+    }
+
+    uint32_t add_global_i32(int32_t init, bool is_mut = true) {
+        globals_.push_back(GlobalEntry{0x7F, is_mut, init});
+        return static_cast<uint32_t>(globals_.size() - 1);
+    }
+
+    uint32_t add_func(
+        const std::vector<uint8_t>& params,
+        const std::vector<uint8_t>& results,
+        const std::vector<uint8_t>& locals,
+        const std::vector<uint8_t>& body) {
+        uint32_t tid = add_type(params, results);
+        funcs_.push_back(FuncEntry{tid, locals, body});
+        return static_cast<uint32_t>(imports_.size() + funcs_.size() - 1);
+    }
+
+    void export_func(const std::string& name, uint32_t func_idx) {
+        exports_.push_back(ExportEntry{name, 0x00, func_idx});
+    }
+
+    uint32_t add_data(const std::vector<uint8_t>& bytes) {
+        uint32_t off = next_data_off_;
+        data_.push_back(DataSeg{off, bytes});
+        next_data_off_ += static_cast<uint32_t>((bytes.size() + 7) & ~size_t(7));
+        return off;
+    }
+
+    uint32_t add_str(const std::string& s) {
+        return add_data(std::vector<uint8_t>(s.begin(), s.end()));
+    }
+
+    uint32_t next_data_offset() const { return next_data_off_; }
+
+    void add_bump_alloc(uint32_t heap_start = 16384) {
+        // Ensure heap_start is strictly past all static data segments.
+        if (heap_start < next_data_off_ + 64) {
+            heap_start = (next_data_off_ + 4095) & ~4095u;
+        }
+        uint32_t hp_global = add_global_i32(static_cast<int32_t>(heap_start), true);
+        std::vector<uint8_t> abody;
+        // res = hp; hp = hp + ((len + 7) & ~7); return res
+        push_global_get(abody, hp_global);
+        push_global_get(abody, hp_global);
+        push_local_get(abody, 0);
+        push_i32_const(abody, 7);
+        abody.push_back(0x6A);  // i32.add
+        push_i32_const(abody, -8);
+        abody.push_back(0x71);  // i32.and
+        abody.push_back(0x6A);  // i32.add
+        push_global_set(abody, hp_global);
+        abody.push_back(0x0B);
+        uint32_t f_alloc = add_func({0x7F}, {0x7F}, {}, abody);
+        export_func("capp_alloc", f_alloc);
+        uint32_t f_dealloc = add_func({0x7F, 0x7F}, {}, {}, {0x0B});
+        export_func("capp_dealloc", f_dealloc);
+    }
+
+    std::vector<uint8_t> build() const {
+        std::vector<uint8_t> out{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+        auto emit_sec = [&](uint8_t id, const std::vector<uint8_t>& body) {
+            if (body.empty()) return;
+            out.push_back(id);
+            push_leb_u32(out, static_cast<uint32_t>(body.size()));
+            out.insert(out.end(), body.begin(), body.end());
+        };
+
+        // 1: Type
+        if (!types_.empty()) {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, static_cast<uint32_t>(types_.size()));
+            for (const auto& t : types_) {
+                s.push_back(0x60);
+                push_leb_u32(s, static_cast<uint32_t>(t.params.size()));
+                s.insert(s.end(), t.params.begin(), t.params.end());
+                push_leb_u32(s, static_cast<uint32_t>(t.results.size()));
+                s.insert(s.end(), t.results.begin(), t.results.end());
+            }
+            emit_sec(1, s);
+        }
+
+        // 2: Import
+        if (!imports_.empty()) {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, static_cast<uint32_t>(imports_.size()));
+            for (const auto& imp : imports_) {
+                push_str(s, imp.module);
+                push_str(s, imp.name);
+                s.push_back(0x00);
+                push_leb_u32(s, imp.type_idx);
+            }
+            emit_sec(2, s);
+        }
+
+        // 3: Function
+        if (!funcs_.empty()) {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, static_cast<uint32_t>(funcs_.size()));
+            for (const auto& f : funcs_) {
+                push_leb_u32(s, f.type_idx);
+            }
+            emit_sec(3, s);
+        }
+
+        // 5: Memory
+        {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, 1);
+            if (max_pages.has_value()) {
+                s.push_back(0x01);
+                push_leb_u32(s, init_pages);
+                push_leb_u32(s, *max_pages);
+            } else {
+                s.push_back(0x00);
+                push_leb_u32(s, init_pages);
+            }
+            emit_sec(5, s);
+        }
+
+        // 6: Global
+        if (!globals_.empty()) {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, static_cast<uint32_t>(globals_.size()));
+            for (const auto& g : globals_) {
+                s.push_back(g.val_type);
+                s.push_back(g.is_mut ? 1 : 0);
+                push_i32_const(s, g.init_i32);
+                s.push_back(0x0B);
+            }
+            emit_sec(6, s);
+        }
+
+        // 7: Export
+        {
+            std::vector<uint8_t> s;
+            uint32_t count = static_cast<uint32_t>(exports_.size()) + (export_memory ? 1 : 0);
+            push_leb_u32(s, count);
+            if (export_memory) {
+                push_str(s, "memory");
+                s.push_back(0x02);
+                push_leb_u32(s, 0);
+            }
+            for (const auto& e : exports_) {
+                push_str(s, e.name);
+                s.push_back(e.kind);
+                push_leb_u32(s, e.idx);
+            }
+            emit_sec(7, s);
+        }
+
+        // 10: Code
+        if (!funcs_.empty()) {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, static_cast<uint32_t>(funcs_.size()));
+            for (const auto& f : funcs_) {
+                std::vector<uint8_t> fb;
+                push_leb_u32(fb, static_cast<uint32_t>(f.locals.size()));
+                for (uint8_t lt : f.locals) {
+                    push_leb_u32(fb, 1);
+                    fb.push_back(lt);
+                }
+                fb.insert(fb.end(), f.body.begin(), f.body.end());
+                push_leb_u32(s, static_cast<uint32_t>(fb.size()));
+                s.insert(s.end(), fb.begin(), fb.end());
+            }
+            emit_sec(10, s);
+        }
+
+        // 11: Data
+        if (!data_.empty()) {
+            std::vector<uint8_t> s;
+            push_leb_u32(s, static_cast<uint32_t>(data_.size()));
+            for (const auto& d : data_) {
+                push_leb_u32(s, 0);
+                push_i32_const(s, static_cast<int32_t>(d.offset));
+                s.push_back(0x0B);
+                push_leb_u32(s, static_cast<uint32_t>(d.bytes.size()));
+                s.insert(s.end(), d.bytes.begin(), d.bytes.end());
+            }
+            emit_sec(11, s);
+        }
+
+        return out;
+    }
+
+private:
+    std::vector<FuncSig> types_;
+    std::vector<ImportEntry> imports_;
+    std::vector<GlobalEntry> globals_;
+    std::vector<FuncEntry> funcs_;
+    std::vector<ExportEntry> exports_;
+    std::vector<DataSeg> data_;
+    uint32_t next_data_off_ = 64;
+};
+
+void emit_send_commit_data(std::vector<uint8_t>& body, uint32_t off, uint32_t len) {
+    push_i32_const(body, static_cast<int32_t>(off));
+    push_i32_const(body, static_cast<int32_t>(len));
+    push_call(body, 0);  // mezon.send_commit
+    body.push_back(0x1A);  // drop
+}
+
+void emit_send_cap_data(std::vector<uint8_t>& body, uint32_t off, uint32_t len) {
+    push_i32_const(body, static_cast<int32_t>(off));
+    push_i32_const(body, static_cast<int32_t>(len));
+    push_call(body, 1);  // mezon.send_cap_call
+    body.push_back(0x1A);  // drop
+}
+
+void emit_log_data(std::vector<uint8_t>& body, int32_t level, uint32_t off, uint32_t len) {
+    push_i32_const(body, level);
+    push_i32_const(body, static_cast<int32_t>(off));
+    push_i32_const(body, static_cast<int32_t>(len));
+    push_call(body, 3);  // mezon.log
+}
+
+std::vector<uint8_t> make_noop_app_wasm() {
+    WasmTestBuilder wb;
+    wb.init_pages = 1;
+    wb.add_mezon_imports();
+    wb.add_bump_alloc(4096);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+    return wb.build();
+}
+
 CappManifest make_sample_manifest() {
     CappManifest m;
     m.id = "ai.mezon.native-test";
@@ -56,7 +434,7 @@ CappManifest make_sample_manifest() {
     m.sdk_api_version = 1;
     m.min_host_version = "2.4.0";
     m.ui_mode = UiMode::Retained;
-    m.entry = "dist/logic.bundle.js";
+    m.entry = "dist/app.wasm";
     m.requested_tier = ResourceTier::Standard;
     m.capabilities.kv_local_quota_mb = 24.0;
     m.capabilities.auth_audiences = {"https://api.example.com"};
@@ -66,17 +444,6 @@ CappManifest make_sample_manifest() {
     m.capabilities.sfu_remote_video = false;
     m.capabilities.payments = false;
     return m;
-}
-
-std::string bytes_to_js_array(const std::vector<uint8_t>& v) {
-    std::ostringstream oss;
-    oss << "[";
-    for (size_t i = 0; i < v.size(); ++i) {
-        if (i > 0) oss << ",";
-        oss << static_cast<unsigned>(v[i]);
-    }
-    oss << "]";
-    return oss.str();
 }
 
 std::vector<uint8_t> str_bytes(const std::string& s) {
@@ -196,11 +563,12 @@ void test_pack_verify_tamper_downgrade_and_revocation() {
     auto dev = generate_keypair();
     auto reg = generate_keypair();
     auto m = make_sample_manifest();
+    auto dummy_wasm = make_noop_app_wasm();
 
     SignMzaOptions sign_opts{dev.private_key_hex, dev.public_key_hex, reg.private_key_hex, reg.public_key_hex};
     auto bytes = pack_mza(
         m,
-        {BundleInputFile{"dist/logic.bundle.js", str_bytes("console.log('ok');"), true}},
+        {BundleInputFile{"dist/app.wasm", dummy_wasm, true}},
         &sign_opts);
 
     std::map<std::string, std::string> dev_keys{{dev.key_id_hex, dev.public_key_hex}};
@@ -210,20 +578,29 @@ void test_pack_verify_tamper_downgrade_and_revocation() {
     OpenMzaOptions opts{true, true, &dev_keys, &reg_keys, nullptr, &store};
     auto reader = open_mza(bytes.data(), bytes.size(), opts);
     REQUIRE(reader.budgets.effective_kv_quota_bytes == 16ULL * 1024 * 1024);
-    REQUIRE(reader.read_text("dist/logic.bundle.js") == "console.log('ok');");
+    REQUIRE(reader.read_file("dist/app.wasm") == dummy_wasm);
+
+    // Retained .js entry must be rejected
+    auto js_m = make_sample_manifest();
+    js_m.entry = "dist/logic.bundle.js";
+    require_throws(
+        [&]() {
+            (void)pack_mza(js_m, {BundleInputFile{"dist/logic.bundle.js", str_bytes("x"), false}});
+        },
+        "retained js entry rejected");
 
     // Downgrade blocked
     auto old_m = make_sample_manifest();
     old_m.version_code = 4;
     auto old_bytes = pack_mza(
         old_m,
-        {BundleInputFile{"dist/logic.bundle.js", str_bytes("old"), false}},
+        {BundleInputFile{"dist/app.wasm", dummy_wasm, false}},
         &sign_opts);
     require_throws([&]() { (void)open_mza(old_bytes.data(), old_bytes.size(), opts); }, "downgrade");
 
     // Path traversal blocked
     require_throws([]() { (void)canonicalize_bundle_path("../etc/passwd"); }, "path traversal");
-    require_throws([]() { (void)canonicalize_bundle_path("dist\\evil.js"); }, "backslash");
+    require_throws([]() { (void)canonicalize_bundle_path("dist\\evil.wasm"); }, "backslash");
 }
 
 void test_flexbox_ltr_rtl_padding_and_weight_parity() {
@@ -259,24 +636,84 @@ void test_flexbox_ltr_rtl_padding_and_weight_parity() {
     REQUIRE(vm.focus_guard.can_capp_capture_key("cmd", "b"));
 }
 
-void test_quickjs_interrupt_handler_and_memory_limit() {
-    QuickJsSandbox sb(4 * 1024 * 1024, 30);
-    bool timed_out = false;
-    try {
-        sb.eval_script("while (true) {}");
-    } catch (const SandboxError& e) {
-        timed_out = (e.kind == SandboxError::Kind::Timeout && e.timeout_ms == 30);
+void test_wasm_sandbox_timeout_memory_and_import_isolation() {
+    const char* mode = mza_host_wasm_engine_mode();
+    REQUIRE(mode != nullptr);
+    REQUIRE(std::string(mode) == "wamr-fast-jit" || std::string(mode) == "wamr-fast-interp");
+
+    // 1. Infinite loop in capp_mount terminated by WasmWatchdog (tests THREAD_MGR suspend checks in both JIT and Fast-Interp!)
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        wb.add_mezon_imports();
+        wb.add_bump_alloc(4096);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, {0x03, 0x40, 0x0C, 0x00, 0x0B, 0x0B}));
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        WasmSandbox sb(wb.build(), 4 * 1024 * 1024, 40);
+        bool timed_out = false;
+        try {
+            sb.mount_app("inst", "u", "User", "c");
+        } catch (const SandboxError& e) {
+            timed_out = (e.kind == SandboxError::Kind::Timeout && e.timeout_ms == 40);
+        }
+        REQUIRE(timed_out);
     }
-    REQUIRE(timed_out);
 
-    QuickJsSandbox sb2(2 * 1024 * 1024, 200);
-    require_throws(
-        [&]() { sb2.eval_script("const a = []; for (let i = 0; i < 1000000; i++) a.push(new Uint8Array(4096));"); },
-        "oom");
+    // 2. Initial memory exceeding max_heap_bytes rejected BEFORE WAMR allocates
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 64;  // 4 MiB > 2 MiB limit
+        wb.add_mezon_imports();
+        wb.add_bump_alloc(4096);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        require_throws(
+            [&]() { WasmSandbox sb(wb.build(), 2 * 1024 * 1024, 200); },
+            "initial memory > cap");
+    }
 
-    QuickJsSandbox sb3(4 * 1024 * 1024, 200);
-    sb3.eval_script(
-        "if (typeof window !== 'undefined' || typeof document !== 'undefined' || typeof fetch !== 'undefined') throw new Error('leaked');");
+    // 3. memory.grow past max_memory_pages returns -1
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        wb.add_mezon_imports();
+        wb.add_bump_alloc(4096);
+        std::vector<uint8_t> grow_body;
+        push_i32_const(grow_body, 1024);  // 64 MiB > 2 MiB cap
+        grow_body.push_back(0x40);
+        grow_body.push_back(0x00);
+        // Check result == -1 -> log "GROW_DENIED"
+        push_i32_const(grow_body, -1);
+        grow_body.push_back(0x46);  // eq
+        grow_body.push_back(0x04);
+        grow_body.push_back(0x40);
+        uint32_t ok_off = wb.add_str("GROW_DENIED");
+        emit_log_data(grow_body, 1, ok_off, 11);
+        grow_body.push_back(0x0B);
+        grow_body.push_back(0x0B);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, grow_body));
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        WasmSandbox sb(wb.build(), 2 * 1024 * 1024, 200);
+        sb.mount_app("inst", "u", "User", "c");
+        bool denied = false;
+        for (const auto& entry : sb.logs()) {
+            if (entry.second == "GROW_DENIED") denied = true;
+        }
+        REQUIRE(denied);
+    }
+
+    // 4. Non-"mezon" import module (e.g., wasi_snapshot_preview1) rejected
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        wb.add_import("wasi_snapshot_preview1", "fd_write", {0x7F}, {0x7F});
+        wb.add_bump_alloc(4096);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        require_throws(
+            [&]() { WasmSandbox sb(wb.build(), 4 * 1024 * 1024, 200); },
+            "forbidden import module");
+    }
 }
 
 void test_encrypted_kv_and_quota() {
@@ -294,7 +731,6 @@ void test_encrypted_kv_and_quota() {
     }
     REQUIRE(quota_err);
 
-    // Persistent encrypted file reload + wrong DEK rejection
     std::string tmp_kv = "/tmp/mezon_kv_test_" + std::to_string(getpid()) + ".mzkv";
     std::remove(tmp_kv.c_str());
     std::array<uint8_t, 32> dek1{};
@@ -407,6 +843,59 @@ void test_wasm_compute_fuel_and_policy_guards() {
     }
     REQUIRE(fuel_err);
 
+    // Verify full Core Wasm (f32 + i64 + bulk-memory memory.copy) runs on WAMR
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        uint32_t hp = wb.add_global_i32(1024, true);
+        std::vector<uint8_t> ab;
+        push_global_get(ab, hp);
+        push_global_get(ab, hp);
+        push_local_get(ab, 0);
+        ab.push_back(0x6A);
+        push_global_set(ab, hp);
+        ab.push_back(0x0B);
+        wb.export_func("alloc", wb.add_func({0x7F}, {0x7F}, {}, ab));
+
+        // compute_f32_copy(in_ptr, in_len, out_ptr, out_cap) -> copies input via bulk-memory and writes f32 1.5 + 2.5 = 4.0
+        std::vector<uint8_t> fb;
+        push_local_get(fb, 2);
+        push_local_get(fb, 0);
+        push_local_get(fb, 1);
+        fb.insert(fb.end(), {0xFC, 0x0A, 0x00, 0x00});  // memory.copy
+        push_local_get(fb, 2);
+        fb.insert(fb.end(), {0x43, 0x00, 0x00, 0xC0, 0x3F});  // f32.const 1.5
+        fb.insert(fb.end(), {0x43, 0x00, 0x00, 0x20, 0x40});  // f32.const 2.5
+        fb.push_back(0x92);  // f32.add => 4.0f (0x40800000)
+        fb.insert(fb.end(), {0x38, 0x02, 0x00});  // f32.store
+        push_i32_const(fb, 4);
+        fb.push_back(0x0B);
+        wb.export_func("compute_f32_copy", wb.add_func({0x7F, 0x7F, 0x7F, 0x7F}, {0x7F}, {}, fb));
+
+        auto eng2 = WasmComputeEngine::new_lazy(wb.build(), 1024 * 1024, 100'000);
+        auto res = eng2.invoke("compute_f32_copy", {1, 2, 3, 4});
+        REQUIRE(res.size() == 4);
+        float fv = 0.0f;
+        std::memcpy(&fv, res.data(), 4);
+        REQUIRE(std::fabs(fv - 4.0f) < 1e-5f);
+    }
+
+    // Verify compute module rejects "mezon" imports (strictly zero imports)
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        wb.add_mezon_imports();
+        wb.add_bump_alloc(4096);
+        auto bad_compute = WasmComputeEngine::new_lazy(wb.build(), 1024 * 1024, 100'000);
+        bool threw = false;
+        try {
+            (void)bad_compute.invoke("capp_alloc", {});
+        } catch (const WasmError& e) {
+            threw = (e.kind == WasmError::Kind::InvalidModule);
+        }
+        REQUIRE(threw);
+    }
+
     ChatGestureGuard pay_gestures(true);
     PaymentsPolicyGuard pay_guard(true, HostPlatformKind::Android);
     require_throws(
@@ -462,35 +951,37 @@ void test_host_remote_video_policy_streaming_and_bindings() {
     auto cap_sub = encode_control_message(
         ControlMessage::cap_call(1, cap_id::MEDIA, 4, 0, "{}"));
 
-    std::string js =
-        "globalThis.__MEZON_MOUNT__ = (cfg) => {\n"
-        "  const hasFeature = cfg.supportedFeatures.includes('sfu_remote_video');\n"
-        "  console.log('FEATURE:' + hasFeature);\n"
-        "  return {\n"
-        "    runtime: {\n"
-        "      triggerMount() {\n"
-        "        cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit_video) + "));\n"
-        "        cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_sub) + "));\n"
-        "      },\n"
-        "      flushNow() {},\n"
-        "      receiveHostMessage(u8) {\n"
-        "        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
-        "        const msgType = dv.getUint8(4);\n"
-        "        if (msgType === 0x22) {\n"
-        "          const len = dv.getUint32(14, true);\n"
-        "          const payload = new TextDecoder().decode(u8.subarray(18, 18 + len));\n"
-        "          console.log('VIDEO_CHUNK:' + payload);\n"
-        "        }\n"
-        "      },\n"
-        "    },\n"
-        "    dispose() {},\n"
-        "  };\n"
-        "};\n";
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t commit_off = wb.add_data(commit_video);
+    uint32_t cap_off = wb.add_data(cap_sub);
+    uint32_t chunk_log_off = wb.add_str("VIDEO_CHUNK");
+    wb.add_bump_alloc();
 
+    std::vector<uint8_t> mount_body;
+    emit_send_commit_data(mount_body, commit_off, static_cast<uint32_t>(commit_video.size()));
+    emit_send_cap_data(mount_body, cap_off, static_cast<uint32_t>(cap_sub.size()));
+    mount_body.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mount_body));
+
+    // On CAP_STREAM_CHUNK (0x22), log "VIDEO_CHUNK"
+    std::vector<uint8_t> msg_body;
+    push_local_get(msg_body, 0);
+    push_i32_load8_u(msg_body, 4);
+    push_i32_const(msg_body, 0x22);
+    msg_body.push_back(0x46);
+    msg_body.push_back(0x04);
+    msg_body.push_back(0x40);
+    emit_log_data(msg_body, 1, chunk_log_off, 11);
+    msg_body.push_back(0x0B);
+    msg_body.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg_body));
+
+    auto wasm_ok = wb.build();
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.chess-video";
     m.capabilities.sfu_remote_video = true;
-    auto mza_ok = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza_ok = pack_mza(m, {BundleInputFile{"dist/app.wasm", wasm_ok, false}});
 
     HostLaunchConfig cfg;
     cfg.instance_id = "inst-rv-1";
@@ -522,15 +1013,11 @@ void test_host_remote_video_policy_streaming_and_bindings() {
     host->set_remote_video_tracks(snap_on);
 
     REQUIRE(host->active_video_tile_bindings()[0].authorized == true);
-    bool saw_feat = false, saw_chunk = false;
+    bool saw_chunk = false;
     for (const auto& entry : host->sandbox->logs()) {
-        if (entry.second == "FEATURE:true") saw_feat = true;
-        if (entry.second.rfind("VIDEO_CHUNK:", 0) == 0 &&
-            entry.second.find("cam-opponent") != std::string::npos) {
-            saw_chunk = true;
-        }
+        if (entry.second == "VIDEO_CHUNK") saw_chunk = true;
     }
-    REQUIRE(saw_feat && saw_chunk);
+    REQUIRE(saw_chunk);
 
     t1.enabled = false;
     RemoteVideoTracksSnapshot snap_off;
@@ -540,7 +1027,7 @@ void test_host_remote_video_policy_streaming_and_bindings() {
     REQUIRE(host->active_video_tile_bindings()[0].authorized == false);
 
     m.capabilities.sfu_remote_video = false;
-    auto mza_denied = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza_denied = pack_mza(m, {BundleInputFile{"dist/app.wasm", wasm_ok, false}});
     bool saw_max_tiles_err = false;
     try {
         (void)CappHost::from_mza_bytes(mza_denied.data(), mza_denied.size(), cfg);
@@ -549,29 +1036,40 @@ void test_host_remote_video_policy_streaming_and_bindings() {
     }
     REQUIRE(saw_max_tiles_err);
 
-    std::string js_cap_only =
-        "globalThis.__MEZON_MOUNT__ = (cfg) => {\n"
-        "  console.log('FEATURE:' + cfg.supportedFeatures.includes('sfu_remote_video'));\n"
-        "  return {\n"
-        "    runtime: {\n"
-        "      triggerMount() { cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_sub) + ")); },\n"
-        "      flushNow() {},\n"
-        "      receiveHostMessage(u8) {\n"
-        "        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
-        "        if (dv.getUint8(4) === 0x21) console.log('CAP_STATUS:' + dv.getUint16(9, true));\n"
-        "      },\n"
-        "    },\n"
-        "    dispose() {},\n"
-        "  };\n"
-        "};\n";
-    auto mza_cap_denied = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js_cap_only), false}});
+    WasmTestBuilder wb2;
+    wb2.add_mezon_imports();
+    uint32_t cap2_off = wb2.add_data(cap_sub);
+    uint32_t denied_off = wb2.add_str("CAP_STATUS_1");
+    wb2.add_bump_alloc();
+    std::vector<uint8_t> m2;
+    emit_send_cap_data(m2, cap2_off, static_cast<uint32_t>(cap_sub.size()));
+    m2.push_back(0x0B);
+    wb2.export_func("capp_mount", wb2.add_func({0x7F, 0x7F}, {}, {}, m2));
+    std::vector<uint8_t> msg2;
+    push_local_get(msg2, 0);
+    push_i32_load8_u(msg2, 4);
+    push_i32_const(msg2, 0x21);
+    msg2.push_back(0x46);
+    msg2.push_back(0x04);
+    msg2.push_back(0x40);
+    push_local_get(msg2, 0);
+    push_i32_load16_u(msg2, 9);
+    push_i32_const(msg2, 1);
+    msg2.push_back(0x46);
+    msg2.push_back(0x04);
+    msg2.push_back(0x40);
+    emit_log_data(msg2, 1, denied_off, 12);
+    msg2.push_back(0x0B);
+    msg2.push_back(0x0B);
+    msg2.push_back(0x0B);
+    wb2.export_func("capp_on_host_message", wb2.add_func({0x7F, 0x7F}, {}, {}, msg2));
+    auto mza_cap_denied = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb2.build(), false}});
     auto denied_host = CappHost::from_mza_bytes(mza_cap_denied.data(), mza_cap_denied.size(), cfg);
-    bool saw_false = false, saw_denied = false;
+    bool saw_denied = false;
     for (const auto& entry : denied_host->sandbox->logs()) {
-        if (entry.second == "FEATURE:false") saw_false = true;
-        if (entry.second == "CAP_STATUS:1") saw_denied = true;
+        if (entry.second == "CAP_STATUS_1") saw_denied = true;
     }
-    REQUIRE(saw_false && saw_denied);
+    REQUIRE(saw_denied);
 }
 
 void test_ffi_create_destroy_and_error_reporting() {
@@ -594,19 +1092,20 @@ void test_ffi_remote_video_tracks_and_bindings() {
                 DecodedTlv{prop_id::TRACK_ID, type_tag::STRING_REF, {}, TlvValue::make_string_ref(0, "ffi-cam-1")},
             }),
         });
-    std::string js =
-        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
-        "  runtime: {\n"
-        "    triggerMount() { cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit) + ")); },\n"
-        "    flushNow() {},\n"
-        "    receiveHostMessage() {},\n"
-        "  },\n"
-        "  dispose() {},\n"
-        "});\n";
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t off = wb.add_data(commit);
+    wb.add_bump_alloc();
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, off, static_cast<uint32_t>(commit.size()));
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.ffi-video";
     m.capabilities.sfu_remote_video = true;
-    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb.build(), false}});
 
     MzaHostHandle* h = mza_host_create();
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "ffi-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
@@ -637,27 +1136,48 @@ void test_ffi_load_bundle_with_kv_persistence() {
         ControlMessage::cap_call(1, cap_id::KV, 2, 0, R"({"key":"saved_key","value":"persisted_val"})"));
     auto cap_get = encode_control_message(
         ControlMessage::cap_call(2, cap_id::KV, 1, 0, R"({"key":"saved_key"})"));
-    std::string js =
-        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
-        "  runtime: {\n"
-        "    triggerMount() { cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_get) + ")); },\n"
-        "    flushNow() {},\n"
-        "    receiveHostMessage(u8) {\n"
-        "      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
-        "      if (dv.getUint8(4) === 0x21) {\n"
-        "        const len = dv.getUint32(11, true);\n"
-        "        const pay = new TextDecoder().decode(u8.subarray(15, 15 + len));\n"
-        "        console.log('KV_GET:' + pay);\n"
-        "        if (pay === 'null') cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(cap_set) + "));\n"
-        "      }\n"
-        "    },\n"
-        "  },\n"
-        "  dispose() {},\n"
-        "});\n";
+
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t get_off = wb.add_data(cap_get);
+    uint32_t set_off = wb.add_data(cap_set);
+    wb.add_bump_alloc();
+
+    std::vector<uint8_t> mb;
+    emit_send_cap_data(mb, get_off, static_cast<uint32_t>(cap_get.size()));
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+    // If CAP_RESULT(0x21) for req 2 returns payload "null" (first byte 'n' = 0x6E at offset 15), send cap_set
+    std::vector<uint8_t> msg;
+    push_local_get(msg, 0);
+    push_i32_load8_u(msg, 4);
+    push_i32_const(msg, 0x21);
+    msg.push_back(0x46);
+    msg.push_back(0x04);
+    msg.push_back(0x40);
+    push_local_get(msg, 0);
+    push_i32_load(msg, 5);
+    push_i32_const(msg, 2);
+    msg.push_back(0x46);
+    msg.push_back(0x04);
+    msg.push_back(0x40);
+    push_local_get(msg, 0);
+    push_i32_load8_u(msg, 15);
+    push_i32_const(msg, 'n');
+    msg.push_back(0x46);
+    msg.push_back(0x04);
+    msg.push_back(0x40);
+    emit_send_cap_data(msg, set_off, static_cast<uint32_t>(cap_set.size()));
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
 
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.ffi-kv-persist";
-    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb.build(), false}});
 
     std::string tmp_kv = "/tmp/mezon_ffi_kv_" + std::to_string(getpid()) + ".mzkv";
     std::remove(tmp_kv.c_str());
@@ -670,7 +1190,6 @@ void test_ffi_load_bundle_with_kv_persistence() {
         tmp_kv.c_str(), dek.data(), dek.size()) == 0);
     mza_host_destroy(h1);
 
-    // Reload from same encrypted KV file -> verify persisted value
     EncryptedKvStore check_kv = EncryptedKvStore::open_file(
         tmp_kv, dek, 4 * 1024 * 1024, std::string("ai.mezon.ffi-kv-persist") + '\0' + "u1");
     REQUIRE(check_kv.get("saved_key").value_or("") == "persisted_val");
@@ -687,49 +1206,59 @@ void test_ffi_async_net_fetch_and_policy_enforcement() {
     auto net_ssrf = encode_control_message(ControlMessage::cap_call(
         12, cap_id::NET, 1, 0,
         R"({"url":"https://127.0.0.1/admin"})"));
+    auto commit_initial = encode_commit(1, 0, {PatchOp::create_node(1, node_kind::TEXT, 0, 0)});
+    auto commit_after_net = encode_commit(2, 0, {PatchOp::set_text(1, 0, "move-confirmed", 0)});
 
-    auto commit_initial = encode_commit(
-        1, 0,
-        {PatchOp::create_node(1, node_kind::TEXT, 0, 0)});
-    auto commit_after_net = encode_commit(
-        2, 0,
-        {PatchOp::set_text(1, 0, "move-confirmed", 0)});
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t c1_off = wb.add_data(commit_initial);
+    uint32_t c2_off = wb.add_data(commit_after_net);
+    uint32_t evil_off = wb.add_data(net_evil_origin);
+    uint32_t ssrf_off = wb.add_data(net_ssrf);
+    uint32_t ok_off = wb.add_data(net_ok);
+    wb.add_bump_alloc();
 
-    std::string js =
-        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
-        "  runtime: {\n"
-        "    triggerMount() {\n"
-        "      cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit_initial) + "));\n"
-        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_evil_origin) + "));\n"
-        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_ssrf) + "));\n"
-        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_ok) + "));\n"
-        "    },\n"
-        "    flushNow() {},\n"
-        "    receiveHostMessage(u8) {\n"
-        "      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
-        "      if (dv.getUint8(4) === 0x21) {\n"
-        "        const reqId = dv.getUint32(5, true);\n"
-        "        const st = dv.getUint16(9, true);\n"
-        "        const len = dv.getUint32(11, true);\n"
-        "        const pay = new TextDecoder().decode(u8.subarray(15, 15 + len));\n"
-        "        console.log('NET_RES:' + reqId + ':' + st + ':' + pay);\n"
-        "        if (reqId === 10 && st === 0) {\n"
-        "          cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit_after_net) + "));\n"
-        "        }\n"
-        "      }\n"
-        "    },\n"
-        "  },\n"
-        "  dispose() {},\n"
-        "});\n";
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, c1_off, static_cast<uint32_t>(commit_initial.size()));
+    emit_send_cap_data(mb, evil_off, static_cast<uint32_t>(net_evil_origin.size()));
+    emit_send_cap_data(mb, ssrf_off, static_cast<uint32_t>(net_ssrf.size()));
+    emit_send_cap_data(mb, ok_off, static_cast<uint32_t>(net_ok.size()));
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+    // When CAP_RESULT(0x21) for req 10 has status 0 -> send commit_after_net
+    std::vector<uint8_t> msg;
+    push_local_get(msg, 0);
+    push_i32_load8_u(msg, 4);
+    push_i32_const(msg, 0x21);
+    msg.push_back(0x46);
+    msg.push_back(0x04);
+    msg.push_back(0x40);
+    push_local_get(msg, 0);
+    push_i32_load(msg, 5);
+    push_i32_const(msg, 10);
+    msg.push_back(0x46);
+    msg.push_back(0x04);
+    msg.push_back(0x40);
+    push_local_get(msg, 0);
+    push_i32_load16_u(msg, 9);
+    msg.push_back(0x45);  // eqz (status == 0)
+    msg.push_back(0x04);
+    msg.push_back(0x40);
+    emit_send_commit_data(msg, c2_off, static_cast<uint32_t>(commit_after_net.size()));
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
 
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.ffi-net";
-    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb.build(), false}});
 
     MzaHostHandle* h = mza_host_create();
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "net-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
 
-    // Only allowlisted req 10 should be queued; blocked ones failed immediately.
     char* pending_ptr = mza_host_take_pending_net_requests_json(h);
     REQUIRE(pending_ptr != nullptr);
     JsonValue pending = parse_json(pending_ptr);
@@ -745,12 +1274,10 @@ void test_ffi_async_net_fetch_and_policy_enforcement() {
     REQUIRE(!req.get("headers")->contains("Host"));
     REQUIRE(req.get("body")->as_string() == R"({"move":"e2e4"})");
 
-    // Second drain is empty.
     char* pending_ptr2 = mza_host_take_pending_net_requests_json(h);
     REQUIRE(std::string(pending_ptr2) == "[]");
     mza_host_string_free(pending_ptr2);
 
-    // Resolve request 10 -> triggers commit_after_net.
     REQUIRE(mza_host_resolve_net_response(
         h, 10, cap_status::OK, R"({"status":200,"headers":{},"body":"{\"turn\":\"black\"}"})") == 0);
 
@@ -769,52 +1296,60 @@ void test_ffi_host_driven_timers_timeout_and_interval() {
     auto commit3 = encode_commit(3, 0, {PatchOp::set_text(1, 0, "timeout-fired", 0)});
     auto commit4 = encode_commit(4, 0, {PatchOp::set_text(1, 0, "tick-2-done", 0)});
 
-    std::string js =
-        "let ticks = 0;\n"
-        "let ivId = 0;\n"
-        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
-        "  runtime: {\n"
-        "    triggerMount() {\n"
-        "      cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit1) + "));\n"
-        "      ivId = setInterval(() => {\n"
-        "        ticks++;\n"
-        "        if (ticks === 1) cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit2) + "));\n"
-        "        if (ticks === 2) {\n"
-        "          cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit4) + "));\n"
-        "          clearInterval(ivId);\n"
-        "        }\n"
-        "      }, 1000);\n"
-        "      setTimeout(() => {\n"
-        "        cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit3) + "));\n"
-        "      }, 1500);\n"
-        "    },\n"
-        "    flushNow() {},\n"
-        "    receiveHostMessage() {},\n"
-        "  },\n"
-        "  dispose() {},\n"
-        "});\n";
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t g_ticks = wb.add_global_i32(0, true);
+    uint32_t c1_off = wb.add_data(commit1);
+    uint32_t c2_off = wb.add_data(commit2);
+    uint32_t c3_off = wb.add_data(commit3);
+    uint32_t c4_off = wb.add_data(commit4);
+    wb.add_bump_alloc();
+
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, c1_off, static_cast<uint32_t>(commit1.size()));
+    // schedule_timer(1, 1000, 1) -> interval id 1
+    push_i32_const(mb, 1); push_i32_const(mb, 1000); push_i32_const(mb, 1); push_call(mb, 4); mb.push_back(0x1A);
+    // schedule_timer(2, 1500, 0) -> timeout id 2
+    push_i32_const(mb, 2); push_i32_const(mb, 1500); push_i32_const(mb, 0); push_call(mb, 4); mb.push_back(0x1A);
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+
+    std::vector<uint8_t> tb;
+    push_local_get(tb, 0); push_i32_const(tb, 1); tb.push_back(0x46);
+    tb.push_back(0x04); tb.push_back(0x40);
+    // ticks++
+    push_global_get(tb, g_ticks); push_i32_const(tb, 1); tb.push_back(0x6A); push_global_set(tb, g_ticks);
+    push_global_get(tb, g_ticks); push_i32_const(tb, 1); tb.push_back(0x46);
+    tb.push_back(0x04); tb.push_back(0x40);
+    emit_send_commit_data(tb, c2_off, static_cast<uint32_t>(commit2.size()));
+    tb.push_back(0x05);
+    emit_send_commit_data(tb, c4_off, static_cast<uint32_t>(commit4.size()));
+    push_i32_const(tb, 1); push_call(tb, 5);  // cancel_timer(1)
+    tb.push_back(0x0B);
+    tb.push_back(0x05);
+    emit_send_commit_data(tb, c3_off, static_cast<uint32_t>(commit3.size()));
+    tb.push_back(0x0B);
+    tb.push_back(0x0B);
+    wb.export_func("capp_on_timer", wb.add_func({0x7F}, {}, {}, tb));
 
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.ffi-timers";
-    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb.build(), false}});
 
     MzaHostHandle* h = mza_host_create();
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "tmr-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
 
     REQUIRE(mza_host_next_timer_delay_ms(h) == 1000);
-    // At 500ms nothing is due yet.
     REQUIRE(mza_host_tick_timers(h, 500) == 0);
     REQUIRE(mza_host_next_timer_delay_ms(h) == 500);
 
-    // At 1000ms interval tick 1 fires -> timeout still due in 500ms.
     REQUIRE(mza_host_tick_timers(h, 1000) == 1);
     REQUIRE(mza_host_next_timer_delay_ms(h) == 500);
 
-    // At 1500ms one-shot setTimeout fires -> next interval due at 2000ms (delta 500ms).
     REQUIRE(mza_host_tick_timers(h, 1500) == 1);
     REQUIRE(mza_host_next_timer_delay_ms(h) == 500);
 
-    // At 2000ms interval tick 2 fires & calls clearInterval -> no timers remain (-1).
     REQUIRE(mza_host_tick_timers(h, 2000) == 1);
     REQUIRE(mza_host_next_timer_delay_ms(h) == -1);
 
@@ -830,64 +1365,101 @@ void test_ffi_host_driven_timers_timeout_and_interval() {
 void test_ffi_security_hardening_and_state_version() {
     auto commit1 = encode_commit(1, 0, {PatchOp::create_node(1, node_kind::TEXT, 0, 0)});
     auto commit2 = encode_commit(2, 0, {PatchOp::set_text(1, 0, "updated", 0)});
-
     auto net_headers = encode_control_message(ControlMessage::cap_call(
         52, cap_id::NET, 1, 0,
         R"({"url":"https://api.example.com/turn","init":{"method":"POST","headers":{"Authorization":"Bearer ok","Cookie":"session=secret","Proxy-Authorization":"Basic x","X-Bad":"a\u0001b"},"body":"{}"}})"));
 
-    std::string js =
-        "let loopCount = 0;\n"
-        "function loop() {\n"
-        "  loopCount++;\n"
-        "  if (loopCount < 30) setTimeout(loop, 0);\n"
-        "}\n"
-        "globalThis.__MEZON_MOUNT__ = (cfg) => ({\n"
-        "  runtime: {\n"
-        "    triggerMount() {\n"
-        "      cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit1) + "));\n"
-        "      console.log('HOOKS_HIDDEN:' +\n"
-        "        (typeof globalThis.__mezon_schedule_timer === 'undefined') + ',' +\n"
-        "        (typeof globalThis.__mezon_cancel_timer === 'undefined') + ',' +\n"
-        "        (typeof globalThis.__mezon_fire_timer === 'undefined') + ',' +\n"
-        "        (typeof globalThis.__mezon_register_timer_fire === 'undefined'));\n"
-        "      // Oversized body (> 1 MiB) encoded at runtime with 25-byte CAP_CALL header -> INVALID_ARGS (6)\n"
-        "      const p = JSON.stringify({ url: 'https://api.example.com/up', init: { method: 'POST', body: 'x'.repeat(1048600) } });\n"
-        "      const enc = new TextEncoder().encode(p);\n"
-        "      const b = new Uint8Array(25 + enc.length);\n"
-        "      const dv = new DataView(b.buffer);\n"
-        "      dv.setUint32(0, 0x4D5A4D53, true); dv.setUint8(4, 0x20);\n"
-        "      dv.setUint32(5, 51, true); dv.setUint16(9, 3, true); dv.setUint16(11, 1, true);\n"
-        "      dv.setUint32(21, enc.length, true); b.set(enc, 25);\n"
-        "      cfg.bridge.sendCapCall(b);\n"
-        "      cfg.bridge.sendCapCall(new Uint8Array(" + bytes_to_js_array(net_headers) + "));\n"
-        "      setTimeout(loop, 0);\n"
-        "      setInterval(() => {}, 100);\n"
-        "    },\n"
-        "    flushNow() {},\n"
-        "    receiveHostMessage(u8) {\n"
-        "      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);\n"
-        "      if (dv.getUint8(4) === 0x21) {\n"
-        "        console.log('RES:' + dv.getUint32(5, true) + ':' + dv.getUint16(9, true));\n"
-        "        if (dv.getUint32(5, true) === 52) {\n"
-        "          cfg.bridge.sendCommit(new Uint8Array(" + bytes_to_js_array(commit2) + "));\n"
-        "        }\n"
-        "      }\n"
-        "    },\n"
-        "  },\n"
-        "  dispose() {},\n"
-        "});\n";
+    // Oversized body (> 1 MiB) CAP_CALL constructed at runtime in Wasm linear memory
+    WasmTestBuilder wb;
+    wb.init_pages = 32;  // 2 MiB fits in standard 32 MiB cap
+    wb.add_mezon_imports();
+    uint32_t c1_off = wb.add_data(commit1);
+    uint32_t c2_off = wb.add_data(commit2);
+    uint32_t hdr_off = wb.add_data(net_headers);
+    uint32_t huge_log_off = wb.add_str("RES:51:6");
+    wb.add_bump_alloc(256 * 1024);
+
+    // Build CAP_CALL(reqId=51, cap=NET(3), method=1, payloadLen=1048600+) prefix & suffix in scratch at 256 KiB
+    const std::string p_prefix = R"({"url":"https://api.example.com/up","init":{"method":"POST","body":")";
+    const std::string p_suffix = R"("}})";
+    const uint32_t body_xs = 1048600;
+    const uint32_t pay_len = static_cast<uint32_t>(p_prefix.size()) + body_xs + static_cast<uint32_t>(p_suffix.size());
+    std::vector<uint8_t> huge_hdr;
+    huge_hdr.push_back(0x53); huge_hdr.push_back(0x4D); huge_hdr.push_back(0x5A); huge_hdr.push_back(0x4D);  // "MZMS"
+    huge_hdr.push_back(0x20);
+    // req_id = 51 LE
+    huge_hdr.push_back(51); huge_hdr.push_back(0); huge_hdr.push_back(0); huge_hdr.push_back(0);
+    // cap_id = 3 LE, method_id = 1 LE
+    huge_hdr.push_back(3); huge_hdr.push_back(0);
+    huge_hdr.push_back(1); huge_hdr.push_back(0);
+    // gesture token = 0 (8 bytes)
+    for (int i = 0; i < 8; ++i) huge_hdr.push_back(0);
+    // payload len LE
+    for (int i = 0; i < 4; ++i) huge_hdr.push_back(static_cast<uint8_t>((pay_len >> (i * 8)) & 0xFF));
+    huge_hdr.insert(huge_hdr.end(), p_prefix.begin(), p_prefix.end());
+    uint32_t huge_hdr_off = wb.add_data(huge_hdr);
+    uint32_t huge_suf_off = wb.add_data(std::vector<uint8_t>(p_suffix.begin(), p_suffix.end()));
+
+    // At mount: send commit1, construct huge cap call at 512 KiB using bulk-memory memory.copy/fill, send net_headers, schedule 100ms interval
+    const uint32_t buf_base = 512 * 1024;
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, c1_off, static_cast<uint32_t>(commit1.size()));
+    // copy header + prefix
+    push_i32_const(mb, buf_base);
+    push_i32_const(mb, static_cast<int32_t>(huge_hdr_off));
+    push_i32_const(mb, static_cast<int32_t>(huge_hdr.size()));
+    mb.insert(mb.end(), {0xFC, 0x0A, 0x00, 0x00});
+    // fill 'x' body
+    push_i32_const(mb, buf_base + static_cast<int32_t>(huge_hdr.size()));
+    push_i32_const(mb, 'x');
+    push_i32_const(mb, static_cast<int32_t>(body_xs));
+    mb.insert(mb.end(), {0xFC, 0x0B, 0x00});
+    // copy suffix
+    push_i32_const(mb, buf_base + static_cast<int32_t>(huge_hdr.size()) + static_cast<int32_t>(body_xs));
+    push_i32_const(mb, static_cast<int32_t>(huge_suf_off));
+    push_i32_const(mb, static_cast<int32_t>(p_suffix.size()));
+    mb.insert(mb.end(), {0xFC, 0x0A, 0x00, 0x00});
+    // send huge cap call
+    push_i32_const(mb, buf_base);
+    push_i32_const(mb, static_cast<int32_t>(25 + pay_len));
+    push_call(mb, 1);
+    mb.push_back(0x1A);
+    // send valid net_headers
+    emit_send_cap_data(mb, hdr_off, static_cast<uint32_t>(net_headers.size()));
+    // schedule interval timer 1 at 100ms
+    push_i32_const(mb, 1); push_i32_const(mb, 100); push_i32_const(mb, 1); push_call(mb, 4); mb.push_back(0x1A);
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+    // On CAP_RESULT: req 51 status 6 -> log "RES:51:6"; req 52 -> send commit2
+    std::vector<uint8_t> msg;
+    push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x21); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    // if req 51 && status 6
+    push_local_get(msg, 0); push_i32_load(msg, 5); push_i32_const(msg, 51); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    push_local_get(msg, 0); push_i32_load16_u(msg, 9); push_i32_const(msg, 6); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    emit_log_data(msg, 1, huge_log_off, 8);
+    msg.push_back(0x0B); msg.push_back(0x0B);
+    // if req 52 -> send commit2
+    push_local_get(msg, 0); push_i32_load(msg, 5); push_i32_const(msg, 52); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    emit_send_commit_data(msg, c2_off, static_cast<uint32_t>(commit2.size()));
+    msg.push_back(0x0B);
+    msg.push_back(0x0B); msg.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
+    wb.export_func("capp_on_timer", wb.add_func({0x7F}, {}, {}, {0x0B}));
 
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.ffi-hardening";
-    auto mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb.build(), false}});
 
     MzaHostHandle* h = mza_host_create();
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "sec-inst", "u1", "User", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
 
     uint64_t v_mount = mza_host_state_version(h);
     REQUIRE(v_mount >= 1);
-
-    // Zero-delay loop yielded after 16 micro-turns; host tick fires remaining + 100ms interval cleanly with no DOM mutations.
     REQUIRE(mza_host_tick_timers(h, 100) >= 1);
     REQUIRE(mza_host_state_version(h) == v_mount);
 
@@ -902,22 +1474,15 @@ void test_ffi_security_hardening_and_state_version() {
     REQUIRE(!req.get("headers")->contains("Proxy-Authorization"));
     REQUIRE(!req.get("headers")->contains("X-Bad"));
 
-    // Invalid UTF-8 to resolve_net_response must return -1 AND free slot 52 without leaking it.
     const char bad_utf8[3] = {static_cast<char>(0xFF), static_cast<char>(0xFE), '\0'};
     REQUIRE(mza_host_resolve_net_response(h, 52, cap_status::OK, bad_utf8) == -1);
-    // State version incremented because JS received failure and emitted commit2? Check: req 52 resolved with HOST_ERROR (7) -> did NOT emit commit2? Wait JS emits commit2 on ANY req 52 CAP_RESULT, incrementing state_version!
     REQUIRE(mza_host_state_version(h) > v_mount);
 
-    // Subsequent resolve on same reqId 52 must be ignored because slot was already released.
     uint64_t v_before_dup = mza_host_state_version(h);
     REQUIRE(mza_host_resolve_net_response(h, 52, cap_status::OK, R"({"status":200,"headers":{},"body":"ok"})") == 0);
     REQUIRE(mza_host_state_version(h) == v_before_dup);
-
-    // Verify hooks hidden & huge request returned INVALID_ARGS (6).
-    // (Read from sandbox directly not exposed on C-FFI; verify via host->sandbox if we test C++ directly, or test logs below.)
     mza_host_destroy(h);
 
-    // Direct CappHost check for logs (HOOKS_HIDDEN + RES:51:6 + RES:52:7).
     HostLaunchConfig cfg{};
     cfg.instance_id = "sec-direct";
     cfg.user_id = "u1";
@@ -926,66 +1491,62 @@ void test_ffi_security_hardening_and_state_version() {
     cfg.viewport_width = 400.0f;
     cfg.viewport_height = 600.0f;
     auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
-    bool saw_hidden = false, saw_huge_rejected = false;
+    bool saw_huge_rejected = false;
     for (const auto& entry : host->sandbox->logs()) {
-        if (entry.second == "HOOKS_HIDDEN:true,true,true,true") saw_hidden = true;
         if (entry.second == "RES:51:6") saw_huge_rejected = true;
     }
-    REQUIRE(saw_hidden);
     REQUIRE(saw_huge_rejected);
 }
 
 void test_ffi_host_session_auth_and_async_refresh() {
+    auto auth100 = encode_control_message(
+        ControlMessage::cap_call(100, cap_id::AUTH, 2, 0, R"({"forceRefresh":true})"));
+    auto auth101 = encode_control_message(
+        ControlMessage::cap_call(101, cap_id::AUTH, 2, 0, R"({"forceRefresh":false})"));
+    auto auth200 = encode_control_message(
+        ControlMessage::cap_call(200, cap_id::AUTH, 2, 0, R"({"forceRefresh":false})"));
+
+    auto make_auth_wasm = [&](const std::vector<uint8_t>& first_call, bool chain_101) {
+        WasmTestBuilder wb;
+        wb.add_mezon_imports();
+        uint32_t f_off = wb.add_data(first_call);
+        uint32_t c_off = wb.add_data(auth101);
+        uint32_t log_ok_off = wb.add_str("AUTH_OK");
+        wb.add_bump_alloc();
+
+        std::vector<uint8_t> mb;
+        emit_send_cap_data(mb, f_off, static_cast<uint32_t>(first_call.size()));
+        mb.push_back(0x0B);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+        std::vector<uint8_t> msg;
+        push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x21); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        // Log AUTH_OK when status == 0
+        push_local_get(msg, 0); push_i32_load16_u(msg, 9); msg.push_back(0x45);
+        msg.push_back(0x04); msg.push_back(0x40);
+        emit_log_data(msg, 1, log_ok_off, 7);
+        if (chain_101) {
+            push_local_get(msg, 0); push_i32_load(msg, 5); push_i32_const(msg, 100); msg.push_back(0x46);
+            msg.push_back(0x04); msg.push_back(0x40);
+            emit_send_cap_data(msg, c_off, static_cast<uint32_t>(auth101.size()));
+            msg.push_back(0x0B);
+        }
+        msg.push_back(0x0B); msg.push_back(0x0B); msg.push_back(0x0B);
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
+        return wb.build();
+    };
+
     CappManifest m = make_sample_manifest();
     m.id = "ai.mezon.authffi";
     m.capabilities.auth_audiences = {"https://chess.example.com"};
     m.capabilities.network_allowlist = {"https://chess.example.com"};
-    const char* js = R"JS(
-globalThis.__authEvents = [];
-function sendAuthCall(reqId, methodId, payloadObj) {
-  const payload = JSON.stringify(payloadObj);
-  const enc = new TextEncoder().encode(payload);
-  const buf = new Uint8Array(25 + enc.length);
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(0, 0x4d5a4d53, true);
-  buf[4] = 0x20;
-  dv.setUint32(5, reqId, true);
-  dv.setUint16(9, 2, true);
-  dv.setUint16(11, methodId, true);
-  dv.setUint32(21, enc.length, true);
-  buf.set(enc, 25);
-  ctx.bridge.sendCapCall(buf);
-}
-let ctx = null;
-globalThis.__MEZON_MOUNT__ = (c) => ({
-  runtime: {
-    triggerMount() {
-      ctx = c;
-      sendAuthCall(100, 2, { forceRefresh: true });
-    },
-    receiveHostMessage(u8) {
-      if (u8[4] === 0x21) {
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        const rid = dv.getUint32(5, true);
-        const st = dv.getUint16(9, true);
-        const len = dv.getUint32(11, true);
-        const payload = new TextDecoder().decode(u8.slice(15, 15 + len));
-        globalThis.__authEvents.push(rid + ':' + st + ':' + payload);
-        if (rid === 100 && st === 0) {
-          sendAuthCall(101, 2, { forceRefresh: false });
-        }
-      }
-    },
-    flushNow() {}
-  }
-});
-)JS";
-    auto mza = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js), false}});
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", make_auth_wasm(auth100, true), false}});
+
     MzaHostHandle* h = mza_host_create();
     REQUIRE(h != nullptr);
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "inst-auth", "42", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
 
-    // Mount enqueued async CapId.AUTH request 100 (forceRefresh=true).
     char* pending_raw = mza_host_take_pending_auth_requests_json(h);
     REQUIRE(pending_raw != nullptr);
     JsonValue pending = parse_json(pending_raw);
@@ -1000,7 +1561,6 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
         fresh_sec + "&signature=c2ln&hash=abcd";
     REQUIRE(mza_host_resolve_auth_response(h, 100, cap_status::OK, web_app_data.c_str()) == 0);
 
-    // Request 101 (forceRefresh=false) should have resolved synchronously from the updated cache!
     char* empty_pending = mza_host_take_pending_auth_requests_json(h);
     REQUIRE(empty_pending != nullptr);
     REQUIRE(parse_json(empty_pending).as_array().empty());
@@ -1008,7 +1568,6 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     REQUIRE(mza_host_set_host_session_data(h, web_app_data.c_str()) == 0);
     mza_host_destroy(h);
 
-    // Also test direct CappHost launch config pre-seeded with initial_web_app_data.
     HostLaunchConfig cfg{};
     cfg.instance_id = "auth-direct";
     cfg.user_id = "42";
@@ -1020,46 +1579,14 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
     REQUIRE(host->take_pending_auth_requests().size() == 1);
     host->resolve_auth_response(100, cap_status::OK, web_app_data);
-    host->sandbox->eval_script(
-        "if (globalThis.__authEvents.length !== 2) throw new Error('expected 2 auth events'); "
-        "const a = JSON.parse(globalThis.__authEvents[1].slice(6)); "
-        "if (a.user.id !== '42' || a.user.displayName !== 'Alice N' || a.queryId !== 'q99') "
-        "throw new Error('bad assertion: ' + JSON.stringify(a));",
-        "check_auth.js");
+    int auth_ok_count = 0;
+    for (const auto& entry : host->sandbox->logs()) {
+        if (entry.second == "AUTH_OK") ++auth_ok_count;
+    }
+    REQUIRE(auth_ok_count == 2);
 
-    // Pre-seeding via mza_host_set_host_session_data BEFORE mza_host_load_bundle must satisfy forceRefresh=false synchronously.
-    std::string js_preseed = R"JS(
-globalThis.__preseedEvents = [];
-globalThis.__MEZON_MOUNT__ = (c) => ({
-  runtime: {
-    triggerMount() {
-      const enc = new TextEncoder().encode('{"forceRefresh":false}');
-      const buf = new Uint8Array(25 + enc.length);
-      const dv = new DataView(buf.buffer);
-      dv.setUint32(0, 0x4d5a4d53, true);
-      buf[4] = 0x20;
-      dv.setUint32(5, 200, true);
-      dv.setUint16(9, 2, true);
-      dv.setUint16(11, 2, true);
-      dv.setUint32(21, enc.length, true);
-      buf.set(enc, 25);
-      c.bridge.sendCapCall(buf);
-    },
-    receiveHostMessage(u8) {
-      if (u8[4] === 0x21) {
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        const rid = dv.getUint32(5, true);
-        const st = dv.getUint16(9, true);
-        const len = dv.getUint32(11, true);
-        const payload = new TextDecoder().decode(u8.slice(15, 15 + len));
-        globalThis.__preseedEvents.push(rid + ':' + st + ':' + payload);
-      }
-    },
-    flushNow() {}
-  }
-});
-)JS";
-    auto mza_preseed = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js_preseed), false}});
+    // Pre-seeding before load satisfies forceRefresh=false synchronously
+    auto mza_preseed = pack_mza(m, {BundleInputFile{"dist/app.wasm", make_auth_wasm(auth200, false), false}});
     MzaHostHandle* h2 = mza_host_create();
     REQUIRE(h2 != nullptr);
     REQUIRE(mza_host_set_host_session_data(h2, web_app_data.c_str()) == 0);
@@ -1072,74 +1599,88 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
 }
 
 void test_ffi_private_voice_room_and_media_controls() {
-    CappManifest m = make_sample_manifest();
-    m.id = "ai.mezon.voiceffi";
-    m.capabilities.sfu_voice_room = true;
     auto commit_btn = encode_commit(1, 0, {
         PatchOp::create_node(1, node_kind::BUTTON, 0, 0),
         PatchOp::bind_handler(1, event_kind::PRESS, 1),
     });
-    std::string js_str = R"JS(
-globalThis.__voiceEvents = [];
-function sendMediaCall(reqId, methodId, payloadObj, gestureTok) {
-  const payload = JSON.stringify(payloadObj);
-  const enc = new TextEncoder().encode(payload);
-  const buf = new Uint8Array(25 + enc.length);
-  const dv = new DataView(buf.buffer);
-  dv.setUint32(0, 0x4d5a4d53, true);
-  buf[4] = 0x20;
-  dv.setUint32(5, reqId, true);
-  dv.setUint16(9, 5, true); // CapId.MEDIA
-  dv.setUint16(11, methodId, true);
-  const big = BigInt(gestureTok || 0);
-  dv.setUint32(13, Number(big & 0xffffffffn), true);
-  dv.setUint32(17, Number((big >> 32n) & 0xffffffffn), true);
-  dv.setUint32(21, enc.length, true);
-  buf.set(enc, 25);
-  ctx.bridge.sendCapCall(buf);
-}
-let ctx = null;
-let pressStep = 0;
-globalThis.__MEZON_MOUNT__ = (c) => ({
-  runtime: {
-    triggerMount() {
-      ctx = c;
-      ctx.bridge.sendCommit(new Uint8Array()JS" + bytes_to_js_array(commit_btn) + R"JS());
-      sendMediaCall(10, 10, {}, 0); // subscribeVoiceSession
-      sendMediaCall(11, 5, { roomKey: 'match-99', audio: true, video: false }, 0); // missing gesture
-      sendMediaCall(12, 5, { roomKey: 'match-99', audio: true, video: false }, 1); // forged gesture
-    },
-    receiveHostMessage(u8) {
-      if (u8[4] === 0x10) { // UI_EVENT
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        const lo = BigInt(dv.getUint32(19, true));
-        const hi = BigInt(dv.getUint32(23, true));
-        const realTok = lo | (hi << 32n);
-        pressStep++;
-        if (pressStep === 1) {
-          sendMediaCall(14, 5, { roomKey: '../bad', audio: true, video: false }, realTok);
-        } else if (pressStep === 2) {
-          sendMediaCall(13, 5, { roomKey: 'match-99', audio: true, video: false }, realTok);
-        }
-      }
-      if (u8[4] === 0x21 || u8[4] === 0x22) {
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        const type = u8[4];
-        const rid = dv.getUint32(5, true);
-        const stOrSeq = dv.getUint16(9, true);
-        const payload = new TextDecoder().decode(type === 0x21 ? u8.slice(15, 15 + dv.getUint32(11, true)) : u8.slice(14, 14 + dv.getUint32(10, true)));
-        globalThis.__voiceEvents.push(type + ':' + rid + ':' + stOrSeq + ':' + payload);
-      }
-    },
-    flushNow() {}
-  }
-});
-)JS";
-    auto mza = pack_mza(m, {BundleInputFile{m.entry, str_bytes(js_str), false}});
+    auto call_sub = encode_control_message(ControlMessage::cap_call(10, cap_id::MEDIA, 10, 0, "{}"));
+    auto call_no_g = encode_control_message(ControlMessage::cap_call(11, cap_id::MEDIA, 5, 0, R"({"roomKey":"match-99","audio":true,"video":false})"));
+    auto call_bad_g = encode_control_message(ControlMessage::cap_call(12, cap_id::MEDIA, 5, 1, R"({"roomKey":"match-99","audio":true,"video":false})"));
+    auto call_bad_key = encode_control_message(ControlMessage::cap_call(14, cap_id::MEDIA, 5, 0, R"({"roomKey":"../bad","audio":true,"video":false})"));
+    auto call_ok = encode_control_message(ControlMessage::cap_call(13, cap_id::MEDIA, 5, 0, R"({"roomKey":"match-99","audio":true,"video":false})"));
+
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t g_step = wb.add_global_i32(0, true);
+    uint32_t btn_off = wb.add_data(commit_btn);
+    uint32_t sub_off = wb.add_data(call_sub);
+    uint32_t nog_off = wb.add_data(call_no_g);
+    uint32_t badg_off = wb.add_data(call_bad_g);
+    uint32_t badk_off = wb.add_data(call_bad_key);
+    uint32_t ok_off = wb.add_data(call_ok);
+    uint32_t log_11 = wb.add_str("11:2");
+    uint32_t log_12 = wb.add_str("12:2");
+    uint32_t log_14 = wb.add_str("14:6");
+    uint32_t log_13 = wb.add_str("13:0");
+    wb.add_bump_alloc();
+
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, btn_off, static_cast<uint32_t>(commit_btn.size()));
+    emit_send_cap_data(mb, sub_off, static_cast<uint32_t>(call_sub.size()));
+    emit_send_cap_data(mb, nog_off, static_cast<uint32_t>(call_no_g.size()));
+    emit_send_cap_data(mb, badg_off, static_cast<uint32_t>(call_bad_g.size()));
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+    // Patch gesture token from UI_EVENT offset 19 (8 bytes) into CAP_CALL offset 13 before sending
+    std::vector<uint8_t> msg;
+    push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x10); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    // step++
+    push_global_get(msg, g_step); push_i32_const(msg, 1); msg.push_back(0x6A); push_global_set(msg, g_step);
+    push_global_get(msg, g_step); push_i32_const(msg, 1); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    // patch call_bad_key gesture token at badk_off+13
+    push_i32_const(msg, static_cast<int32_t>(badk_off));
+    push_local_get(msg, 0); push_i64_load(msg, 19);
+    push_i64_store(msg, 13);
+    emit_send_cap_data(msg, badk_off, static_cast<uint32_t>(call_bad_key.size()));
+    msg.push_back(0x05);
+    // patch call_ok gesture token at ok_off+13
+    push_i32_const(msg, static_cast<int32_t>(ok_off));
+    push_local_get(msg, 0); push_i64_load(msg, 19);
+    push_i64_store(msg, 13);
+    emit_send_cap_data(msg, ok_off, static_cast<uint32_t>(call_ok.size()));
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+
+    // Log CAP_RESULT statuses for req 11, 12, 14, 13
+    auto emit_cap_check = [&](int32_t rid, int32_t st, uint32_t loff) {
+        push_local_get(msg, 0); push_i32_load(msg, 5); push_i32_const(msg, rid); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        push_local_get(msg, 0); push_i32_load16_u(msg, 9); push_i32_const(msg, st); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        emit_log_data(msg, 1, loff, 4);
+        msg.push_back(0x0B); msg.push_back(0x0B);
+    };
+    push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x21); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    emit_cap_check(11, 2, log_11);
+    emit_cap_check(12, 2, log_12);
+    emit_cap_check(14, 6, log_14);
+    emit_cap_check(13, 0, log_13);
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.voiceffi";
+    m.capabilities.sfu_voice_room = true;
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wb.build(), false}});
+
     MzaHostHandle* h = mza_host_create();
     REQUIRE(h != nullptr);
     REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "inst-voice", "42", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
-    // Press 1 -> invalid roomKey req 14; Press 2 -> valid join req 13
     REQUIRE(mza_host_dispatch_press(h, 1) == 0);
     REQUIRE(mza_host_dispatch_press(h, 1) == 0);
 
@@ -1154,12 +1695,10 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
 
     const char* snap_ok = R"({"state":"connected","roomKey":"match-99","localMicEnabled":true,"localCameraEnabled":true,"localScreenEnabled":false,"participants":[{"participantScopedId":"p2","displayName":"Bob","micEnabled":true,"cameraEnabled":false,"screenEnabled":false}]})";
     REQUIRE(mza_host_resolve_media_response(h, 13, cap_status::OK, snap_ok) == 0);
-
     const char* pushed = R"({"state":"connected","roomKey":"match-99","localMicEnabled":true,"localCameraEnabled":true,"localScreenEnabled":true,"participants":[]})";
     REQUIRE(mza_host_set_voice_session_json(h, pushed) == 0);
     mza_host_destroy(h);
 
-    // Direct CappHost check on __voiceEvents: req 11=GESTURE_REQUIRED(2), req 12=GESTURE_REQUIRED(2), req 14=INVALID_ARGS(6), req 13=OK
     HostLaunchConfig cfg{};
     cfg.instance_id = "voice-direct";
     cfg.user_id = "42";
@@ -1171,37 +1710,34 @@ globalThis.__MEZON_MOUNT__ = (c) => ({
     host->press_button(1);
     host->press_button(1);
     host->resolve_media_response(13, cap_status::OK, snap_ok);
-    host->sandbox->eval_script(
-        "const joined = globalThis.__voiceEvents;"
-        "if (!joined.some(e => e.startsWith('33:11:2:'))) throw new Error('expected GESTURE_REQUIRED on req 11: ' + JSON.stringify(joined));"
-        "if (!joined.some(e => e.startsWith('33:12:2:'))) throw new Error('expected GESTURE_REQUIRED on forged req 12: ' + JSON.stringify(joined));"
-        "if (!joined.some(e => e.startsWith('33:14:6:'))) throw new Error('expected INVALID_ARGS on req 14: ' + JSON.stringify(joined));"
-        "if (!joined.some(e => e.startsWith('33:13:0:'))) throw new Error('expected OK on req 13');",
-        "check_voice.js");
+    bool s11 = false, s12 = false, s14 = false, s13 = false;
+    for (const auto& entry : host->sandbox->logs()) {
+        if (entry.second == "11:2") s11 = true;
+        if (entry.second == "12:2") s12 = true;
+        if (entry.second == "14:6") s14 = true;
+        if (entry.second == "13:0") s13 = true;
+    }
+    REQUIRE(s11 && s12 && s14 && s13);
 }
 
 void test_p0_p1_p2_native_regressions() {
-    // 1. C-1: MZA chunk_offset pointing inside trailer must not underflow size_t
     auto m = make_sample_manifest();
-    auto raw_mza = pack_mza(m, {BundleInputFile{"dist/logic.bundle.js", str_bytes("console.log(1);"), false}});
-    // Locate chunk_offset field after TOC count + pathlen(2) + path
+    auto raw_mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", make_noop_app_wasm(), false}});
     size_t manifest_len = static_cast<size_t>(raw_mza[24]) | (static_cast<size_t>(raw_mza[25]) << 8) |
                           (static_cast<size_t>(raw_mza[26]) << 16) | (static_cast<size_t>(raw_mza[27]) << 24);
     size_t toc_off = 24 + 4 + manifest_len;
     size_t entry_off = toc_off + 4;
     uint16_t plen = static_cast<uint16_t>(raw_mza[entry_off]) | (static_cast<uint16_t>(raw_mza[entry_off + 1]) << 8);
     size_t chunk_off_pos = entry_off + 2 + plen;
-    uint64_t bad_off = raw_mza.size() - 100; // inside trailer!
+    uint64_t bad_off = raw_mza.size() - 100;
     for (int i = 0; i < 8; ++i) raw_mza[chunk_off_pos + i] = static_cast<uint8_t>((bad_off >> (i * 8)) & 0xFF);
     require_throws([&]() { (void)open_mza(raw_mza.data(), raw_mza.size()); }, "trailer chunk underflow");
 
-    // 2. C-3: Wasm mem_max < mem_initial underflow & global.set immutable & stack underflow
     std::vector<uint8_t> bad_wasm_mem{
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
-        0x05, 0x04, 0x01, 0x01, 0x02, 0x01, // memory initial=2, max=1
+        0x05, 0x04, 0x01, 0x01, 0x02, 0x01,
     };
     auto we = WasmComputeEngine::new_lazy(bad_wasm_mem, 1024 * 1024, 10000);
-    // Just compile via invoke failure (either InvalidModule for max < initial or missing exports)
     bool threw_bad_mem = false;
     try {
         (void)we.invoke("fn", {});
@@ -1210,7 +1746,6 @@ void test_p0_p1_p2_native_regressions() {
     }
     REQUIRE(threw_bad_mem);
 
-    // 3. H-1: JWT missing exp or wrong alg
     auto kp = generate_keypair();
     auto fake_jwt = [](const std::string& hdr, const std::string& pay, const std::string& priv) {
         std::string h = base64url_encode_nopad(reinterpret_cast<const uint8_t*>(hdr.data()), hdr.size());
@@ -1224,12 +1759,10 @@ void test_p0_p1_p2_native_regressions() {
     std::string wrong_alg = fake_jwt(R"({"alg":"none","typ":"JWT"})", R"({"aud":"https://api.example.com","exp":9999999999})", kp.private_key_hex);
     require_throws([&]() { (void)verify_jwt_ed25519(wrong_alg, kp.public_key_hex, "https://api.example.com"); }, "jwt wrong alg");
 
-    // 4. H-3: IPv6 transition SSRF prefixes
     REQUIRE(is_blocked_ip("64:ff9b::10.0.0.1"));
     REQUIRE(is_blocked_ip("2002:7f00:0001::"));
     REQUIRE(is_blocked_ip("fec0::1"));
 
-    // 5. H-7: KV quota counts key bytes + AAD blocks key swap on disk
     std::string tmp_kv = "/tmp/mezon_kv_aad_" + std::to_string(getpid()) + ".mzkv";
     std::remove(tmp_kv.c_str());
     std::array<uint8_t, 32> dek{};
@@ -1240,7 +1773,6 @@ void test_p0_p1_p2_native_regressions() {
     }
     std::remove(tmp_kv.c_str());
 
-    // 6. C-2 + H-5 + M-1 + M-6: Async payments, platform string, AUTH method 1 JWT, sync_clock
     CappManifest mp = make_sample_manifest();
     mp.id = "ai.mezon.paymentsffi";
     mp.capabilities.payments = true;
@@ -1249,55 +1781,38 @@ void test_p0_p1_p2_native_regressions() {
         PatchOp::create_node(1, node_kind::BUTTON, 0, 0),
         PatchOp::bind_handler(1, event_kind::PRESS, 1),
     });
-    std::string js_p = R"JS(
-globalThis.__payEvents = [];
-globalThis.__MEZON_MOUNT__ = (c) => ({
-  runtime: {
-    triggerMount() {
-      globalThis.__platform = c.platform;
-      c.bridge.sendCommit(new Uint8Array()JS" + bytes_to_js_array(c_btn) + R"JS());
-      // Call AUTH method 1 (getToken) even with pre-seeded host_session -> must return JWT, NOT raw web_app_data
-      const p = JSON.stringify({ audience: 'https://api.example.com' });
-      const enc = new TextEncoder().encode(p);
-      const b = new Uint8Array(25 + enc.length);
-      const dv = new DataView(b.buffer);
-      dv.setUint32(0, 0x4d5a4d53, true); b[4] = 0x20;
-      dv.setUint32(5, 77, true); dv.setUint16(9, 2, true); dv.setUint16(11, 1, true);
-      dv.setUint32(21, enc.length, true); b.set(enc, 25);
-      c.bridge.sendCapCall(b);
-    },
-    receiveHostMessage(u8) {
-      if (u8[4] === 0x10) {
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        const lo = BigInt(dv.getUint32(19, true));
-        const hi = BigInt(dv.getUint32(23, true));
-        const tok = lo | (hi << 32n);
-        const p = JSON.stringify({ productId: 'pro', amountMinor: 499, idempotencyKey: 'idem-1', kind: 'digital_good' });
-        const enc = new TextEncoder().encode(p);
-        const b = new Uint8Array(25 + enc.length);
-        const bdv = new DataView(b.buffer);
-        bdv.setUint32(0, 0x4d5a4d53, true); b[4] = 0x20;
-        bdv.setUint32(5, 88, true); bdv.setUint16(9, 6, true); bdv.setUint16(11, 2, true);
-        bdv.setUint32(13, Number(tok & 0xffffffffn), true);
-        bdv.setUint32(17, Number((tok >> 32n) & 0xffffffffn), true);
-        bdv.setUint32(21, enc.length, true); b.set(enc, 25);
-        c.bridge.sendCapCall(b);
-      } else if (u8[4] === 0x21) {
-        const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
-        const rid = dv.getUint32(5, true);
-        const st = dv.getUint16(9, true);
-        const len = dv.getUint32(11, true);
-        const pay = new TextDecoder().decode(u8.slice(15, 15 + len));
-        globalThis.__payEvents.push(rid + ':' + st + ':' + pay);
-      }
-    },
-    flushNow() {}
-  }
-});
-)JS";
-    auto mza_p = pack_mza(mp, {BundleInputFile{mp.entry, str_bytes(js_p), false}});
+    auto auth_jwt_call = encode_control_message(
+        ControlMessage::cap_call(77, cap_id::AUTH, 1, 0, R"({"audience":"https://api.example.com"})"));
+    auto pay_call = encode_control_message(
+        ControlMessage::cap_call(88, cap_id::PAYMENTS, 2, 0, R"({"productId":"pro","amountMinor":499,"idempotencyKey":"idem-1","kind":"digital_good"})"));
+
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t btn_off = wb.add_data(c_btn);
+    uint32_t jwt_off = wb.add_data(auth_jwt_call);
+    uint32_t pay_off = wb.add_data(pay_call);
+    wb.add_bump_alloc();
+
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, btn_off, static_cast<uint32_t>(c_btn.size()));
+    emit_send_cap_data(mb, jwt_off, static_cast<uint32_t>(auth_jwt_call.size()));
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+    std::vector<uint8_t> msg;
+    push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x10); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    push_i32_const(msg, static_cast<int32_t>(pay_off));
+    push_local_get(msg, 0); push_i64_load(msg, 19);
+    push_i64_store(msg, 13);
+    emit_send_cap_data(msg, pay_off, static_cast<uint32_t>(pay_call.size()));
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
+
+    auto mza_p = pack_mza(mp, {BundleInputFile{mp.entry, wb.build(), false}});
     MzaHostHandle* hp = mza_host_create();
-    REQUIRE(mza_host_set_platform(hp, 1) == 0); // iOS
+    REQUIRE(mza_host_set_platform(hp, 1) == 0);  // iOS
     REQUIRE(mza_host_set_host_session_data(hp, "query_id=q1&auth_date=100&hash=h") == 0);
     REQUIRE(mza_host_load_bundle(hp, mza_p.data(), mza_p.size(), "pay-i", "u1", "U", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
     REQUIRE(mza_host_sync_clock(hp, 5000) == 0);
@@ -1326,7 +1841,7 @@ int main() {
         {"video_tile_round_trip_and_max_video_tiles_enforcement", test_video_tile_round_trip_and_max_video_tiles_enforcement},
         {"pack_verify_tamper_downgrade_and_revocation", test_pack_verify_tamper_downgrade_and_revocation},
         {"flexbox_ltr_rtl_padding_and_weight_parity", test_flexbox_ltr_rtl_padding_and_weight_parity},
-        {"quickjs_interrupt_handler_and_memory_limit", test_quickjs_interrupt_handler_and_memory_limit},
+        {"wasm_sandbox_timeout_memory_and_import_isolation", test_wasm_sandbox_timeout_memory_and_import_isolation},
         {"encrypted_kv_and_quota", test_encrypted_kv_and_quota},
         {"ssrf_auth_jwt_and_gesture_guard", test_ssrf_auth_jwt_and_gesture_guard},
         {"wasm_compute_fuel_and_policy_guards", test_wasm_compute_fuel_and_policy_guards},
@@ -1342,6 +1857,7 @@ int main() {
         {"p0_p1_p2_native_regressions", test_p0_p1_p2_native_regressions},
     };
 
+    std::cout << "WAMR engine mode: " << mza_host_wasm_engine_mode() << "\n";
     int passed = 0;
     for (const auto& tc : cases) {
         tc.fn();

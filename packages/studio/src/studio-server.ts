@@ -155,6 +155,7 @@ function copyTemplateWithoutArtifacts(srcDir: string, dstDir: string): void {
     if (
       entry.name === "dist" ||
       entry.name === "node_modules" ||
+      entry.name === "target" ||
       entry.name === ".git" ||
       entry.name === "tsconfig.json"
     ) {
@@ -176,7 +177,15 @@ function replaceOriginInSources(dirPath: string, oldOrigins: string[], newOrigin
     const full = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
       replaceOriginInSources(full, oldOrigins, newOrigin);
-    } else if (entry.isFile() && (entry.name.endsWith(".ts") || entry.name.endsWith(".tsx"))) {
+    } else if (
+      entry.isFile() &&
+      (entry.name.endsWith(".ts") ||
+        entry.name.endsWith(".tsx") ||
+        entry.name.endsWith(".rs") ||
+        entry.name.endsWith(".c") ||
+        entry.name.endsWith(".cpp") ||
+        entry.name.endsWith(".h"))
+    ) {
       let text = fs.readFileSync(full, "utf8");
       let changed = false;
       for (const oldOrigin of oldOrigins) {
@@ -613,6 +622,18 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
 
         const validatedInputManifest = validateManifest(rawManifest);
         fs.writeFileSync(manifestPath, JSON.stringify(rawManifest, null, 2) + "\n", "utf8");
+
+        // Rewrite relative mezon-capp-sdk path in copied Cargo.toml so temp builds resolve cleanly.
+        const cargoTomlPath = path.join(projectCopy, "Cargo.toml");
+        if (fs.existsSync(cargoTomlPath)) {
+          const absSdkDir = path.join(defaultRepoRoot, "sdks/rust/mezon-capp-sdk");
+          let cargoTxt = fs.readFileSync(cargoTomlPath, "utf8");
+          cargoTxt = cargoTxt.replace(
+            /(mezon-capp-sdk\s*=\s*\{\s*path\s*=\s*)"[^"]+"/g,
+            `$1${JSON.stringify(absSdkDir)}`
+          );
+          fs.writeFileSync(cargoTomlPath, cargoTxt, "utf8");
+        }
 
         const preDoctor = runDoctor(projectCopy);
         if (!preDoctor.ok) {
