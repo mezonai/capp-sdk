@@ -1,6 +1,6 @@
 # Getting Started: Build Your First Mezon Channel App (Capp)
 
-A **Mezon Channel App (Capp)** compiles **Rust**, **C**, or **C++** into a compact Core WebAssembly binary (`dist/app.wasm`), packaged in a signed `.mza` archive that renders natively across **Mezon Web**, **Desktop (GPUI)**, **Android**, and **iOS** via the Option 2 Hybrid WAMR runtime.
+A **Mezon Channel App (Capp)** compiles **Rust**, **C**, or **C++** into a compact Core WebAssembly binary (`dist/app.wasm`), packaged in a signed `.mza` archive that renders natively across **Mezon Web**, **Desktop (GPUI)**, **Android**, and **iOS** via the Hybrid WAMR runtime.
 
 ---
 

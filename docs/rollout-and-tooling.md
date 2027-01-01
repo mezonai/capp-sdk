@@ -8,7 +8,7 @@ This document defines platform verification criteria, the native developer CLI (
 
 ## 1. Platform Verification Gates
 
-### Option 2 Hybrid WAMR & App Store Compliance (Guidelines 2.5.2 & 4.7)
+### Hybrid WAMR & App Store Compliance (Guidelines 2.5.2 & 4.7)
 - **Desktop & Android (`x86_64`/`AMD_64`, non-Windows):** Native suite verifies `wamr-fast-jit` (`20 / 20 native tests passed.`, including `WasmWatchdog` loop interruption, memory ceiling enforcement, bulk-memory, `f32`, and zero-import `WasmComputeEngine`).
 - **iOS-Parity Fast-Interpreter Build (`-DMEZON_WASM_FORCE_INTERP=ON`):** CI compiles the entire native library in `wamr-fast-interp` mode, runs `20 / 20 native tests passed.`, and verifies `nm libmezon_capp_ffi_static.a | grep -i "fast_jit"` outputs **nothing** (zero JIT symbols linked into iOS binaries).
 - **Commerce:** Digital goods and subscriptions require `apple_iap` on iOS and `google_play_billing` on Android.
@@ -63,7 +63,7 @@ Threshold breaches feed the **Mezon Registry Revocation & Quarantine List**.
 
 | Design Challenge | Architectural Solution | Reference |
 | :--- | :--- | :--- |
-| Native performance without JIT on iOS | **Option 2 Hybrid WAMR 2.4.6:** `wamr-fast-jit` on non-iOS `x86_64`, `wamr-fast-interp` (zero JIT symbols) on iOS / `arm64` / Windows, native `WebAssembly` on Web. | [Architecture](architecture.md#2-option-2-hybrid-wasm-4-target-runtime-matrix) |
+| Native performance without JIT on iOS | **Hybrid WAMR 2.4.6:** `wamr-fast-jit` on non-iOS `x86_64`, `wamr-fast-interp` (zero JIT symbols) on iOS / `arm64` / Windows, native `WebAssembly` on Web. | [Architecture](architecture.md#2-hybrid-wasm-4-target-runtime-matrix) |
 | Language flexibility without JS runtime bloat | Removed `QuickJS-ng` completely; unified Rust (`mezon-capp-sdk`) and freestanding C/C++ (`mezon_capp.h`) on `mezon_capp_v1` (`"mezon"`). | [Guest SDKs & UI Spec](sdk-and-ui-spec.md#1-the-mezon_capp_v1-webassembly-abi) |
 | Same-origin Web Worker escape | Cross-origin cookie-less `<iframe sandbox="allow-scripts">` running `WasmCappSandbox` with CSP `connect-src 'none'` and `'wasm-unsafe-eval'`. | [Architecture](architecture.md#a-web-sandbox-isolation) |
 | Infinite loops & memory bombs in guest Wasm | `WAMR_BUILD_THREAD_MGR=1` + `WasmWatchdog` (`wasm_runtime_terminate()`) + section-5 memory pre-validation + linear memory ceiling checks. | [Bundle & Security](bundle-and-security.md#1-indexed-mza-bundle-format-mza1) |

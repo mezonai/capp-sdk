@@ -6,7 +6,7 @@ Mezon Channel Apps (Capps) compile **Rust**, **C**, or **C++** to compact **Core
 
 ---
 
-## Option 2 Hybrid Wasm Execution Model
+## Native Execution Model
 
 | Platform / Arch | Engine | Engine Mode (`mza_host_wasm_engine_mode()`) | Notes |
 | :--- | :--- | :--- | :--- |
@@ -124,7 +124,7 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 | Document | Description |
 | :--- | :--- |
 | **[Getting Started Guide](docs/getting-started.md)** | **Start here:** install toolchains, scaffold Rust or C Capps, validate with `doctor`, build `.mza`, sign, and run locally. |
-| [Architecture & Platform Runtimes](docs/architecture.md) | Option 2 Hybrid WAMR execution modes, App Store 2.5.2/4.7 compliance, Android W^X, `retained` vs `webview`, sandbox isolation, and storage encryption. |
+| [Architecture & Platform Runtimes](docs/architecture.md) | Hybrid WAMR execution modes, App Store 2.5.2/4.7 compliance, Android W^X, `retained` vs `webview`, sandbox isolation, and storage encryption. |
 | [Guest SDKs & UI Specification](docs/sdk-and-ui-spec.md) | Rust `mezon-capp-sdk`, C/C++ `mezon_capp.h`, `mezon_capp_v1` Wasm ABI, capabilities, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
 | [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`/`MZ2D`), TLV props, atomic commits, credits, and DoS limits. |
 | [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, Wasm import/memory validation, two-layer Ed25519 trust + kill-switch. |
