@@ -1,0 +1,32 @@
+{
+  "id": "ai.mezon.webgl-stage",
+  "version": "1.0.0",
+  "version_code": 1,
+  "sdk_api_version": 1,
+  "min_host_version": "2.4.0",
+  "ui_mode": "webview",
+  "entry": "index.html",
+  "requested_tier": "standard",
+  "capabilities": {
+    "kv_local_quota_mb": 2,
+    "auth_audiences": [],
+    "network_allowlist": [],
+    "image_proxy_allowlist": [],
+    "chat_card_post": false,
+    "sfu_audio_meter": false,
+    "payments": false
+  },
+  "assets": {
+    "icon": "assets/icon.png"
+  },
+  "integrity": {
+    "hash_algorithm": "sha256",
+    "wasm_compute": null
+  },
+  "webview": {
+    "presentation": "stage",
+    "webgl": true,
+    "webgpu": false,
+    "preferred_aspect_ratio": "16:9"
+  }
+}
