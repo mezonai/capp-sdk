@@ -17,6 +17,7 @@ pub struct WasmExportEntry {
 pub struct WasmInspection {
     pub valid_magic: bool,
     pub version: u32,
+    pub has_start_section: bool,
     pub imports: Vec<WasmImportEntry>,
     pub exports: Vec<WasmExportEntry>,
     pub initial_memory_pages: u64,
@@ -32,6 +33,7 @@ pub fn inspect_wasm_binary(bytes: &[u8]) -> Result<WasmInspection> {
         return Ok(WasmInspection {
             valid_magic: false,
             version: 0,
+            has_start_section: false,
             imports: Vec::new(),
             exports: Vec::new(),
             initial_memory_pages: 0,
@@ -44,6 +46,7 @@ pub fn inspect_wasm_binary(bytes: &[u8]) -> Result<WasmInspection> {
         bail!("Unsupported Core Wasm version: {version}");
     }
 
+    let mut has_start_section = false;
     let mut imports = Vec::new();
     let mut exports = Vec::new();
     let mut initial_memory_pages = 0u64;
@@ -55,6 +58,9 @@ pub fn inspect_wasm_binary(bytes: &[u8]) -> Result<WasmInspection> {
                 if num != 1 {
                     bail!("Unsupported Core Wasm version: {num}");
                 }
+            }
+            Payload::StartSection { .. } => {
+                has_start_section = true;
             }
             Payload::ImportSection(reader) => {
                 for imp in reader {
@@ -92,6 +98,7 @@ pub fn inspect_wasm_binary(bytes: &[u8]) -> Result<WasmInspection> {
     Ok(WasmInspection {
         valid_magic: true,
         version,
+        has_start_section,
         imports,
         exports,
         initial_memory_pages,

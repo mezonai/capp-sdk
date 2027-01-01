@@ -714,6 +714,87 @@ void test_wasm_sandbox_timeout_memory_and_import_isolation() {
             [&]() { WasmSandbox sb(wb.build(), 4 * 1024 * 1024, 200); },
             "forbidden import module");
     }
+
+    // 5. Section 8 (start section) rejected before instantiation
+    {
+        std::vector<uint8_t> start_wasm = {
+            0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+            0x03, 0x02, 0x01, 0x00,
+            0x08, 0x01, 0x00,
+            0x0A, 0x04, 0x01, 0x02, 0x00, 0x0B,
+        };
+        require_throws(
+            [&]() { WasmSandbox sb(start_wasm, 4 * 1024 * 1024, 200); },
+            "start section forbidden");
+    }
+
+    // 6. capp_alloc returning 0 (null) rejected instead of corrupting memory offset 0
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        wb.add_mezon_imports();
+        wb.export_func("capp_alloc", wb.add_func({0x7F}, {0x7F}, {}, {0x41, 0x00, 0x0B}));
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        WasmSandbox sb(wb.build(), 4 * 1024 * 1024, 200);
+        require_throws(
+            [&]() { sb.mount_app("inst", "u", "User", "c"); },
+            "null pointer from capp_alloc");
+    }
+
+    // 7. send_commit returns -1 once outbound commit queue limit (64) is reached
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 1;
+        wb.add_mezon_imports();
+        wb.add_bump_alloc(4096);
+        std::vector<uint8_t> body;
+        // local 2: counter i = 0, local 3: fail_seen = 0
+        body.push_back(0x03);
+        body.push_back(0x40);
+        push_i32_const(body, 0);
+        push_i32_const(body, 1);
+        body.push_back(0x10);  // call send_commit(0, 1) -> func idx 0
+        body.push_back(0x00);
+        push_i32_const(body, -1);
+        body.push_back(0x46);  // eq -1
+        body.push_back(0x04);
+        body.push_back(0x40);
+        push_i32_const(body, 1);
+        body.push_back(0x21);
+        body.push_back(0x03);
+        body.push_back(0x0B);
+        body.push_back(0x20);
+        body.push_back(0x02);
+        push_i32_const(body, 1);
+        body.push_back(0x6A);
+        body.push_back(0x22);
+        body.push_back(0x02);
+        push_i32_const(body, 70);
+        body.push_back(0x48);  // i32.lt_s
+        body.push_back(0x0D);
+        body.push_back(0x00);
+        body.push_back(0x0B);
+        body.push_back(0x20);
+        body.push_back(0x03);
+        body.push_back(0x04);
+        body.push_back(0x40);
+        uint32_t off = wb.add_str("QUEUE_CAPPED");
+        emit_log_data(body, 1, off, 12);
+        body.push_back(0x0B);
+        body.push_back(0x0B);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {0x7F, 0x7F}, body));
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, {0x0B}));
+        WasmSandbox sb(wb.build(), 4 * 1024 * 1024, 200);
+        sb.mount_app("inst", "u", "User", "c");
+        bool capped = false;
+        for (const auto& entry : sb.logs()) {
+            if (entry.second == "QUEUE_CAPPED") capped = true;
+        }
+        REQUIRE(capped);
+        REQUIRE(sb.drain_commits().size() == 64);
+    }
 }
 
 void test_encrypted_kv_and_quota() {

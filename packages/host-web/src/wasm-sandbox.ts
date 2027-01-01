@@ -7,6 +7,9 @@ const MAX_CAP_CALL_BYTES = 2 * 1024 * 1024;
 const MAX_SURFACE2D_BYTES = 256 * 1024;
 const MAX_LOG_BYTES = 4096;
 const MAX_RANDOM_BYTES = 65_536;
+const MAX_BRIDGE_CALLS_PER_TICK = 128;
+const MAX_BRIDGE_BYTES_PER_TICK = 8 * 1024 * 1024;
+const MAX_LOGS_PER_TICK = 128;
 const MAX_TIMERS = 64;
 const MAX_DELAY_MS = 3_600_000;
 const MIN_INTERVAL_MS = 50;
@@ -88,29 +91,57 @@ function readUleb32(bytes: Uint8Array, end: number, state: { pos: number }): num
   }
 }
 
-function validateInitialMemoryPages(bytes: Uint8Array, maxPages: number): void {
+function encodeUleb32(n: number): number[] {
+  const out: number[] = [];
+  let v = n >>> 0;
+  do {
+    let b = v & 0x7f;
+    v >>>= 7;
+    if (v !== 0) b |= 0x80;
+    out.push(b);
+  } while (v !== 0);
+  return out;
+}
+
+function validateAndClampWasmBinary(bytes: Uint8Array, maxPages: number): Uint8Array<ArrayBuffer> {
+  const chunks: Uint8Array[] = [bytes.slice(0, 8)];
+  let seenMemory = false;
   const state = { pos: 8 };
   while (state.pos < bytes.byteLength) {
+    const secStart = state.pos;
     const secId = bytes[state.pos++]!;
     const secLen = readUleb32(bytes, bytes.byteLength, state);
     if (secLen > bytes.byteLength - state.pos) {
       throw new WasmSandboxError("Wasm section length exceeds binary size");
     }
-    const secEnd = state.pos + secLen;
+    const bodyStart = state.pos;
+    const secEnd = bodyStart + secLen;
+    if (secId === 8) {
+      throw new WasmSandboxError("Wasm start section (section 8) is forbidden; use capp_mount");
+    }
     if (secId === 5) {
-      const memState = { pos: state.pos };
+      if (seenMemory) {
+        throw new WasmSandboxError("Duplicate Wasm memory section");
+      }
+      seenMemory = true;
+      const memState = { pos: bodyStart };
       const count = readUleb32(bytes, secEnd, memState);
       if (count > 1) {
         throw new WasmSandboxError("Multiple Wasm memories are not supported");
       }
+      const newBody: number[] = [...encodeUleb32(count)];
       for (let i = 0; i < count; i++) {
         if (memState.pos >= secEnd) {
           throw new WasmSandboxError("Truncated Wasm memory limits");
         }
         const flags = bytes[memState.pos++]!;
+        if ((flags & ~0x01) !== 0) {
+          throw new WasmSandboxError("Unsupported Wasm memory flags");
+        }
         const initPages = readUleb32(bytes, secEnd, memState);
+        let maxDecl = maxPages;
         if ((flags & 0x01) !== 0) {
-          const maxDecl = readUleb32(bytes, secEnd, memState);
+          maxDecl = readUleb32(bytes, secEnd, memState);
           if (maxDecl < initPages) {
             throw new WasmSandboxError("Wasm memory max pages < initial pages");
           }
@@ -120,10 +151,25 @@ function validateInitialMemoryPages(bytes: Uint8Array, maxPages: number): void {
             `Wasm initial memory (${initPages} pages) exceeds ceiling (${maxPages} pages)`
           );
         }
+        const clampedMax = Math.min(maxDecl, maxPages);
+        newBody.push(0x01, ...encodeUleb32(initPages), ...encodeUleb32(clampedMax));
       }
+      const secLenEnc = encodeUleb32(newBody.length);
+      chunks.push(new Uint8Array([5, ...secLenEnc, ...newBody]));
+    } else {
+      chunks.push(bytes.subarray(secStart, secEnd));
     }
     state.pos = secEnd;
   }
+  let total = 0;
+  for (const c of chunks) total += c.byteLength;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
 }
 
 /**
@@ -136,6 +182,9 @@ export class WasmCappSandbox {
   private readonly logsList: WasmSandboxLogEntry[] = [];
   private readonly timers = new Map<number, ScheduledTimer>();
   private clockMs = 0;
+  private bridgeCallsThisTick = 0;
+  private bridgeBytesThisTick = 0;
+  private logsThisTick = 0;
   private exports!: WasmCappExports;
   private disposed = false;
 
@@ -168,15 +217,12 @@ export class WasmCappSandbox {
     }
 
     const sandbox = new WasmCappSandbox(opts, maxHeapBytes);
-    validateInitialMemoryPages(wasmBytes, sandbox.maxPages);
-
-    const copy = new Uint8Array(wasmBytes.byteLength);
-    copy.set(wasmBytes);
-    const mod = await WebAssembly.compile(copy);
+    const clampedBytes = validateAndClampWasmBinary(wasmBytes, sandbox.maxPages);
+    const mod = await WebAssembly.compile(clampedBytes);
 
     for (const imp of WebAssembly.Module.imports(mod)) {
-      if (imp.module !== "mezon") {
-        throw new WasmSandboxError(`Forbidden Wasm import module '${imp.module}' (only 'mezon' is allowed)`);
+      if (imp.module !== "mezon" || imp.kind === "memory") {
+        throw new WasmSandboxError(`Forbidden Wasm import '${imp.module}.${imp.name}' (only module 'mezon' non-memory imports are allowed)`);
       }
     }
 
@@ -184,23 +230,25 @@ export class WasmCappSandbox {
       mezon: {
         send_commit: (ptr: number, len: number): number => {
           const bytes = sandbox.readGuestBytes(ptr, len, MAX_COMMIT_BYTES);
-          if (!bytes) return -1;
+          if (!bytes || !sandbox.consumeBridgeBudget(bytes.byteLength)) return -1;
           opts.onCommit?.(bytes);
           return 0;
         },
         send_cap_call: (ptr: number, len: number): number => {
           const bytes = sandbox.readGuestBytes(ptr, len, MAX_CAP_CALL_BYTES);
-          if (!bytes) return -1;
+          if (!bytes || !sandbox.consumeBridgeBudget(bytes.byteLength)) return -1;
           opts.onCapCall?.(bytes);
           return 0;
         },
         send_surface_frame: (ptr: number, len: number): number => {
           const bytes = sandbox.readGuestBytes(ptr, len, MAX_SURFACE2D_BYTES);
-          if (!bytes) return -1;
+          if (!bytes || !sandbox.consumeBridgeBudget(bytes.byteLength)) return -1;
           opts.onSurfaceFrame?.(bytes);
           return 0;
         },
         log: (level: number, ptr: number, len: number): void => {
+          if (sandbox.logsThisTick >= MAX_LOGS_PER_TICK) return;
+          sandbox.logsThisTick += 1;
           const bytes = sandbox.readGuestBytes(ptr, len, MAX_LOG_BYTES);
           if (!bytes) return;
           const entry: WasmSandboxLogEntry = {
@@ -276,13 +324,31 @@ export class WasmCappSandbox {
     }
   }
 
+  private resetTickBudgets(): void {
+    this.bridgeCallsThisTick = 0;
+    this.bridgeBytesThisTick = 0;
+    this.logsThisTick = 0;
+  }
+
+  private consumeBridgeBudget(byteLength: number): boolean {
+    if (
+      this.bridgeCallsThisTick >= MAX_BRIDGE_CALLS_PER_TICK ||
+      byteLength > MAX_BRIDGE_BYTES_PER_TICK - this.bridgeBytesThisTick
+    ) {
+      return false;
+    }
+    this.bridgeCallsThisTick += 1;
+    this.bridgeBytesThisTick += byteLength;
+    return true;
+  }
+
   private allocAndCopy(bytes: Uint8Array): number {
     if (bytes.byteLength === 0) return 0;
     const ptr = this.exports.capp_alloc(bytes.byteLength);
     this.checkMemoryCeiling();
     const buf = this.exports.memory.buffer;
-    if (!Number.isInteger(ptr) || ptr < 0 || ptr + bytes.byteLength > buf.byteLength) {
-      throw new WasmSandboxError(`capp_alloc returned out-of-bounds pointer ${ptr}`);
+    if (!Number.isInteger(ptr) || ptr <= 0 || ptr + bytes.byteLength > buf.byteLength) {
+      throw new WasmSandboxError(`capp_alloc returned invalid pointer ${ptr}`);
     }
     new Uint8Array(buf, ptr, bytes.byteLength).set(bytes);
     return ptr;
@@ -296,6 +362,7 @@ export class WasmCappSandbox {
 
   mount(config: WasmMountConfig): void {
     if (this.disposed) return;
+    this.resetTickBudgets();
     const bytes = utf8Encoder.encode(JSON.stringify(config));
     const ptr = this.allocAndCopy(bytes);
     try {
@@ -308,6 +375,7 @@ export class WasmCappSandbox {
 
   receiveHostMessage(bytes: Uint8Array): void {
     if (this.disposed) return;
+    this.resetTickBudgets();
     const ptr = this.allocAndCopy(bytes);
     try {
       this.exports.capp_on_host_message(ptr, bytes.byteLength);
@@ -343,6 +411,7 @@ export class WasmCappSandbox {
       const fire = () => {
         if (this.disposed) return;
         if (!repeat) this.timers.delete(id);
+        this.resetTickBudgets();
         this.exports.capp_on_timer?.(id);
         this.checkMemoryCeiling();
       };
@@ -390,6 +459,7 @@ export class WasmCappSandbox {
         this.timers.delete(t.id);
       }
       if (typeof this.exports.capp_on_timer === "function") {
+        this.resetTickBudgets();
         this.exports.capp_on_timer(t.id);
         this.checkMemoryCeiling();
         fired += 1;

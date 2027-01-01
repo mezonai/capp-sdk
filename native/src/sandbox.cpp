@@ -107,8 +107,7 @@ int32_t wasm_host_send_commit(WASMExecEnv* exec_env, int32_t ptr, int32_t len) {
     if (!read_guest_bytes(exec_env, ptr, len, kMaxCommitBytes, buf)) {
         return -1;
     }
-    sb->push_commit(std::move(buf));
-    return 0;
+    return sb->push_commit(std::move(buf)) ? 0 : -1;
 }
 
 int32_t wasm_host_send_cap_call(WASMExecEnv* exec_env, int32_t ptr, int32_t len) {
@@ -118,8 +117,7 @@ int32_t wasm_host_send_cap_call(WASMExecEnv* exec_env, int32_t ptr, int32_t len)
     if (!read_guest_bytes(exec_env, ptr, len, kMaxCapCallBytes, buf)) {
         return -1;
     }
-    sb->push_cap_call(std::move(buf));
-    return 0;
+    return sb->push_cap_call(std::move(buf)) ? 0 : -1;
 }
 
 int32_t wasm_host_send_surface_frame(WASMExecEnv* exec_env, int32_t ptr, int32_t len) {
@@ -129,8 +127,7 @@ int32_t wasm_host_send_surface_frame(WASMExecEnv* exec_env, int32_t ptr, int32_t
     if (!read_guest_bytes(exec_env, ptr, len, MAX_SURFACE2D_BYTES, buf)) {
         return -1;
     }
-    sb->push_surface_frame(std::move(buf));
-    return 0;
+    return sb->push_surface_frame(std::move(buf)) ? 0 : -1;
 }
 
 void wasm_host_log(WASMExecEnv* exec_env, int32_t level, int32_t ptr, int32_t len) {
@@ -315,6 +312,9 @@ uint32_t WasmSandbox::guest_alloc_and_copy(const uint8_t* data, size_t len) {
                            exc ? exc : "capp_alloc trapped");
     }
     uint32_t ptr = argv[0];
+    if (ptr == 0) {
+        throw SandboxError(SandboxError::Kind::Wasm, "capp_alloc returned null pointer");
+    }
     if (!wasm_runtime_validate_app_addr(module_inst_, ptr, len)) {
         throw SandboxError(SandboxError::Kind::Wasm, "capp_alloc returned out-of-bounds pointer");
     }
@@ -428,25 +428,46 @@ void WasmSandbox::call_void_export(const char* name) {
     invoke_void_guarded(fn, 0, nullptr, name);
 }
 
-void WasmSandbox::push_commit(std::vector<uint8_t> bytes) {
-    static constexpr size_t kMaxQueued = 256;
+bool WasmSandbox::push_commit(std::vector<uint8_t> bytes) {
+    static constexpr size_t kMaxQueuedCommits = 64;
+    static constexpr size_t kMaxQueuedTotalBytes = 8 * 1024 * 1024;
     std::lock_guard<std::mutex> lock(mu_);
-    if (commits_.size() >= kMaxQueued) return;
+    if (commits_.size() >= kMaxQueuedCommits ||
+        bytes.size() > kMaxQueuedTotalBytes ||
+        commits_bytes_ > kMaxQueuedTotalBytes - bytes.size()) {
+        return false;
+    }
+    commits_bytes_ += bytes.size();
     commits_.push_back(std::move(bytes));
+    return true;
 }
 
-void WasmSandbox::push_cap_call(std::vector<uint8_t> bytes) {
-    static constexpr size_t kMaxQueued = 256;
+bool WasmSandbox::push_cap_call(std::vector<uint8_t> bytes) {
+    static constexpr size_t kMaxQueuedCapCalls = 128;
+    static constexpr size_t kMaxQueuedTotalBytes = 8 * 1024 * 1024;
     std::lock_guard<std::mutex> lock(mu_);
-    if (cap_calls_.size() >= kMaxQueued) return;
+    if (cap_calls_.size() >= kMaxQueuedCapCalls ||
+        bytes.size() > kMaxQueuedTotalBytes ||
+        cap_calls_bytes_ > kMaxQueuedTotalBytes - bytes.size()) {
+        return false;
+    }
+    cap_calls_bytes_ += bytes.size();
     cap_calls_.push_back(std::move(bytes));
+    return true;
 }
 
-void WasmSandbox::push_surface_frame(std::vector<uint8_t> bytes) {
-    static constexpr size_t kMaxQueued = 64;
+bool WasmSandbox::push_surface_frame(std::vector<uint8_t> bytes) {
+    static constexpr size_t kMaxQueuedSurfaceFrames = 64;
+    static constexpr size_t kMaxQueuedTotalBytes = 8 * 1024 * 1024;
     std::lock_guard<std::mutex> lock(mu_);
-    if (surface_frames_.size() >= kMaxQueued) return;
+    if (surface_frames_.size() >= kMaxQueuedSurfaceFrames ||
+        bytes.size() > kMaxQueuedTotalBytes ||
+        surface_frames_bytes_ > kMaxQueuedTotalBytes - bytes.size()) {
+        return false;
+    }
+    surface_frames_bytes_ += bytes.size();
     surface_frames_.push_back(std::move(bytes));
+    return true;
 }
 
 void WasmSandbox::push_log(std::string level, std::string msg) {
@@ -463,6 +484,7 @@ std::vector<std::vector<uint8_t>> WasmSandbox::drain_commits() {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::vector<uint8_t>> out;
     out.swap(commits_);
+    commits_bytes_ = 0;
     return out;
 }
 
@@ -470,6 +492,7 @@ std::vector<std::vector<uint8_t>> WasmSandbox::drain_cap_calls() {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::vector<uint8_t>> out;
     out.swap(cap_calls_);
+    cap_calls_bytes_ = 0;
     return out;
 }
 
@@ -477,6 +500,7 @@ std::vector<std::vector<uint8_t>> WasmSandbox::drain_surface_frames() {
     std::lock_guard<std::mutex> lock(mu_);
     std::vector<std::vector<uint8_t>> out;
     out.swap(surface_frames_);
+    surface_frames_bytes_ = 0;
     return out;
 }
 

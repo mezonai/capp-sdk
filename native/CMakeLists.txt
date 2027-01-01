@@ -40,8 +40,7 @@ if(MEZON_WAMR_ROOT STREQUAL "")
     FetchContent_Declare(
         wamr
         GIT_REPOSITORY https://github.com/bytecodealliance/wasm-micro-runtime.git
-        GIT_TAG WAMR-2.4.6
-        GIT_SHALLOW TRUE
+        GIT_TAG 0fa421193212b3fb45c7f59ec53662cc2851fcc7
     )
     FetchContent_GetProperties(wamr)
     if(NOT wamr_POPULATED)

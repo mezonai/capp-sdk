@@ -134,6 +134,15 @@ fn inspect_entry_wasm(
         return;
     }
 
+    if info.has_start_section {
+        findings.push(DoctorFinding {
+            severity: Severity::Error,
+            code: "BANNED_WASM_START_SECTION".to_owned(),
+            message: "Wasm start section (section 8) is forbidden; use capp_mount".to_owned(),
+            file: Some(rel_file.to_owned()),
+        });
+    }
+
     for imp in &info.imports {
         if imp.module != "mezon" {
             findings.push(DoctorFinding {
