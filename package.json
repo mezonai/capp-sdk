@@ -13,7 +13,7 @@
     "url": "https://github.com/mezonai/capp-sdk/issues"
   },
   "engines": {
-    "node": ">=20.0.0"
+    "node": ">=22.15.0"
   },
   "type": "module",
   "workspaces": [
