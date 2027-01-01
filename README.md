@@ -38,7 +38,8 @@ capp init my-counter --id ai.mezon.my-counter --lang c
 # 2. Build & validate locally (requires Rust wasm32-unknown-unknown or clang + lld/rust-lld)
 capp build my-poll-app
 capp doctor my-poll-app
-capp dev my-poll-app --port 4310
+# Launch interactive Mezon Host Emulator (also accepts a built .mza file; alias of `capp dev`)
+capp emu my-poll-app --port 4310
 
 # 3. Generate Ed25519 keys, sign, and verify a distributable .mza bundle
 capp keygen --out dev.key.json

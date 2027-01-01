@@ -172,6 +172,47 @@ fn cli_rust_and_c_end_to_end() {
     assert!(sb_lower.contains("connect-src 'none'"), "{sb_headers}");
     assert!(sb_lower.contains("'wasm-unsafe-eval'"), "{sb_headers}");
 
+    let (sbjs_status, sbjs_headers, sbjs_body) = http_get(&format!("{}/sandbox.js", dev.sandbox_url));
+    assert!(sbjs_status.contains("200 OK"), "{sbjs_status}");
+    assert!(sbjs_headers.to_ascii_lowercase().contains("application/javascript"));
+    let sbjs_text = String::from_utf8_lossy(&sbjs_body);
+    assert!(sbjs_text.contains("validateAndClampWasmBinary"));
+    assert!(sbjs_text.contains("mezon:sandbox-ready"));
+
+    let (idx_status, idx_headers, idx_body) = http_get(&dev.host_url);
+    assert!(idx_status.contains("200 OK"), "{idx_status}");
+    assert!(idx_headers.to_ascii_lowercase().contains("text/html"));
+    assert!(String::from_utf8_lossy(&idx_body).contains("/emulator.js"));
+
+    let (emu_status, emu_headers, emu_body) = http_get(&format!("{}/emulator.js", dev.host_url));
+    assert!(emu_status.contains("200 OK"), "{emu_status}");
+    assert!(emu_headers.to_ascii_lowercase().contains("application/javascript"));
+    assert!(emu_body.len() > 1000);
+
+    let (man_status, man_headers, man_body) = http_get(&format!("{}/manifest.json", dev.host_url));
+    assert!(man_status.contains("200 OK"), "{man_status}");
+    assert!(man_headers.to_ascii_lowercase().contains("application/json"));
+    assert!(String::from_utf8_lossy(&man_body).contains("ai.mezon.cli-demo"));
+
+    let (icon_status, icon_headers, icon_body) = http_get(&format!("{}/assets/icon.png", dev.host_url));
+    assert!(icon_status.contains("200 OK"), "{icon_status}");
+    assert!(icon_headers.to_ascii_lowercase().contains("image/png"));
+    assert_eq!(&icon_body[..4], b"\x89PNG");
+
+    let (trav1_status, _, _) = http_get(&format!("{}/assets/../mezon.app.json", dev.host_url));
+    assert!(
+        trav1_status.contains("400") || trav1_status.contains("404"),
+        "expected traversal rejection, got {trav1_status}"
+    );
+    let (trav2_status, _, _) = http_get(&format!("{}/assets/%2e%2e/mezon.app.json", dev.host_url));
+    assert!(
+        trav2_status.contains("400"),
+        "expected encoded traversal 400, got {trav2_status}"
+    );
+
+    let (wv_status, _, _) = http_get(&format!("{}/webview", dev.host_url));
+    assert!(wv_status.contains("404"), "expected /webview 404 on retained app, got {wv_status}");
+
     let (mza_status, mza_headers, mza_body) = http_get(&format!("{}/app.mza", dev.host_url));
     assert!(mza_status.contains("200 OK"), "{mza_status}");
     let mza_lower = mza_headers.to_ascii_lowercase();
@@ -185,6 +226,23 @@ fn cli_rust_and_c_end_to_end() {
     assert_eq!(&wasm_body[..4], b"\0asm");
 
     dev.close();
+
+    // Direct .mza emulator launch
+    let mza_dev = start_dev_server(&signed_mza, 0, 0).unwrap();
+    let (m_idx_status, _, m_idx_body) = http_get(&mza_dev.host_url);
+    assert!(m_idx_status.contains("200 OK"), "{m_idx_status}");
+    assert!(String::from_utf8_lossy(&m_idx_body).contains("/emulator.js"));
+    let (m_wasm_status, _, m_wasm_body) = http_get(&format!("{}/app.wasm", mza_dev.host_url));
+    assert!(m_wasm_status.contains("200 OK"), "{m_wasm_status}");
+    assert_eq!(&m_wasm_body[..4], b"\0asm");
+    let (m_icon_status, m_icon_headers, m_icon_body) =
+        http_get(&format!("{}/assets/icon.png", mza_dev.host_url));
+    assert!(m_icon_status.contains("200 OK"), "{m_icon_status}");
+    assert!(m_icon_headers.to_ascii_lowercase().contains("image/png"));
+    assert_eq!(&m_icon_body[..4], b"\x89PNG");
+    let (m_trav_status, _, _) = http_get(&format!("{}/assets/%2e%2e/mezon.app.json", mza_dev.host_url));
+    assert!(m_trav_status.contains("400"), "{m_trav_status}");
+    mza_dev.close();
 
     // 2. Freestanding C Wasm flow (using embedded mezon_capp.h outside monorepo)
     run_ok(capp_bin().args([

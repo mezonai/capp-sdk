@@ -50,8 +50,8 @@ capp build my-poll-app
 # 2. Validate manifest, Wasm magic, imports (only "mezon"), exports, and memory limits
 capp doctor my-poll-app
 
-# 3. Launch local dual-origin Wasm simulator (/app.wasm, /app.mza, /manifest.json)
-capp dev my-poll-app --port 4310
+# 3. Launch interactive Mezon Host Emulator (accepts a project directory or .mza bundle; alias of `capp dev`)
+capp emu my-poll-app --port 4310
 
 # 4. Generate Ed25519 keys, sign, and verify the .mza archive
 capp keygen --out dev.key.json
