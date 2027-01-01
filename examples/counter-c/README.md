@@ -12,8 +12,8 @@ Minimal freestanding C11 Channel App built with the single-header [`mezon_capp.h
 ## Commands (from repo root)
 
 ```bash
-node packages/cli/dist/src/cli.js build examples/counter-c
-node packages/cli/dist/src/cli.js doctor examples/counter-c
-node packages/cli/dist/src/cli.js dev examples/counter-c --port 4310
+capp build examples/counter-c
+capp doctor examples/counter-c
+capp dev examples/counter-c --port 4310
 npm run test:conformance
 ```

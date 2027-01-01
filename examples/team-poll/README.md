@@ -13,8 +13,8 @@ Interactive team voting Capp authored in Rust with [`mezon-capp-sdk`](../../sdks
 ## Commands (from repo root)
 
 ```bash
-node packages/cli/dist/src/cli.js build examples/team-poll
-node packages/cli/dist/src/cli.js doctor examples/team-poll
-node packages/cli/dist/src/cli.js dev examples/team-poll --port 4310
+capp build examples/team-poll
+capp doctor examples/team-poll
+capp dev examples/team-poll --port 4310
 npm test
 ```

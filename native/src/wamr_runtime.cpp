@@ -233,6 +233,7 @@ void validate_wasm_module_limits(
     }
 
     size_t pos = 8;
+    bool seen_memory_section = false;
     while (pos < len) {
         uint8_t sec_id = bytes[pos++];
         uint32_t sec_len = read_leb_u32(bytes, len, pos);
@@ -240,7 +241,14 @@ void validate_wasm_module_limits(
             throw std::runtime_error("Wasm section length exceeds binary size");
         }
         size_t sec_end = pos + sec_len;
+        if (sec_id == 8) {  // Start section
+            throw std::runtime_error("Wasm start section (section 8) is forbidden; use capp_mount");
+        }
         if (sec_id == 5) {  // Memory section
+            if (seen_memory_section) {
+                throw std::runtime_error("Duplicate Wasm memory section");
+            }
+            seen_memory_section = true;
             size_t sp = pos;
             uint32_t count = read_leb_u32(bytes, sec_end, sp);
             if (count > 1) {
@@ -251,6 +259,9 @@ void validate_wasm_module_limits(
                     throw std::runtime_error("Truncated Wasm memory limits");
                 }
                 uint8_t flags = bytes[sp++];
+                if ((flags & ~0x01u) != 0) {
+                    throw std::runtime_error("Unsupported Wasm memory flags");
+                }
                 uint32_t init_pages = read_leb_u32(bytes, sec_end, sp);
                 if (flags & 0x01u) {
                     uint32_t max_pages = read_leb_u32(bytes, sec_end, sp);

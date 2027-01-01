@@ -23,7 +23,7 @@ This document defines platform verification criteria, the native developer CLI (
 
 | Command / Tool | Purpose & Key Features |
 | :--- | :--- |
-| `capp init [dir] --id <id> --lang rust\|c` | Scaffolds a Rust (`Cargo.toml` + `src/lib.rs`, default) or freestanding C11 (`src/app.c`) Wasm Capp with `"entry": "dist/app.wasm"` (no Node.js / `npx` required). |
+| `capp init [dir] --id <id> --lang rust\|c` | Scaffolds a Rust (`Cargo.toml` + `src/lib.rs`, default) or freestanding C11 (`src/app.c`) Wasm Capp with `"entry": "dist/app.wasm"`. |
 | `capp build [dir] [--out file]` | Compiles Rust (`cargo build --target wasm32-unknown-unknown --release`), C/C++ (`clang --target=wasm32 -nostdlib -O2 -mbulk-memory` + `wasm-ld` or `rust-lld -flavor wasm` with `-z stack-size=262144`, embedding `mezon_capp.h`), or `.html` WebView bundles, validates `\0asm` magic, and packs `.mza`. |
 | `capp doctor [dir]` | Parses `.wasm` via `wasmparser`, checks `\0asm` magic, enforces only `"mezon"` imports (zero imports for `integrity.wasm_compute`), checks required exports (`memory`, `capp_alloc`, `capp_mount`, `capp_on_host_message`), checks initial memory ceilings, and verifies `NodeKind::VideoTile` / `MZA_NODE_VIDEO_TILE` / `<videoTile` capability declarations. |
 | `capp dev [dir] [--port N]` | Serves `/app.wasm` (`application/wasm`), `/app.mza`, and `/manifest.json` with a dual-origin sandbox iframe instantiating Wasm under `SANDBOX_CSP` (`'wasm-unsafe-eval'`). |

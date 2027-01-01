@@ -366,4 +366,21 @@ fn cli_doctor_and_build_enforce_wasm_rules_compute_webview_video_and_js_rejectio
         .findings
         .iter()
         .any(|f| f.code == "MISSING_SFU_REMOTE_VIDEO_CAP"));
+
+    // 7. Section 8 (start section) flagged by doctor
+    let start_dir = tmp.path().join("start-sec-app");
+    init_project(&start_dir, "ai.mezon.start-sec", InitLanguage::C).unwrap();
+    let mut start_wasm = vec![0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    start_wasm.extend_from_slice(&wasm_sec(1, &[1, 0x60, 0, 0]));
+    start_wasm.extend_from_slice(&wasm_sec(3, &[1, 0]));
+    start_wasm.extend_from_slice(&wasm_sec(8, &[0]));
+    start_wasm.extend_from_slice(&wasm_sec(10, &[1, 2, 0, 0x0b]));
+    fs::create_dir_all(start_dir.join("dist")).unwrap();
+    fs::write(start_dir.join("dist/app.wasm"), &start_wasm).unwrap();
+    let start_report = run_doctor(&start_dir);
+    assert!(!start_report.ok);
+    assert!(start_report
+        .findings
+        .iter()
+        .any(|f| f.code == "BANNED_WASM_START_SECTION"));
 }

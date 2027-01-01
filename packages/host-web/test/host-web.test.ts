@@ -1243,6 +1243,89 @@ test("WasmCappSandbox enforces mezon import isolation, runs mount/event/timer AB
   ]);
   await assert.rejects(() => WasmCappSandbox.create(badImportWasm), WasmSandboxError);
 
+  // Reject Section 8 (start section)
+  const startWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [1, 0x60, 0, 0]),
+    ...sec(3, [1, 0]),
+    ...sec(8, [0]),
+    ...sec(10, [1, 2, 0, 0x0b]),
+  ]);
+  await assert.rejects(() => WasmCappSandbox.create(startWasm), /start section/);
+
+  // Synchronous memory.grow clamping on unbounded (memory 1)
+  const growMount = [0, 0x41, 0x80, 0x08, 0x40, 0x00, 0x41, 0x7f, 0x47, 0x04, 0x40, 0x00, 0x0b, 0x0b];
+  const growFixed = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [
+      2,
+      0x60, 1, 0x7f, 1, 0x7f,
+      0x60, 2, 0x7f, 0x7f, 0,
+    ]),
+    ...sec(3, [3, 0, 1, 1]),
+    ...sec(5, [1, 0, 1]),
+    ...sec(7, [
+      4,
+      ...str("memory"), 2, 0,
+      ...str("capp_alloc"), 0, 0,
+      ...str("capp_mount"), 0, 1,
+      ...str("capp_on_host_message"), 0, 2,
+    ]),
+    ...sec(10, [
+      3,
+      ...leb(5), 0, 0x41, 0x80, 0x08, 0x0b,
+      ...leb(growMount.length), ...growMount,
+      ...leb(2), 0, 0x0b,
+    ]),
+  ]);
+  const growSb = await WasmCappSandbox.create(growFixed, { maxHeapBytes: 2 * 1024 * 1024 });
+  growSb.mount({
+    instanceId: "g-1",
+    platform: "web",
+    hostVersion: "2.4.0",
+    supportedFeatures: [],
+    user: { scopedId: "u-1", displayName: "Alice" },
+    channel: { scopedId: "c-1", type: "channel" },
+  });
+
+  // Reject capp_alloc returning 0
+  const nullAllocWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    ...sec(1, [
+      2,
+      0x60, 1, 0x7f, 1, 0x7f,
+      0x60, 2, 0x7f, 0x7f, 0,
+    ]),
+    ...sec(3, [3, 0, 1, 1]),
+    ...sec(5, [1, 0, 1]),
+    ...sec(7, [
+      4,
+      ...str("memory"), 2, 0,
+      ...str("capp_alloc"), 0, 0,
+      ...str("capp_mount"), 0, 1,
+      ...str("capp_on_host_message"), 0, 2,
+    ]),
+    ...sec(10, [
+      3,
+      ...leb(4), 0, 0x41, 0x00, 0x0b,
+      ...leb(2), 0, 0x0b,
+      ...leb(2), 0, 0x0b,
+    ]),
+  ]);
+  const nullSb = await WasmCappSandbox.create(nullAllocWasm);
+  assert.throws(
+    () =>
+      nullSb.mount({
+        instanceId: "n-1",
+        platform: "web",
+        hostVersion: "2.4.0",
+        supportedFeatures: [],
+        user: { scopedId: "u-1", displayName: "Alice" },
+        channel: { scopedId: "c-1", type: "channel" },
+      }),
+    /invalid pointer 0/
+  );
+
   // BrowserCappHost handles CapId.COMPUTE
   const win = new Window();
   const doc = win.document as unknown as Document;

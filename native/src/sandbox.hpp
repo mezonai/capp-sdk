@@ -67,9 +67,9 @@ public:
     bool last_tick_had_exception() const { return last_tick_had_exception_; }
 
     // Internal callbacks invoked by "mezon" WAMR host imports
-    void push_commit(std::vector<uint8_t> bytes);
-    void push_cap_call(std::vector<uint8_t> bytes);
-    void push_surface_frame(std::vector<uint8_t> bytes);
+    bool push_commit(std::vector<uint8_t> bytes);
+    bool push_cap_call(std::vector<uint8_t> bytes);
+    bool push_surface_frame(std::vector<uint8_t> bytes);
     void push_log(std::string level, std::string msg);
     bool schedule_timer(uint32_t id, uint64_t delay_ms, bool repeat);
     void cancel_timer(uint32_t id);
@@ -100,8 +100,11 @@ private:
 
     mutable std::mutex mu_;
     std::vector<std::vector<uint8_t>> commits_;
+    size_t commits_bytes_ = 0;
     std::vector<std::vector<uint8_t>> cap_calls_;
+    size_t cap_calls_bytes_ = 0;
     std::vector<std::vector<uint8_t>> surface_frames_;
+    size_t surface_frames_bytes_ = 0;
     std::vector<std::pair<std::string, std::string>> logs_;
     uint64_t clock_ms_ = 0;
     bool last_tick_had_exception_ = false;

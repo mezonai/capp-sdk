@@ -3,12 +3,13 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result};
 
-use crate::commands::build::build_project;
+use crate::commands::build::{build_project, BuildResult};
 
 pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; connect-src 'none'; img-src 'none'; style-src 'none'; base-uri 'none'; form-action 'none';";
 
@@ -183,6 +184,66 @@ fn write_response(
     let _ = stream.flush();
 }
 
+struct CachedBuild {
+    fingerprint: (u64, Option<SystemTime>),
+    result: BuildResult,
+}
+
+fn dir_fingerprint(path: &Path, count: &mut u64, max_mtime: &mut Option<SystemTime>) {
+    let Ok(meta) = fs::metadata(path) else {
+        return;
+    };
+    if meta.is_file() {
+        *count += 1;
+        if let Ok(mt) = meta.modified() {
+            if max_mtime.is_none_or(|prev| mt > prev) {
+                *max_mtime = Some(mt);
+            }
+        }
+        return;
+    }
+    if meta.is_dir() {
+        let Ok(entries) = fs::read_dir(path) else {
+            return;
+        };
+        for ent in entries.flatten() {
+            dir_fingerprint(&ent.path(), count, max_mtime);
+        }
+    }
+}
+
+fn project_fingerprint(project_dir: &Path, entry_rel: Option<&str>) -> (u64, Option<SystemTime>) {
+    let mut count = 0u64;
+    let mut max_mtime = None;
+    for rel in ["mezon.app.json", "Cargo.toml", "src", "assets"] {
+        dir_fingerprint(&project_dir.join(rel), &mut count, &mut max_mtime);
+    }
+    if let Some(entry) = entry_rel {
+        if !project_dir.join("Cargo.toml").is_file()
+            && !project_dir.join("src/app.c").is_file()
+            && !project_dir.join("src/app.cpp").is_file()
+            && !project_dir.join("src/app.cc").is_file()
+        {
+            dir_fingerprint(&project_dir.join(entry), &mut count, &mut max_mtime);
+        }
+    }
+    (count, max_mtime)
+}
+
+fn get_or_rebuild(
+    project_dir: &Path,
+    cache: &Mutex<CachedBuild>,
+) -> Result<BuildResult> {
+    let mut guard = cache.lock().unwrap();
+    let fp = project_fingerprint(project_dir, Some(&guard.result.manifest.entry));
+    if fp != guard.fingerprint {
+        let fresh = build_project(project_dir, None)?;
+        guard.fingerprint = project_fingerprint(project_dir, Some(&fresh.manifest.entry));
+        guard.result = fresh;
+    }
+    Ok(guard.result.clone())
+}
+
 pub fn start_dev_server(
     project_dir: &Path,
     host_port: u16,
@@ -191,8 +252,13 @@ pub fn start_dev_server(
     let project_dir = fs::canonicalize(project_dir)
         .with_context(|| format!("Missing project directory: {}", project_dir.display()))?;
     let initial_build = build_project(&project_dir, None)?;
-    let initial_id = initial_build.manifest.id;
-    let initial_version = initial_build.manifest.version;
+    let initial_id = initial_build.manifest.id.clone();
+    let initial_version = initial_build.manifest.version.clone();
+    let initial_fp = project_fingerprint(&project_dir, Some(&initial_build.manifest.entry));
+    let build_cache = Arc::new(Mutex::new(CachedBuild {
+        fingerprint: initial_fp,
+        result: initial_build,
+    }));
 
     let sandbox_listener = TcpListener::bind(("127.0.0.1", sandbox_port))
         .with_context(|| format!("Failed to bind sandbox port {sandbox_port}"))?;
@@ -215,6 +281,8 @@ pub fn start_dev_server(
             let Ok(mut stream) = incoming else {
                 continue;
             };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             let path = read_http_path(&mut stream).unwrap_or_else(|| "/".to_owned());
             let headers = [
                 ("Content-Security-Policy", SANDBOX_CSP),
@@ -250,10 +318,12 @@ pub fn start_dev_server(
             let Ok(mut stream) = incoming else {
                 continue;
             };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
             let path = read_http_path(&mut stream).unwrap_or_else(|| "/".to_owned());
             let headers = [("Access-Control-Allow-Origin", "*")];
             match path.as_str() {
-                "/app.wasm" => match build_project(&project_dir, None)
+                "/app.wasm" => match get_or_rebuild(&project_dir, &build_cache)
                     .and_then(|b| fs::read(&b.entry_path).map_err(anyhow::Error::from))
                 {
                     Ok(bytes) => {
@@ -270,7 +340,7 @@ pub fn start_dev_server(
                         );
                     }
                 },
-                "/app.mza" => match build_project(&project_dir, None) {
+                "/app.mza" => match get_or_rebuild(&project_dir, &build_cache) {
                     Ok(b) => {
                         write_response(
                             &mut stream,
@@ -291,7 +361,7 @@ pub fn start_dev_server(
                         );
                     }
                 },
-                "/manifest.json" => match build_project(&project_dir, None)
+                "/manifest.json" => match get_or_rebuild(&project_dir, &build_cache)
                     .and_then(|b| serde_json::to_vec_pretty(&b.manifest).map_err(anyhow::Error::from))
                 {
                     Ok(bytes) => {
