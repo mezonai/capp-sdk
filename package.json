@@ -22,13 +22,15 @@
     "conformance"
   ],
   "scripts": {
-    "build": "npm run build:ts && npm run build:native",
+    "build": "npm run build:ts && npm run build:native && npm run build:cli",
     "build:ts": "tsc -b packages/wire packages/bundle packages/runtime packages/sdk packages/host-web packages/cli packages/studio conformance examples/team-poll examples/chess-match",
     "build:native": "cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release && cmake --build native/build --parallel",
+    "build:cli": "cargo build --manifest-path cli/Cargo.toml --release",
     "dev:studio": "node packages/studio/dist/src/cli.js",
-    "test": "npm run test:ts && npm run test:native && npm run test:conformance",
+    "test": "npm run test:ts && npm run test:native && npm run test:cli && npm run test:conformance",
     "test:ts": "node --test packages/wire/dist/test/*.test.js packages/bundle/dist/test/*.test.js packages/runtime/dist/test/*.test.js packages/sdk/dist/test/*.test.js packages/host-web/dist/test/*.test.js packages/cli/dist/test/*.test.js packages/studio/dist/test/*.test.js examples/team-poll/dist/test/*.test.js examples/chess-match/dist/test/*.test.js",
     "test:native": "./native/build/mezon_capp_native_tests",
+    "test:cli": "cargo test --manifest-path cli/Cargo.toml",
     "test:conformance": "node --test conformance/dist/test/*.test.js"
   },
   "devDependencies": {

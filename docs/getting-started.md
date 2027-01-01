@@ -6,26 +6,29 @@ A **Mezon Channel App (Capp)** compiles **Rust**, **C**, or **C++** into a compa
 
 ## 1. Prerequisites
 
-- **Node.js >= 20.0.0** and **npm**
-- **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** (for building `native/` with `WAMR-2.4.6` and running conformance tests)
-- **Rust** with the `wasm32-unknown-unknown` target (for Rust Capps):
-  ```bash
-  rustup target add wasm32-unknown-unknown
-  ```
-- **Clang** and **LLD** (`wasm-ld`, or `rust-lld` bundled with Rust) (for freestanding C/C++ Capps)
+- **For app developers (zero Node.js / `npx` required):**
+  - The native **`capp` CLI** (`cargo install --path cli` or `cargo build --manifest-path cli/Cargo.toml --release`, producing `./cli/target/release/capp`)
+  - **Rust** with the `wasm32-unknown-unknown` target (for Rust Capps):
+    ```bash
+    rustup target add wasm32-unknown-unknown
+    ```
+  - **Clang** and **LLD** (`wasm-ld`, or `rust-lld` bundled with Rust) (for freestanding C/C++ Capps — `mezon_capp.h` is embedded inside `capp`)
+- **For developing `capp-sdk` itself (hosts, native runtime, Studio & conformance suite):**
+  - **Node.js >= 20.0.0** and **npm**
+  - **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** (for building `native/` with `WAMR-2.4.6` and running conformance tests)
 
 ---
 
 ## 2. Scaffold a New Capp (`--lang rust` or `--lang c`)
 
-From the repository root (after `npm run build`):
+With the native `capp` binary installed (or using `./cli/target/release/capp`):
 
 ```bash
 # Rust (default)
-node packages/cli/dist/src/cli.js init my-poll-app --id ai.mezon.my-poll --lang rust
+capp init my-poll-app --id ai.mezon.my-poll --lang rust
 
 # Or freestanding C11
-node packages/cli/dist/src/cli.js init my-counter --id ai.mezon.my-counter --lang c
+capp init my-counter --id ai.mezon.my-counter --lang c
 ```
 
 Rust scaffold contents:
@@ -41,24 +44,27 @@ C scaffold contents:
 
 ---
 
-## 3. Build, Doctor, Sign & Dev Server
+## 3. Build, Doctor, Sign, Verify & Dev Server
 
 ```bash
 # 1. Build dist/app.wasm and pack dist/<id>.mza
-node packages/cli/dist/src/cli.js build my-poll-app
+capp build my-poll-app
 
 # 2. Validate manifest, Wasm magic, imports (only "mezon"), exports, and memory limits
-node packages/cli/dist/src/cli.js doctor my-poll-app
+capp doctor my-poll-app
 
 # 3. Launch local dual-origin Wasm simulator (/app.wasm, /app.mza, /manifest.json)
-node packages/cli/dist/src/cli.js dev my-poll-app --port 4310
+capp dev my-poll-app --port 4310
 
-# 4. Generate Ed25519 keys and sign the .mza archive
-node packages/cli/dist/src/cli.js keygen --out dev.key.json
-node packages/cli/dist/src/cli.js sign \
+# 4. Generate Ed25519 keys, sign, and verify the .mza archive
+capp keygen --out dev.key.json
+capp sign \
   my-poll-app/dist/ai.mezon.my-poll.mza \
   --dev-key dev.key.json \
   --out my-poll-app/dist/ai.mezon.my-poll.signed.mza
+capp verify \
+  my-poll-app/dist/ai.mezon.my-poll.signed.mza \
+  --dev-key dev.key.json
 ```
 
 > **Note on `build`:** Rust projects automatically compile via `cargo build --target wasm32-unknown-unknown --release` (reusing `<repoRoot>/target` unless `CARGO_TARGET_DIR` is set). C/C++ projects compile via `clang --target=wasm32 -nostdlib -O2 -mbulk-memory` and link with `wasm-ld` (falling back to `rust-lld -flavor wasm`) with `-z stack-size=262144`.
