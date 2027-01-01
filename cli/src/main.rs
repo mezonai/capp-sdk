@@ -86,12 +86,13 @@ enum Commands {
         #[arg(default_value = ".")]
         dir: PathBuf,
     },
-    /// Start the local dual-origin Wasm simulator (/app.wasm, /app.mza, /manifest.json)
+    /// Start the local Mezon Host Emulator (accepts a project directory or .mza bundle)
+    #[command(visible_aliases = ["emu", "emulate"])]
     Dev {
-        /// Project directory containing mezon.app.json
+        /// Project directory containing mezon.app.json, or a built .mza file
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Host simulator port (sandbox runs on port + 1)
+        /// Host emulator port (cross-origin sandbox runs on port + 1)
         #[arg(long, default_value_t = 4310)]
         port: u16,
     },
@@ -169,7 +170,8 @@ fn run() -> Result<ExitCode> {
         Commands::Dev { dir, port } => {
             let sandbox_port = port.checked_add(1).unwrap_or(0);
             let handle = start_dev_server(&dir, port, sandbox_port)?;
-            println!("Host simulator: {}", handle.host_url);
+            println!("Mezon Host Emulator: {}", handle.host_url);
+            println!("Manifest URL: {}/manifest.json", handle.host_url);
             println!("Bundle URL: {}/app.mza", handle.host_url);
             println!("Cross-origin sandbox iframe: {}", handle.sandbox_url);
             loop {

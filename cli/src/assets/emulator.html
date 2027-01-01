@@ -1,0 +1,582 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Mezon Host Emulator — __APP_ID__</title>
+  <style>
+    :root {
+      --chrome-bg: #0b1120;
+      --chrome-panel: #111827;
+      --chrome-panel-alt: #161f33;
+      --chrome-border: #24324a;
+      --chrome-text: #e5e7eb;
+      --chrome-muted: #94a3b8;
+      --chrome-accent: #3b82f6;
+      --chrome-accent-hover: #2563eb;
+      --chrome-ok: #22c55e;
+      --chrome-warn: #f59e0b;
+      --chrome-err: #ef4444;
+      --font-sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      --font-mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background: var(--chrome-bg);
+      color: var(--chrome-text);
+      font-family: var(--font-sans);
+      font-size: 13px;
+      overflow: hidden;
+    }
+    .app-shell {
+      display: grid;
+      grid-template-rows: auto 1fr;
+      height: 100vh;
+      width: 100vw;
+    }
+    .toolbar {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px 12px;
+      padding: 10px 14px;
+      background: var(--chrome-panel);
+      border-bottom: 1px solid var(--chrome-border);
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 700;
+      letter-spacing: -0.01em;
+      white-space: nowrap;
+    }
+    .brand-dot {
+      width: 9px;
+      height: 9px;
+      border-radius: 999px;
+      background: var(--chrome-accent);
+      box-shadow: 0 0 8px rgba(59, 130, 246, 0.7);
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      background: var(--chrome-panel-alt);
+      border: 1px solid var(--chrome-border);
+      color: var(--chrome-text);
+      white-space: nowrap;
+    }
+    .badge-muted {
+      color: var(--chrome-muted);
+    }
+    .status-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 2px 9px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      border: 1px solid var(--chrome-border);
+      background: rgba(148, 163, 184, 0.12);
+      color: var(--chrome-muted);
+    }
+    .status-pill[data-state="mounted"] {
+      background: rgba(34, 197, 94, 0.14);
+      border-color: rgba(34, 197, 94, 0.45);
+      color: #4ade80;
+    }
+    .status-pill[data-state="suspended"] {
+      background: rgba(245, 158, 11, 0.14);
+      border-color: rgba(245, 158, 11, 0.45);
+      color: #fbbf24;
+    }
+    .status-pill[data-state="error"] {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: rgba(239, 68, 68, 0.5);
+      color: #f87171;
+    }
+    .ctrl-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      color: var(--chrome-muted);
+      font-size: 12px;
+      white-space: nowrap;
+    }
+    .toolbar select,
+    .toolbar input[type="text"],
+    .toolbar input[type="number"] {
+      background: var(--chrome-panel-alt);
+      color: var(--chrome-text);
+      border: 1px solid var(--chrome-border);
+      border-radius: 6px;
+      padding: 4px 7px;
+      font: inherit;
+      font-size: 12px;
+    }
+    .toolbar input[type="number"] { width: 64px; }
+    .toolbar input[type="text"] { width: 92px; }
+    .toolbar input[type="checkbox"] { accent-color: var(--chrome-accent); cursor: pointer; }
+    .btn {
+      background: var(--chrome-panel-alt);
+      color: var(--chrome-text);
+      border: 1px solid var(--chrome-border);
+      border-radius: 6px;
+      padding: 4px 9px;
+      font: inherit;
+      font-size: 12px;
+      font-weight: 500;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .btn:hover { border-color: #475569; background: #1e293b; }
+    .btn-primary {
+      background: var(--chrome-accent);
+      border-color: transparent;
+      color: #ffffff;
+    }
+    .btn-primary:hover { background: var(--chrome-accent-hover); }
+    .btn-mini {
+      padding: 3px 6px;
+      font-size: 11px;
+    }
+    .spacer { flex: 1 1 auto; }
+    .workspace {
+      display: grid;
+      grid-template-columns: minmax(0, 1.35fr) minmax(320px, 0.85fr);
+      min-height: 0;
+      height: 100%;
+    }
+    @media (max-width: 960px) {
+      .workspace {
+        grid-template-columns: 1fr;
+        grid-template-rows: 1fr 320px;
+      }
+      .inspector {
+        border-left: none;
+        border-top: 1px solid var(--chrome-border);
+      }
+    }
+    .center-pane {
+      display: grid;
+      grid-template-rows: minmax(0, 1fr) minmax(130px, 210px);
+      min-height: 0;
+      min-width: 0;
+      background:
+        radial-gradient(circle at 20% 0%, rgba(59, 130, 246, 0.08), transparent 45%),
+        var(--chrome-bg);
+    }
+    .stage-scroll {
+      overflow: auto;
+      padding: 20px;
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .stage-wrap {
+      width: 100%;
+      max-width: 820px;
+      border-radius: 12px;
+      border: 1px solid var(--chrome-border);
+      background: #0f172a;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+      overflow: hidden;
+      transition: max-width 150ms ease;
+    }
+    .stage-wrap[data-viewport="compact"] {
+      max-width: 390px;
+    }
+    .stage-wrap[data-mount-theme="light"] {
+      background: #f3f4f6;
+      border-color: #cbd5e1;
+    }
+    .stage-wrap[data-mount-theme="high-contrast"] {
+      background: #000000;
+      border-color: #ffffff;
+    }
+    .stage-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 7px 12px;
+      font-size: 11px;
+      color: var(--chrome-muted);
+      background: var(--chrome-panel);
+      border-bottom: 1px solid var(--chrome-border);
+      font-family: var(--font-mono);
+    }
+    #mount {
+      min-height: 220px;
+      padding: 14px;
+      position: relative;
+    }
+    #mount.webview-host {
+      padding: 0;
+      height: 520px;
+    }
+    .webview-frame {
+      width: 100%;
+      height: 100%;
+      border: 0;
+      display: block;
+      background: #000000;
+    }
+    .error-banner {
+      display: none;
+      margin: 12px 20px 0;
+      padding: 10px 12px;
+      border-radius: 8px;
+      border: 1px solid rgba(239, 68, 68, 0.5);
+      background: rgba(127, 29, 29, 0.35);
+      color: #fecaca;
+      font-family: var(--font-mono);
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .error-banner.visible { display: block; }
+    .chat-panel {
+      display: flex;
+      flex-direction: column;
+      border-top: 1px solid var(--chrome-border);
+      background: var(--chrome-panel);
+      min-height: 0;
+    }
+    .panel-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 12px;
+      border-bottom: 1px solid var(--chrome-border);
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--chrome-muted);
+    }
+    #chat-feed {
+      flex: 1 1 auto;
+      overflow-y: auto;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .empty-hint {
+      color: var(--chrome-muted);
+      font-size: 12px;
+      opacity: 0.8;
+    }
+    .chat-card {
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--chrome-border);
+      border-left: 3px solid var(--chrome-accent);
+      background: var(--chrome-panel-alt);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .chat-card-meta {
+      font-size: 10px;
+      color: var(--chrome-muted);
+      font-family: var(--font-mono);
+      display: flex;
+      justify-content: space-between;
+    }
+    .chat-card-title { font-weight: 600; font-size: 13px; color: #f8fafc; }
+    .chat-card-sub { color: #cbd5e1; font-size: 12px; }
+    .chat-card-body {
+      color: #e2e8f0;
+      font-size: 12px;
+      white-space: pre-wrap;
+      margin-top: 2px;
+    }
+    .chat-card-raw {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: #93c5fd;
+      white-space: pre-wrap;
+      word-break: break-word;
+      margin: 2px 0 0;
+    }
+    .inspector {
+      display: flex;
+      flex-direction: column;
+      border-left: 1px solid var(--chrome-border);
+      background: var(--chrome-panel);
+      min-height: 0;
+      min-width: 0;
+    }
+    .tab-bar {
+      display: flex;
+      border-bottom: 1px solid var(--chrome-border);
+      background: #0d1424;
+    }
+    .tab-btn {
+      flex: 1 1 auto;
+      padding: 9px 8px;
+      background: transparent;
+      border: 0;
+      border-bottom: 2px solid transparent;
+      color: var(--chrome-muted);
+      font: inherit;
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+      white-space: nowrap;
+    }
+    .tab-btn:hover { color: var(--chrome-text); }
+    .tab-btn.active {
+      color: #60a5fa;
+      border-bottom-color: var(--chrome-accent);
+      background: var(--chrome-panel);
+    }
+    .tab-pane {
+      display: none;
+      flex: 1 1 auto;
+      flex-direction: column;
+      min-height: 0;
+      overflow: hidden;
+    }
+    .tab-pane.active { display: flex; }
+    .pane-scroll {
+      flex: 1 1 auto;
+      overflow: auto;
+      padding: 10px 12px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+      line-height: 1.45;
+    }
+    .log-list {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .log-row {
+      padding: 4px 7px;
+      border-radius: 5px;
+      background: rgba(255, 255, 255, 0.025);
+      border-left: 2px solid #475569;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .log-row[data-kind="rpc"] { border-left-color: #60a5fa; }
+    .log-row[data-kind="stream"] { border-left-color: #a78bfa; }
+    .log-row[data-kind="info"] { border-left-color: #34d399; }
+    .log-row[data-kind="warn"] { border-left-color: #fbbf24; color: #fde68a; }
+    .log-row[data-kind="error"] { border-left-color: #f87171; color: #fecaca; background: rgba(127, 29, 29, 0.25); }
+    .log-row[data-kind="debug"] { border-left-color: #64748b; color: #94a3b8; }
+    .log-ts { color: #64748b; margin-right: 6px; }
+    .log-tag { font-weight: 700; margin-right: 6px; color: #93c5fd; }
+    .stats-grid {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--chrome-border);
+      background: var(--chrome-panel-alt);
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .stat-cell span { color: var(--chrome-muted); margin-right: 4px; }
+    .kv-quota {
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--chrome-border);
+      background: var(--chrome-panel-alt);
+      font-size: 11px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+    }
+    .quota-track {
+      height: 6px;
+      border-radius: 999px;
+      background: #1e293b;
+      overflow: hidden;
+    }
+    .quota-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--chrome-accent);
+    }
+    .kv-table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    .kv-table th, .kv-table td {
+      text-align: left;
+      padding: 5px 6px;
+      border-bottom: 1px solid var(--chrome-border);
+      vertical-align: top;
+      word-break: break-word;
+    }
+    .kv-table th { color: var(--chrome-muted); font-weight: 600; }
+    pre.code-box {
+      margin: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #dbeafe;
+    }
+    .section-title {
+      font-size: 10px;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--chrome-muted);
+      margin: 10px 0 5px;
+    }
+    .section-title:first-child { margin-top: 0; }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="toolbar">
+      <div class="brand">
+        <span class="brand-dot"></span>
+        <span>Mezon Host Emulator</span>
+      </div>
+      <span id="app-badge" class="badge">__APP_ID__@__APP_VERSION__</span>
+      <span id="mode-badge" class="badge badge-muted">retained · standard</span>
+      <span id="status-pill" class="status-pill" data-state="loading">loading</span>
+
+      <label class="ctrl-group">Theme
+        <select id="theme">
+          <option value="dark" selected>dark</option>
+          <option value="light">light</option>
+          <option value="high-contrast">high-contrast</option>
+        </select>
+      </label>
+
+      <label class="ctrl-group">Viewport
+        <select id="vp">
+          <option value="regular" selected>regular</option>
+          <option value="compact">compact</option>
+        </select>
+      </label>
+
+      <label class="ctrl-group">Dir
+        <select id="dir">
+          <option value="ltr" selected>ltr</option>
+          <option value="rtl">rtl</option>
+        </select>
+      </label>
+
+      <label class="ctrl-group">User
+        <input id="user-name" type="text" value="Alice" aria-label="Mock user name">
+        <button id="user-alice" class="btn btn-mini" type="button">Alice</button>
+        <button id="user-bob" class="btn btn-mini" type="button">Bob</button>
+      </label>
+
+      <label class="ctrl-group">Latency (ms)
+        <input id="lat" type="number" value="0" min="0" max="2000" step="10">
+      </label>
+
+      <label class="ctrl-group">
+        <input id="remote-cam" type="checkbox">
+        Remote Cam
+      </label>
+
+      <span class="spacer"></span>
+
+      <button id="btn-remount" class="btn btn-primary" type="button">Rebuild &amp; Remount</button>
+      <button id="btn-suspend" class="btn" type="button">Suspend</button>
+      <button id="btn-clear-kv" class="btn" type="button">Clear KV</button>
+    </header>
+
+    <main class="workspace">
+      <section class="center-pane">
+        <div style="display:flex;flex-direction:column;min-height:0;overflow:hidden;">
+          <div id="error-banner" class="error-banner" role="alert"></div>
+          <div class="stage-scroll">
+            <div id="stage-wrap" class="stage-wrap" data-viewport="regular" data-mount-theme="dark">
+              <div class="stage-header">
+                <span id="stage-label">Channel Panel · #emu-playground</span>
+                <span id="stage-dims">—</span>
+              </div>
+              <div id="mount"></div>
+            </div>
+          </div>
+        </div>
+
+        <section class="chat-panel">
+          <div class="panel-bar">
+            <span>Chat Feed &amp; Cards</span>
+            <button id="btn-clear-chat" class="btn btn-mini" type="button">Clear</button>
+          </div>
+          <div id="chat-feed">
+            <div class="empty-hint">No cards posted yet. Trigger a gesture-gated chat card action inside the app.</div>
+          </div>
+        </section>
+      </section>
+
+      <aside class="inspector">
+        <nav class="tab-bar" role="tablist">
+          <button class="tab-btn active" type="button" role="tab" data-tab="logs">Logs &amp; RPC</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="tree">UI Tree &amp; Wire</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="kv">KV Storage</button>
+          <button class="tab-btn" type="button" role="tab" data-tab="manifest">Manifest</button>
+        </nav>
+
+        <div id="tab-logs" class="tab-pane active">
+          <div class="panel-bar">
+            <span id="logs-count">0 entries</span>
+            <button id="btn-clear-logs" class="btn btn-mini" type="button">Clear</button>
+          </div>
+          <div class="pane-scroll">
+            <div id="logs-list" class="log-list"></div>
+          </div>
+        </div>
+
+        <div id="tab-tree" class="tab-pane">
+          <div id="wire-stats" class="stats-grid">
+            <div class="stat-cell"><span>commit:</span>0</div>
+            <div class="stat-cell"><span>nodes:</span>1</div>
+            <div class="stat-cell"><span>last ops:</span>0</div>
+            <div class="stat-cell"><span>last bytes:</span>0 B</div>
+            <div class="stat-cell"><span>apply:</span>0 us</div>
+            <div class="stat-cell"><span>handlers:</span>0</div>
+          </div>
+          <div class="pane-scroll">
+            <div class="section-title">Retained Node Tree</div>
+            <pre id="tree-view" class="code-box">(empty)</pre>
+            <div class="section-title">Recent Commits</div>
+            <pre id="commit-log" class="code-box">(none)</pre>
+          </div>
+        </div>
+
+        <div id="tab-kv" class="tab-pane">
+          <div class="kv-quota">
+            <div style="display:flex;justify-content:space-between;">
+              <span>localStorage KV Usage</span>
+              <span id="kv-usage-label">0 B / 0 B</span>
+            </div>
+            <div class="quota-track"><div id="kv-quota-fill" class="quota-fill"></div></div>
+          </div>
+          <div class="pane-scroll" id="kv-view">
+            <div class="empty-hint">No KV keys stored.</div>
+          </div>
+        </div>
+
+        <div id="tab-manifest" class="tab-pane">
+          <div class="pane-scroll">
+            <pre id="manifest-view" class="code-box">Loading manifest...</pre>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <iframe id="sandbox" data-sandbox-url="__SANDBOX_URL__" sandbox="allow-scripts" style="display:none" title="Mezon Wasm Sandbox"></iframe>
+  <script src="/emulator.js"></script>
+</body>
+</html>
