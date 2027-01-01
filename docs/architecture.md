@@ -2,7 +2,7 @@
 
 [Back to README](../README.md)
 
-This document defines the **Option 2 Hybrid WebAssembly (WAMR)** runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI Capps and WebView games, and addresses security isolation, mobile App Store compliance, Android W^X, storage encryption, and lifecycle guarantees.
+This document defines the **Hybrid WebAssembly (WAMR)** runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI Capps and WebView games, and addresses security isolation, mobile App Store compliance, Android W^X, storage encryption, and lifecycle guarantees.
 
 ---
 
@@ -26,7 +26,7 @@ Streaming raw 1080p@60Hz RGBA frames across a Wasm binary ring consumes ~500 MB/
 
 ---
 
-## 2. Option 2 Hybrid Wasm 4-Target Runtime Matrix
+## 2. Hybrid Wasm 4-Target Runtime Matrix
 
 All retained Capps run as **Core WebAssembly** implementing the `mezon_capp_v1` (`"mezon"`) ABI — there is **no `QuickJS-ng` engine** in the retained runtime. Native targets embed **WAMR 2.4.6** (`wasm-micro-runtime`) via CMake (`-DMEZON_WAMR_ROOT` override supported), exposing the active mode through `mza_host_wasm_engine_mode()` in [`include/mezon_capp_ffi.h`](../include/mezon_capp_ffi.h).
 
@@ -49,7 +49,7 @@ All retained Capps run as **Core WebAssembly** implementing the `mezon_capp_v1` 
 3. `WasmCappSandbox` validates `\0asm` magic, pre-parses section 5 initial memory pages against `maxHeapBytes`, verifies every import belongs to module `"mezon"`, enforces `capp_alloc` bounds and post-call linear memory ceilings, and forwards commits/capability calls over `postMessage`.
 4. The host enforces a main-thread heartbeat watchdog to tear down unresponsive iframes.
 
-### B. Compile-Time Option 2 Selection in WAMR 2.4.6
+### B. Compile-Time Mode Selection in WAMR 2.4.6
 - **iOS (`IOS` or `CMAKE_SYSTEM_NAME STREQUAL "iOS"`) or `-DMEZON_WASM_FORCE_INTERP=ON`:**
   - `WAMR_BUILD_FAST_JIT=0`, `WAMR_BUILD_INTERP=1`, `WAMR_BUILD_FAST_INTERP=1`
   - `MEZON_WASM_ENGINE_MODE="wamr-fast-interp"`

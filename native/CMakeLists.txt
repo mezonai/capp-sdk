@@ -27,7 +27,7 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# WebAssembly Micro Runtime (WAMR 2.4.6) — Option 2 Hybrid Mode
+# WebAssembly Micro Runtime (WAMR 2.4.6) — Hybrid Mode
 #   - iOS (or -DMEZON_WASM_FORCE_INTERP=ON): Fast-Interpreter ONLY (zero JIT compiled)
 #   - Desktop & Android (x86_64/AMD64, non-Windows): Fast-JIT + Classic Interp
 #   - Other non-iOS targets (ARM64/ARM/Windows): Fast-Interpreter
