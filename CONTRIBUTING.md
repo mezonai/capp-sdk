@@ -5,7 +5,6 @@ Thank you for helping improve the Mezon Capp SDK, guest Wasm SDKs, and cross-pla
 ## Development Setup
 
 ### Prerequisites
-- **Node.js >= 20** and `npm`
 - **CMake (>= 3.18)**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** to build [`native/`](native/) (`WAMR-2.4.6` + `libmezon_capp_ffi`) and run cross-platform conformance tests
 - **Rust** (`wasm32-unknown-unknown` target) to build Rust guest Capps (`examples/standup-bot`, `examples/team-poll`, `examples/chess-match`)
 - **Clang** and **LLD** (`wasm-ld`, or `rust-lld` from the Rust toolchain) to build freestanding C/C++ guest Capps (`examples/counter-c`)

@@ -6,16 +6,13 @@ A **Mezon Channel App (Capp)** compiles **Rust**, **C**, or **C++** into a compa
 
 ## 1. Prerequisites
 
-- **For app developers (zero Node.js / `npx` required):**
-  - The native **`capp` CLI** (`cargo install --path cli` or `cargo build --manifest-path cli/Cargo.toml --release`, producing `./cli/target/release/capp`)
-  - **Rust** with the `wasm32-unknown-unknown` target (for Rust Capps):
-    ```bash
-    rustup target add wasm32-unknown-unknown
-    ```
-  - **Clang** and **LLD** (`wasm-ld`, or `rust-lld` bundled with Rust) (for freestanding C/C++ Capps — `mezon_capp.h` is embedded inside `capp`)
-- **For developing `capp-sdk` itself (hosts, native runtime, Studio & conformance suite):**
-  - **Node.js >= 20.0.0** and **npm**
-  - **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** (for building `native/` with `WAMR-2.4.6` and running conformance tests)
+- The native **`capp` CLI** (`cargo install --path cli` or `cargo build --manifest-path cli/Cargo.toml --release`, producing `./cli/target/release/capp`)
+- **Rust** with the `wasm32-unknown-unknown` target (for Rust Capps):
+  ```bash
+  rustup target add wasm32-unknown-unknown
+  ```
+- **Clang** and **LLD** (`wasm-ld`, or `rust-lld` bundled with Rust) (for freestanding C/C++ Capps — `mezon_capp.h` is embedded inside `capp`)
+- **CMake >= 3.18**, a **C11/C++17 compiler**, **OpenSSL (`libssl-dev`)**, and **Zstd (`libzstd-dev`)** (for building `native/` with `WAMR-2.4.6` and running conformance tests)
 
 ---
 

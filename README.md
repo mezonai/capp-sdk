@@ -19,7 +19,7 @@ Full-featured 3D/WebGL/WebGPU games continue to use `"ui_mode": "webview"` with 
 
 ---
 
-## Quick Start (Native `capp` CLI — No Node.js / `npx` Required)
+## Quick Start
 
 Install the standalone Rust binary from this repo (or use prebuilt release binaries once published):
 
@@ -58,7 +58,7 @@ Read the full walkthrough in **[Getting Started Guide](docs/getting-started.md)*
 | **`mezon-capp-sdk`** | Rust (`wasm32-unknown-unknown`, zero deps) | [`sdks/rust/mezon-capp-sdk/`](sdks/rust/mezon-capp-sdk) |
 | **`mezon_capp.h`** | Freestanding C11 / C++17 single header | [`sdks/c/mezon_capp.h`](sdks/c/mezon_capp.h) |
 
-### Developer CLI (Native Single Binary — No Node.js Required)
+### Developer CLI
 | Tool | Language | Location |
 | :--- | :--- | :--- |
 | **`capp`** (`mezon-capp-cli`) | Rust (`cli/target/release/capp`) | [`cli/`](cli) |
