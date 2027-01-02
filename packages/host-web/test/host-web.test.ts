@@ -1364,3 +1364,174 @@ test("WasmCappSandbox enforces mezon import isolation, runs mount/event/timer AB
     );
   }
 });
+
+test("CapabilityBroker enforces CapId.PERMISSIONS (camera/audio/wallet) and CapId.WALLET sendToken confirmation & idempotency", async () => {
+  const keys = generateEd25519KeyPair();
+  const permPrompts: string[] = [];
+  const walletPrompts: Array<{ recipientId: string; amount: string; token: string; idempotencyKey: string }> = [];
+  let approveTransfer = true;
+  let grantMode: "once" | "always" = "always";
+  let allowPerm = true;
+
+  const manifest: CappManifest = {
+    ...makeManifest(),
+    capabilities: {
+      ...makeManifest().capabilities,
+      camera: true,
+      audio: false,
+      wallet_send_token: true,
+    },
+  };
+
+  const broker = new CapabilityBroker({
+    manifest,
+    platform: "android",
+    userId: "u-alice",
+    channelId: "c-1",
+    authPrivateKeyHex: keys.privateKeyHex,
+    authPublicKeyHex: keys.publicKeyHex,
+    onRequestPermission: async (req) => {
+      permPrompts.push(req.scope);
+      return { granted: allowPerm, mode: grantMode };
+    },
+    onConfirmWalletTransfer: async (req) => {
+      walletPrompts.push({
+        recipientId: req.recipientId,
+        amount: req.amount,
+        token: req.token,
+        idempotencyKey: req.idempotencyKey,
+      });
+      return { approved: approveTransfer };
+    },
+    onPickMedia: async () => ({
+      assetToken: "cam_1",
+      mimeType: "image/jpeg",
+      width: 640,
+      height: 480,
+      byteSize: 100,
+    }),
+  });
+
+  const call = async (reqId: number, capId: CapId, methodId: number, payload: unknown, gesture = 0n) => {
+    const out = await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId,
+        capId,
+        methodId,
+        userGestureToken: gesture,
+        payload: JSON.stringify(payload),
+      })
+    );
+    const decoded = decodeControlMessage(out!);
+    assert.equal(decoded.type, ControlMsgType.CAP_RESULT);
+    return decoded as { status: number; payload: string };
+  };
+
+  // 1. Query reflects manifest declarations
+  const q1 = await call(1, CapId.PERMISSIONS, 1, { scopes: ["camera", "audio", "wallet.send_token"] });
+  assert.equal(q1.status, CapStatus.OK);
+  assert.deepEqual(JSON.parse(q1.payload).grants, {
+    camera: "prompt",
+    audio: "undeclared",
+    "wallet.send_token": "prompt",
+  });
+
+  // 2. Undeclared scope rejected
+  const reqAudio = await call(2, CapId.PERMISSIONS, 2, { scope: "audio" }, broker.gestures.mint());
+  assert.equal(reqAudio.status, CapStatus.PERMISSION_DENIED);
+
+  // 3. Gesture required for permission request
+  const reqNoGesture = await call(3, CapId.PERMISSIONS, 2, { scope: "camera" }, 0n);
+  assert.equal(reqNoGesture.status, CapStatus.GESTURE_REQUIRED);
+
+  // 4. Camera inline prompt on media pick (source: "camera")
+  allowPerm = false;
+  const camDenied = await call(4, CapId.MEDIA, 2, { source: "camera" }, broker.gestures.mint());
+  assert.equal(camDenied.status, CapStatus.PERMISSION_DENIED);
+  assert.equal(broker.getPermissionStatus("camera"), "denied");
+
+  // Revoke -> prompt -> grant camera
+  const revCam = await call(5, CapId.PERMISSIONS, 3, { scope: "camera" });
+  assert.equal(revCam.status, CapStatus.OK);
+  assert.equal(broker.getPermissionStatus("camera"), "prompt");
+  allowPerm = true;
+  const camOk = await call(6, CapId.MEDIA, 2, { source: "camera" }, broker.gestures.mint());
+  assert.equal(camOk.status, CapStatus.OK);
+  assert.equal(broker.getPermissionStatus("camera"), "granted");
+
+  // 5. Wallet enabled check
+  const wEn = await call(7, CapId.WALLET, 1, {});
+  assert.equal(wEn.status, CapStatus.OK);
+  assert.deepEqual(JSON.parse(wEn.payload), { enabled: true, sendToken: true, permission: "prompt" });
+
+  // 6. Invalid amount (float / zero) rejected
+  const badAmt = await call(
+    8,
+    CapId.WALLET,
+    2,
+    { recipientId: "u-bob", amount: "12.5", token: "MEZON", purpose: "tip", idempotencyKey: "k-bad" },
+    broker.gestures.mint()
+  );
+  assert.equal(badAmt.status, CapStatus.INVALID_ARGS);
+
+  // 7. Mobile store compliance rejects digital_good via wallet on Android
+  const digitalBlocked = await call(
+    9,
+    CapId.WALLET,
+    2,
+    { recipientId: "u-bob", amount: "500", token: "MEZON", purpose: "digital_good", idempotencyKey: "k-dig" },
+    broker.gestures.mint()
+  );
+  assert.equal(digitalBlocked.status, CapStatus.PERMISSION_DENIED);
+
+  // 8. Cancel transfer even after permission granted
+  grantMode = "always";
+  approveTransfer = false;
+  const cancelled = await call(
+    10,
+    CapId.WALLET,
+    2,
+    { recipientId: "u-bob", amount: "50000", token: "MEZON", purpose: "tip", memo: "Coffee", idempotencyKey: "k-cancel" },
+    broker.gestures.mint()
+  );
+  assert.equal(cancelled.status, CapStatus.PERMISSION_DENIED);
+  assert.equal(broker.getPermissionStatus("wallet.send_token"), "granted");
+
+  // 9. Approved transfer requires per-tx confirmation even when permission is already granted
+  approveTransfer = true;
+  const sent1 = await call(
+    11,
+    CapId.WALLET,
+    2,
+    { recipientId: "u-bob", amount: "50000", token: "MEZON", purpose: "tip", memo: "Coffee", idempotencyKey: "k-ok-1" },
+    broker.gestures.mint()
+  );
+  assert.equal(sent1.status, CapStatus.OK);
+  const receipt1 = JSON.parse(sent1.payload);
+  assert.equal(receipt1.status, "confirmed");
+  assert.equal(receipt1.amount, "50000");
+  assert.equal(walletPrompts.length, 2);
+
+  // 10. Idempotent replay returns cached receipt without prompting again
+  const sentReplay = await call(
+    12,
+    CapId.WALLET,
+    2,
+    { recipientId: "u-bob", amount: "50000", token: "MEZON", purpose: "tip", memo: "Coffee", idempotencyKey: "k-ok-1" },
+    broker.gestures.mint()
+  );
+  assert.equal(sentReplay.status, CapStatus.OK);
+  assert.equal(JSON.parse(sentReplay.payload).transactionId, receipt1.transactionId);
+  assert.equal(walletPrompts.length, 2);
+
+  // 11. Idempotency key reuse with mismatched params fails
+  const sentMismatch = await call(
+    13,
+    CapId.WALLET,
+    2,
+    { recipientId: "u-bob", amount: "99999", token: "MEZON", purpose: "tip", memo: "Coffee", idempotencyKey: "k-ok-1" },
+    broker.gestures.mint()
+  );
+  assert.equal(sentMismatch.status, CapStatus.INVALID_ARGS);
+});

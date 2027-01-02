@@ -220,6 +220,8 @@ pub enum CapId {
     Payments = 6,
     Log = 7,
     Compute = 8,
+    Permissions = 9,
+    Wallet = 10,
 }
 
 #[repr(u16)]

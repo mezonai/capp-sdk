@@ -1016,6 +1016,66 @@ void test_wasm_compute_fuel_and_policy_guards() {
     stage_guard.open_stage(gm, "i2", WebViewPlacement::Modal);
 }
 
+void test_permissions_and_wallet_policy_guards() {
+    PermissionPolicyGuard perms(true, false, true);
+    REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Prompt);
+    REQUIRE(perms.status(PermissionScope::Audio) == PermissionStatus::Undeclared);
+    REQUIRE(perms.status(PermissionScope::WalletSendToken) == PermissionStatus::Prompt);
+    require_throws([&]() {
+        perms.set_grant(PermissionScope::Audio, true, PermissionGrantMode::Once);
+    }, "undeclared audio");
+    perms.set_grant(PermissionScope::Camera, true, PermissionGrantMode::Once);
+    REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Granted);
+    perms.revoke(PermissionScope::Camera);
+    REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Prompt);
+
+    WalletPolicyGuard wallet(true, HostPlatformKind::Android);
+    ChatGestureGuard gestures(true);
+    WalletTransferParams wp;
+    wp.recipient_id = "user_bob";
+    wp.amount = "50000";
+    wp.token = "MEZON";
+    wp.purpose = WalletTransferPurpose::Tip;
+    wp.memo = "Coffee";
+    wp.idempotency_key = "tip-native-1";
+
+    // Without wallet grant -> denied
+    require_throws([&]() {
+        wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, true);
+    }, "wallet permission required");
+
+    perms.set_grant(PermissionScope::WalletSendToken, true, PermissionGrantMode::Always);
+
+    // Float amount rejected
+    WalletTransferParams bad_amt = wp;
+    bad_amt.amount = "12.5";
+    require_throws([&]() { wallet.validate_transfer_params(bad_amt); }, "float amount rejected");
+
+    // Store compliance blocks digital_good on Android
+    WalletTransferParams dig = wp;
+    dig.purpose = WalletTransferPurpose::DigitalGood;
+    require_throws([&]() { wallet.validate_transfer_params(dig); }, "android digital_good blocked");
+
+    // Missing confirmation rejected even when permission granted
+    require_throws([&]() {
+        wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, false);
+    }, "confirmation required");
+
+    // Valid confirmed transfer + idempotent replay + mismatch rejection
+    auto r1 = wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, true);
+    REQUIRE(!r1.cached);
+    REQUIRE(!r1.tx_hash.empty());
+    auto r2 = wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, true);
+    REQUIRE(r2.cached);
+    REQUIRE(r2.transaction_id == r1.transaction_id);
+
+    WalletTransferParams mismatch = wp;
+    mismatch.amount = "99999";
+    require_throws([&]() {
+        wallet.authorize_transfer(gestures, perms, gestures.mint_token(), mismatch, true);
+    }, "idempotency mismatch");
+}
+
 void test_host_remote_video_policy_streaming_and_bindings() {
     auto commit_video = encode_commit(
         1, 0,
@@ -1936,6 +1996,7 @@ int main() {
         {"ffi_host_session_auth_and_async_refresh", test_ffi_host_session_auth_and_async_refresh},
         {"ffi_private_voice_room_and_media_controls", test_ffi_private_voice_room_and_media_controls},
         {"p0_p1_p2_native_regressions", test_p0_p1_p2_native_regressions},
+        {"permissions_and_wallet_policy_guards", test_permissions_and_wallet_policy_guards},
     };
 
     std::cout << "WAMR engine mode: " << mza_host_wasm_engine_mode() << "\n";

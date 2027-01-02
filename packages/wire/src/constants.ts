@@ -315,6 +315,8 @@ export const CapId = {
   PAYMENTS: 6,
   LOG: 7,
   COMPUTE: 8,
+  PERMISSIONS: 9,
+  WALLET: 10,
 } as const;
 export type CapId = (typeof CapId)[keyof typeof CapId];
 

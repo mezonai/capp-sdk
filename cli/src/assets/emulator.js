@@ -134,8 +134,17 @@
   };
 
   const CapId = {
-    KV: 1, AUTH: 2, NET: 3, CHAT: 4, MEDIA: 5, PAYMENTS: 6, LOG: 7, COMPUTE: 8,
+    KV: 1, AUTH: 2, NET: 3, CHAT: 4, MEDIA: 5, PAYMENTS: 6, LOG: 7, COMPUTE: 8, PERMISSIONS: 9, WALLET: 10,
   };
+  const VALID_PERM_SCOPES = ["camera", "audio", "wallet.send_token"];
+  const PERM_SCOPE_LABEL = {
+    camera: "Camera",
+    audio: "Audio / Microphone",
+    "wallet.send_token": "Wallet (Send Token)",
+  };
+  const WALLET_AMOUNT_RE = /^[1-9][0-9]{0,17}$/;
+  const WALLET_TOKEN_RE = /^[A-Z0-9_-]{2,16}$/;
+  const VALID_WALLET_PURPOSES = ["p2p", "tip", "physical_good", "digital_good"];
   const CAP_ID_NAME = Object.fromEntries(Object.entries(CapId).map(([k, v]) => [v, k]));
 
   const CapStatus = {
@@ -1125,6 +1134,31 @@
   const elKvView = $("kv-view");
   const elManifestView = $("manifest-view");
   const elSandbox = $("sandbox");
+  const elCamModal = $("camera-modal");
+  const elCamVideo = $("cam-video");
+  const elCamStatus = $("cam-status");
+  const elCamBtnCapture = $("cam-btn-capture");
+  const elCamBtnSample = $("cam-btn-sample");
+  const elCamFileInput = $("cam-file-input");
+  const elCamBtnCancel = $("cam-btn-cancel");
+  const elPermsList = $("perms-list");
+  const elBtnResetPerms = $("btn-reset-perms");
+  const elWalletBalance = $("wallet-balance");
+  const elBtnResetWallet = $("btn-reset-wallet");
+  const elWalletTxList = $("wallet-tx-list");
+  const elPermModal = $("perm-modal");
+  const elPermAppId = $("perm-app-id");
+  const elPermDesc = $("perm-desc");
+  const elPermReason = $("perm-reason");
+  const elPermBtnDeny = $("perm-btn-deny");
+  const elPermBtnOnce = $("perm-btn-once");
+  const elPermBtnAlways = $("perm-btn-always");
+  const elWalletModal = $("wallet-modal");
+  const elWalletAppId = $("wallet-app-id");
+  const elWalletDetails = $("wallet-details");
+  const elWalletModalStatus = $("wallet-modal-status");
+  const elWalletBtnCancel = $("wallet-btn-cancel");
+  const elWalletBtnApprove = $("wallet-btn-approve");
 
   const SANDBOX_BASE_URL = (elSandbox.dataset.sandboxUrl || "").replace(/\/+$/, "");
   let SANDBOX_ORIGIN = "";
@@ -1153,6 +1187,14 @@
     gestures: new Map(), // bigint -> issuedAtMs
     chatTimestamps: [],
     paymentReceipts: new Map(),
+    walletReceipts: new Map(),
+    walletTxs: [],
+    walletBalance: 1000000n,
+    permissionGrants: new Map(), // scope -> { status: "granted"|"denied", mode: "once"|"always"|"denied" }
+    activePermPrompt: null,
+    activeWalletPrompt: null,
+    mediaAssets: new Map(), // assetToken -> dataUrl
+    activeCameraSession: null,
     remoteVideoSubs: new Set(),
     voiceSubs: new Set(),
     audioMeterSubs: new Set(),
@@ -1657,7 +1699,7 @@
     mic: "🎤", video: "🎥", cam: "🎥", screen: "🖥", lock: "🔒",
     warning: "⚠", info: "ℹ", search: "🔍", trash: "🗑",
     edit: "✎", refresh: "↻", sync: "↻", play: "▶", pause: "⏸",
-    chat: "💬", link: "🔗", bell: "🔔", home: "⌂", clock: "🕒",
+    chat: "💬", link: "🔗", bell: "🔔", home: "⌂", clock: "🕒", camera: "📷",
   };
 
   function extractStringProp(entry) {
@@ -1669,6 +1711,10 @@
 
   function resolveAssetUrl(src) {
     if (!src) return null;
+    if (src.startsWith("media://")) {
+      const token = src.slice("media://".length);
+      return state.mediaAssets.get(token) || null;
+    }
     if (src.startsWith("asset://")) {
       const rest = src.slice("asset://".length).replace(/^\/+/, "");
       const rel = rest.startsWith("assets/") ? rest.slice("assets/".length) : rest;
@@ -2494,13 +2540,36 @@
               replyErr(CapStatus.GESTURE_REQUIRED, "Gesture token required for pickMedia");
               break;
             }
-            replyOk({
-              assetToken: `media_emu_${Date.now()}`,
-              mimeType: "image/png",
-              width: 512,
-              height: 512,
-              byteSize: 1024,
-            });
+            if (payload.source === "camera") {
+              const camStatus = getPermissionStatus("camera");
+              if (camStatus === "undeclared") {
+                replyErr(CapStatus.PERMISSION_DENIED, "camera capability is not declared in manifest");
+                break;
+              }
+              if (camStatus === "denied") {
+                replyErr(CapStatus.PERMISSION_DENIED, "Camera permission denied by user");
+                break;
+              }
+              if (camStatus === "prompt") {
+                const decision = await promptPermissionModal("camera", "Capture a photo with your camera");
+                if (!decision.granted) {
+                  setPermissionGrant("camera", false, "denied");
+                  replyErr(CapStatus.PERMISSION_DENIED, "Camera permission denied by user");
+                  break;
+                }
+                setPermissionGrant("camera", true, decision.mode);
+              }
+              const captured = await openCameraCaptureModal(payload);
+              replyOk(captured);
+            } else {
+              replyOk({
+                assetToken: `media_emu_${Date.now()}`,
+                mimeType: "image/png",
+                width: 512,
+                height: 512,
+                byteSize: 1024,
+              });
+            }
           } else if (msg.methodId === 3) {
             if (!caps.sfu_remote_video && !caps.sfu_voice_room) {
               replyErr(CapStatus.PERMISSION_DENIED, "sfu_remote_video disabled");
@@ -2623,6 +2692,118 @@
         case CapId.COMPUTE:
           replyErr(CapStatus.PERMISSION_DENIED, "wasm_compute emulation not supported in local browser preview");
           break;
+        case CapId.PERMISSIONS: {
+          if (msg.methodId === 1) {
+            const scopes = Array.isArray(payload.scopes) ? payload.scopes.map(String) : VALID_PERM_SCOPES;
+            const grants = {};
+            let bad = false;
+            for (const s of scopes) {
+              if (!VALID_PERM_SCOPES.includes(s)) { bad = true; break; }
+              grants[s] = getPermissionStatus(s);
+            }
+            if (bad) { replyErr(CapStatus.INVALID_ARGS, "Unknown permission scope"); break; }
+            replyOk({ grants });
+          } else if (msg.methodId === 2) {
+            const scope = String(payload.scope ?? "");
+            if (!VALID_PERM_SCOPES.includes(scope)) { replyErr(CapStatus.INVALID_ARGS, `Unknown permission scope: ${scope}`); break; }
+            if (!isPermDeclared(scope)) { replyErr(CapStatus.PERMISSION_DENIED, `Permission scope '${scope}' is not declared in manifest`); break; }
+            if (!consumeGestureToken(msg.userGestureToken)) { replyErr(CapStatus.GESTURE_REQUIRED, "Gesture token required to request permission"); break; }
+            const existing = state.permissionGrants.get(scope);
+            if (existing && existing.status === "granted") {
+              replyOk({ scope, status: "granted", mode: existing.mode });
+              break;
+            }
+            const decision = await promptPermissionModal(scope, typeof payload.reason === "string" ? payload.reason : "");
+            if (decision.granted) {
+              setPermissionGrant(scope, true, decision.mode);
+              replyOk({ scope, status: "granted", mode: decision.mode });
+            } else {
+              setPermissionGrant(scope, false, "denied");
+              replyOk({ scope, status: "denied", mode: "denied" });
+            }
+          } else if (msg.methodId === 3) {
+            const scope = String(payload.scope ?? "");
+            if (!VALID_PERM_SCOPES.includes(scope)) { replyErr(CapStatus.INVALID_ARGS, `Unknown permission scope: ${scope}`); break; }
+            if (!isPermDeclared(scope)) { replyErr(CapStatus.PERMISSION_DENIED, `Permission scope '${scope}' is not declared in manifest`); break; }
+            revokePermissionGrant(scope);
+            replyOk({ scope, status: "prompt" });
+          } else {
+            replyErr(CapStatus.INVALID_ARGS, `Unsupported PERMISSIONS method ${msg.methodId}`);
+          }
+          break;
+        }
+        case CapId.WALLET: {
+          if (msg.methodId === 1) {
+            const enabled = Boolean(caps.wallet_send_token);
+            replyOk({ enabled, sendToken: enabled, permission: getPermissionStatus("wallet.send_token") });
+            break;
+          }
+          if (msg.methodId !== 2) { replyErr(CapStatus.INVALID_ARGS, `Unsupported WALLET method ${msg.methodId}`); break; }
+          if (!caps.wallet_send_token) { replyErr(CapStatus.PERMISSION_DENIED, "wallet_send_token disabled in manifest"); break; }
+          if (!consumeGestureToken(msg.userGestureToken)) { replyErr(CapStatus.GESTURE_REQUIRED, "Gesture token required for wallet transfer"); break; }
+          const recipientId = String(payload.recipientId ?? "").trim();
+          const amount = (typeof payload.amount === "number" && Number.isSafeInteger(payload.amount) && payload.amount > 0)
+            ? String(payload.amount)
+            : (typeof payload.amount === "string" ? payload.amount.trim() : "");
+          const token = String(payload.token ?? "MEZON").trim().toUpperCase();
+          const purpose = String(payload.purpose ?? "p2p").trim();
+          const memo = typeof payload.memo === "string" && payload.memo.length > 0 ? payload.memo : "";
+          const idempotencyKey = String(payload.idempotencyKey ?? "").trim();
+          if (!recipientId || recipientId.length > 128 || !WALLET_AMOUNT_RE.test(amount) || !WALLET_TOKEN_RE.test(token) || !VALID_WALLET_PURPOSES.includes(purpose) || memo.length > 256 || !idempotencyKey || idempotencyKey.length > 128) {
+            replyErr(CapStatus.INVALID_ARGS, "Invalid wallet transfer parameters");
+            break;
+          }
+          const fingerprint = `${recipientId}|${amount}|${token}|${purpose}|${memo}`;
+          const existing = state.walletReceipts.get(idempotencyKey);
+          if (existing) {
+            if (existing.fingerprint !== fingerprint) {
+              replyErr(CapStatus.INVALID_ARGS, "Idempotency key reused with mismatched wallet transfer parameters");
+            } else {
+              replyOk(existing.receipt);
+            }
+            break;
+          }
+          const permStatus = getPermissionStatus("wallet.send_token");
+          if (permStatus === "denied") { replyErr(CapStatus.PERMISSION_DENIED, "wallet.send_token permission denied by user"); break; }
+          if (permStatus === "prompt") {
+            const decision = await promptPermissionModal("wallet.send_token", `Send ${amount} ${token} to ${recipientId}`);
+            if (!decision.granted) {
+              setPermissionGrant("wallet.send_token", false, "denied");
+              replyErr(CapStatus.PERMISSION_DENIED, "wallet.send_token permission denied by user");
+              break;
+            }
+            setPermissionGrant("wallet.send_token", true, decision.mode);
+          }
+          const req = { recipientId, amount, token, purpose, memo, idempotencyKey };
+          const approved = await promptWalletConfirmModal(req);
+          if (!approved) { replyErr(CapStatus.PERMISSION_DENIED, "User cancelled wallet transfer confirmation"); break; }
+          if (token === "MEZON") {
+            const amtBig = BigInt(amount);
+            if (amtBig > state.walletBalance) {
+              replyErr(CapStatus.QUOTA_EXCEEDED, `Insufficient MEZON balance (${state.walletBalance.toString()} available)`);
+              break;
+            }
+            state.walletBalance -= amtBig;
+          }
+          const txId = `tx_emu_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const txHash = `0x${Array.from(`${txId}|${fingerprint}`).reduce((h, ch) => (h + ch.charCodeAt(0).toString(16).padStart(2, "0")), "").slice(0, 64).padEnd(64, "0")}`;
+          const receipt = {
+            transactionId: txId,
+            txHash,
+            status: "confirmed",
+            recipientId,
+            amount,
+            token,
+            purpose,
+            ...(memo ? { memo } : {}),
+            timestampMs: Date.now(),
+          };
+          state.walletReceipts.set(idempotencyKey, { fingerprint, receipt });
+          state.walletTxs.unshift(receipt);
+          renderPermissionsInspector();
+          replyOk(receipt);
+          break;
+        }
         default:
           replyErr(CapStatus.INVALID_ARGS, `Unknown capability ${msg.capId}`);
           break;
@@ -2632,6 +2813,444 @@
       replyErr(code, err instanceof Error ? err.message : String(err));
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Host Camera Capture Modal (CapId.MEDIA method 2, source === "camera")
+  // ---------------------------------------------------------------------------
+  const MAX_CAMERA_COMBINED_DATA_URL_LEN = 1200000;
+
+  function stopActiveCamera(cancelReason) {
+    const sess = state.activeCameraSession;
+    state.activeCameraSession = null;
+    if (sess) {
+      if (sess.stream) {
+        try {
+          for (const tr of sess.stream.getTracks()) tr.stop();
+        } catch {}
+      }
+      if (elCamVideo) elCamVideo.srcObject = null;
+      if (elCamModal) elCamModal.hidden = true;
+      if (cancelReason && sess.reject) {
+        const err = Object.assign(new Error(cancelReason), { statusCode: CapStatus.PERMISSION_DENIED });
+        sess.reject(err);
+      }
+    } else if (elCamModal && !elCamModal.hidden) {
+      if (elCamVideo) elCamVideo.srcObject = null;
+      elCamModal.hidden = true;
+    }
+  }
+
+  function encodeDataUrlPair(source, srcW, srcH, req) {
+    const mirror = req.mirror !== false;
+    const targetMaxW = Math.min(1280, Math.max(160, Number(req.maxWidth) || 640));
+    const targetMaxH = Math.min(1280, Math.max(160, Number(req.maxHeight) || 480));
+    const includeFull = req.includeFullFrame !== false;
+
+    const fullScale = Math.min(1, 1280 / srcW, 720 / srcH);
+    const fw = Math.max(1, Math.round(srcW * fullScale));
+    const fh = Math.max(1, Math.round(srcH * fullScale));
+    const fullCanvas = document.createElement("canvas");
+    fullCanvas.width = fw;
+    fullCanvas.height = fh;
+    const fctx = fullCanvas.getContext("2d");
+    if (!fctx) throw new Error("Canvas 2D unavailable");
+    fctx.save();
+    if (mirror) {
+      fctx.translate(fw, 0);
+      fctx.scale(-1, 1);
+    }
+    fctx.drawImage(source, 0, 0, srcW, srcH, 0, 0, fw, fh);
+    fctx.restore();
+
+    // 4:3 center crop matching IMS Ch(): 640x480 landscape or 480x640 portrait.
+    const portrait = fh > fw;
+    const cropW = portrait ? Math.min(targetMaxW, targetMaxH) : Math.max(targetMaxW, targetMaxH);
+    const cropH = portrait ? Math.max(targetMaxW, targetMaxH) : Math.min(targetMaxW, targetMaxH);
+    const outW = portrait ? Math.min(480, cropW) : Math.min(640, cropW);
+    const outH = portrait ? Math.min(640, cropH) : Math.min(480, cropH);
+    const aspect = outW / outH;
+    const sw = Math.min(fw, fh * aspect);
+    const sh = sw / aspect;
+    const cropCanvas = document.createElement("canvas");
+    cropCanvas.width = outW;
+    cropCanvas.height = outH;
+    const cctx = cropCanvas.getContext("2d");
+    if (!cctx) throw new Error("Canvas 2D unavailable");
+    cctx.imageSmoothingQuality = "high";
+    cctx.drawImage(fullCanvas, (fw - sw) / 2, (fh - sh) / 2, sw, sh, 0, 0, outW, outH);
+
+    const qualities = [Number(req.quality) || 0.88, 0.78, 0.65, 0.5];
+    let dataUrl = "";
+    let fullDataUrl = "";
+    for (const q of qualities) {
+      const clampedQ = Math.min(0.95, Math.max(0.4, q));
+      dataUrl = cropCanvas.toDataURL("image/jpeg", clampedQ);
+      fullDataUrl = includeFull ? fullCanvas.toDataURL("image/jpeg", clampedQ) : dataUrl;
+      if (dataUrl.length + fullDataUrl.length <= MAX_CAMERA_COMBINED_DATA_URL_LEN) break;
+    }
+
+    const assetToken = `cam_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    state.mediaAssets.set(assetToken, dataUrl);
+    const b64Part = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
+    const byteSize = Math.floor((b64Part.length * 3) / 4);
+    return {
+      assetToken,
+      mimeType: "image/jpeg",
+      width: outW,
+      height: outH,
+      byteSize,
+      dataUrl,
+      fullDataUrl,
+    };
+  }
+
+  function renderSampleSelfieCanvas() {
+    const c = document.createElement("canvas");
+    c.width = 1280;
+    c.height = 720;
+    const ctx = c.getContext("2d");
+    const bg = ctx.createLinearGradient(0, 0, 1280, 720);
+    bg.addColorStop(0, "#1e293b");
+    bg.addColorStop(1, "#0f172a");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, 1280, 720);
+    ctx.fillStyle = "rgba(59, 130, 246, 0.16)";
+    ctx.beginPath();
+    ctx.arc(640, 320, 260, 0, Math.PI * 2);
+    ctx.fill();
+    // Shoulders
+    ctx.fillStyle = "#334155";
+    ctx.beginPath();
+    ctx.ellipse(640, 660, 210, 150, 0, Math.PI, Math.PI * 2);
+    ctx.fill();
+    // Head
+    ctx.fillStyle = "#e2b89b";
+    ctx.beginPath();
+    ctx.arc(640, 315, 118, 0, Math.PI * 2);
+    ctx.fill();
+    // Hair
+    ctx.fillStyle = "#1e1b18";
+    ctx.beginPath();
+    ctx.arc(640, 285, 120, Math.PI * 0.95, Math.PI * 2.05);
+    ctx.fill();
+    // Eyes
+    ctx.fillStyle = "#0f172a";
+    ctx.beginPath();
+    ctx.arc(598, 315, 10, 0, Math.PI * 2);
+    ctx.arc(682, 315, 10, 0, Math.PI * 2);
+    ctx.fill();
+    // Smile
+    ctx.strokeStyle = "#7c3f2c";
+    ctx.lineWidth = 6;
+    ctx.lineCap = "round";
+    ctx.beginPath();
+    ctx.arc(640, 345, 36, 0.15 * Math.PI, 0.85 * Math.PI);
+    ctx.stroke();
+    // Label
+    ctx.fillStyle = "rgba(241, 245, 249, 0.85)";
+    ctx.font = "bold 28px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.fillText(`SAMPLE SELFIE · ${elUserName.value.trim() || "Alice"}`, 640, 680);
+    return c;
+  }
+
+  function openCameraCaptureModal(req) {
+    stopActiveCamera("Camera capture replaced");
+    return new Promise((resolve, reject) => {
+      const sess = { req, stream: null, resolve, reject };
+      state.activeCameraSession = sess;
+      elCamBtnCapture.disabled = true;
+      elCamFileInput.value = "";
+      elCamStatus.textContent = "Requesting camera access...";
+      elCamModal.hidden = false;
+
+      const finish = (result) => {
+        if (state.activeCameraSession !== sess) return;
+        sess.reject = null;
+        stopActiveCamera(null);
+        resolve(result);
+      };
+      sess.finish = finish;
+
+      if (!navigator.mediaDevices || typeof navigator.mediaDevices.getUserMedia !== "function") {
+        elCamStatus.textContent = "Camera API unavailable in this browser. Use Sample Selfie or Upload Photo.";
+        return;
+      }
+
+      navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: req.facing || "user",
+          width: { ideal: 1280 },
+          height: { ideal: 720 },
+        },
+        audio: false,
+      }).then((stream) => {
+        if (state.activeCameraSession !== sess) {
+          try { for (const tr of stream.getTracks()) tr.stop(); } catch {}
+          return;
+        }
+        sess.stream = stream;
+        elCamVideo.srcObject = stream;
+        elCamVideo.play().catch(() => {});
+        elCamBtnCapture.disabled = false;
+        elCamStatus.textContent = "Position your face in frame and click Capture Photo.";
+      }).catch((err) => {
+        if (state.activeCameraSession !== sess) return;
+        elCamStatus.textContent = `Camera unavailable (${err && err.message ? err.message : err}). Use Sample Selfie or Upload Photo.`;
+      });
+    });
+  }
+
+  elCamBtnCancel.addEventListener("click", () => {
+    stopActiveCamera("Camera capture cancelled");
+  });
+  elCamBtnCapture.addEventListener("click", () => {
+    const sess = state.activeCameraSession;
+    if (!sess || !sess.stream || !elCamVideo.videoWidth) return;
+    try {
+      const res = encodeDataUrlPair(elCamVideo, elCamVideo.videoWidth, elCamVideo.videoHeight, sess.req);
+      sess.finish(res);
+    } catch (err) {
+      elCamStatus.textContent = `Capture failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  });
+  elCamBtnSample.addEventListener("click", () => {
+    const sess = state.activeCameraSession;
+    if (!sess) return;
+    try {
+      const sample = renderSampleSelfieCanvas();
+      const res = encodeDataUrlPair(sample, sample.width, sample.height, { ...sess.req, mirror: false });
+      sess.finish(res);
+    } catch (err) {
+      elCamStatus.textContent = `Sample selfie failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  });
+  elCamFileInput.addEventListener("change", () => {
+    const sess = state.activeCameraSession;
+    const file = elCamFileInput.files && elCamFileInput.files[0];
+    if (!sess || !file) return;
+    const objUrl = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const res = encodeDataUrlPair(img, img.naturalWidth, img.naturalHeight, { ...sess.req, mirror: false });
+        sess.finish(res);
+      } catch (err) {
+        elCamStatus.textContent = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+      } finally {
+        URL.revokeObjectURL(objUrl);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(objUrl);
+      elCamStatus.textContent = "Failed to decode selected image file.";
+    };
+    img.src = objUrl;
+  });
+
+  // ---------------------------------------------------------------------------
+  // Host Permissions & Wallet Transfer Approval Modals
+  // ---------------------------------------------------------------------------
+  function permStorageKey() {
+    const id = (state.manifest && state.manifest.id) || "default";
+    return `mezon_emu_perms:${id}`;
+  }
+
+  function loadPersistedPermissions() {
+    state.permissionGrants.clear();
+    try {
+      const raw = localStorage.getItem(permStorageKey());
+      if (!raw) return;
+      const obj = JSON.parse(raw);
+      if (obj && typeof obj === "object") {
+        for (const s of VALID_PERM_SCOPES) {
+          const entry = obj[s];
+          if (entry && entry.status === "granted" && entry.mode === "always" && isPermDeclared(s)) {
+            state.permissionGrants.set(s, { status: "granted", mode: "always" });
+          }
+        }
+      }
+    } catch {}
+  }
+
+  function savePersistedPermissions() {
+    try {
+      const out = {};
+      for (const [s, g] of state.permissionGrants.entries()) {
+        if (g.status === "granted" && g.mode === "always") out[s] = g;
+      }
+      localStorage.setItem(permStorageKey(), JSON.stringify(out));
+    } catch {}
+  }
+
+  function isPermDeclared(scope) {
+    const caps = (state.manifest && state.manifest.capabilities) || {};
+    if (scope === "camera") return Boolean(caps.camera || caps.sfu_voice_room);
+    if (scope === "audio") return Boolean(caps.audio || caps.sfu_audio_meter || caps.sfu_voice_room);
+    if (scope === "wallet.send_token") return Boolean(caps.wallet_send_token);
+    return false;
+  }
+
+  function getPermissionStatus(scope) {
+    if (!isPermDeclared(scope)) return "undeclared";
+    const g = state.permissionGrants.get(scope);
+    return g ? g.status : "prompt";
+  }
+
+  function setPermissionGrant(scope, granted, mode) {
+    if (!isPermDeclared(scope)) return;
+    if (granted) {
+      state.permissionGrants.set(scope, { status: "granted", mode: mode === "always" ? "always" : "once" });
+    } else {
+      state.permissionGrants.set(scope, { status: "denied", mode: "denied" });
+    }
+    savePersistedPermissions();
+    renderPermissionsInspector();
+  }
+
+  function revokePermissionGrant(scope) {
+    state.permissionGrants.delete(scope);
+    savePersistedPermissions();
+    renderPermissionsInspector();
+  }
+
+  function renderPermissionsInspector() {
+    elPermsList.textContent = "";
+    for (const scope of VALID_PERM_SCOPES) {
+      const st = getPermissionStatus(scope);
+      const g = state.permissionGrants.get(scope);
+      const row = document.createElement("div");
+      row.className = "perm-kv";
+      const left = document.createElement("div");
+      const title = document.createElement("div");
+      title.className = "perm-scope";
+      title.textContent = PERM_SCOPE_LABEL[scope] || scope;
+      const sub = document.createElement("div");
+      sub.style.fontSize = "10px";
+      sub.style.color = "var(--chrome-muted)";
+      sub.textContent = g && st === "granted" ? `${scope} (${g.mode})` : scope;
+      left.appendChild(title);
+      left.appendChild(sub);
+
+      const right = document.createElement("div");
+      right.style.display = "flex";
+      right.style.alignItems = "center";
+      right.style.gap = "6px";
+      const pill = document.createElement("span");
+      pill.className = "perm-state";
+      pill.dataset.status = st;
+      pill.textContent = st;
+      right.appendChild(pill);
+      if (st === "granted" || st === "denied") {
+        const rev = document.createElement("button");
+        rev.type = "button";
+        rev.className = "btn btn-mini";
+        rev.textContent = "Revoke";
+        rev.addEventListener("click", () => revokePermissionGrant(scope));
+        right.appendChild(rev);
+      }
+      row.appendChild(left);
+      row.appendChild(right);
+      elPermsList.appendChild(row);
+    }
+
+    elWalletBalance.textContent = `${state.walletBalance.toLocaleString("en-US")} MEZON`;
+    elWalletTxList.textContent = "";
+    if (state.walletTxs.length === 0) {
+      elWalletTxList.className = "empty-hint";
+      elWalletTxList.textContent = "No token transfers yet.";
+    } else {
+      elWalletTxList.className = "";
+      for (const tx of state.walletTxs) {
+        const item = document.createElement("div");
+        item.className = "perm-kv";
+        item.style.flexDirection = "column";
+        item.style.alignItems = "flex-start";
+        const top = document.createElement("div");
+        top.style.fontWeight = "600";
+        top.textContent = `${tx.amount} ${tx.token} → ${tx.recipientId}`;
+        const meta = document.createElement("div");
+        meta.style.fontSize = "10px";
+        meta.style.color = "var(--chrome-muted)";
+        meta.textContent = `${tx.transactionId} · ${tx.purpose}${tx.memo ? ` · ${tx.memo}` : ""}`;
+        item.appendChild(top);
+        item.appendChild(meta);
+        elWalletTxList.appendChild(item);
+      }
+    }
+  }
+
+  function closePermPrompt(decision) {
+    const p = state.activePermPrompt;
+    state.activePermPrompt = null;
+    elPermModal.hidden = true;
+    if (p) p.resolve(decision);
+  }
+
+  function promptPermissionModal(scope, reason) {
+    if (state.activePermPrompt) closePermPrompt({ granted: false, mode: "denied" });
+    return new Promise((resolve) => {
+      state.activePermPrompt = { scope, resolve };
+      const appId = (state.manifest && state.manifest.id) || "app";
+      elPermAppId.textContent = appId;
+      elPermDesc.textContent = `Allow "${appId}" to access ${PERM_SCOPE_LABEL[scope] || scope}?`;
+      elPermReason.textContent = reason ? `Reason: ${reason}` : "";
+      elPermModal.hidden = false;
+    });
+  }
+
+  function closeWalletPrompt(approved) {
+    const p = state.activeWalletPrompt;
+    state.activeWalletPrompt = null;
+    elWalletModal.hidden = true;
+    if (p) p.resolve(approved);
+  }
+
+  function promptWalletConfirmModal(req) {
+    if (state.activeWalletPrompt) closeWalletPrompt(false);
+    return new Promise((resolve) => {
+      state.activeWalletPrompt = { req, resolve };
+      const appId = (state.manifest && state.manifest.id) || "app";
+      elWalletAppId.textContent = appId;
+      elWalletDetails.textContent = "";
+      const rows = [
+        ["Recipient", req.recipientId],
+        ["Amount", `${req.amount} ${req.token}`],
+        ["Purpose", req.purpose],
+        ...(req.memo ? [["Memo", req.memo]] : []),
+        ["Idempotency", req.idempotencyKey],
+      ];
+      for (const [k, v] of rows) {
+        const dt = document.createElement("dt");
+        dt.textContent = k;
+        const dd = document.createElement("dd");
+        dd.textContent = v;
+        elWalletDetails.appendChild(dt);
+        elWalletDetails.appendChild(dd);
+      }
+      elWalletModalStatus.textContent = `Available balance: ${state.walletBalance.toLocaleString("en-US")} MEZON`;
+      elWalletModal.hidden = false;
+    });
+  }
+
+  elPermBtnDeny.addEventListener("click", () => closePermPrompt({ granted: false, mode: "denied" }));
+  elPermBtnOnce.addEventListener("click", () => closePermPrompt({ granted: true, mode: "once" }));
+  elPermBtnAlways.addEventListener("click", () => closePermPrompt({ granted: true, mode: "always" }));
+  elWalletBtnCancel.addEventListener("click", () => closeWalletPrompt(false));
+  elWalletBtnApprove.addEventListener("click", () => closeWalletPrompt(true));
+  elBtnResetPerms.addEventListener("click", () => {
+    state.permissionGrants.clear();
+    savePersistedPermissions();
+    renderPermissionsInspector();
+    addLog("info", "HOST", "Cleared all permission grants");
+  });
+  elBtnResetWallet.addEventListener("click", () => {
+    state.walletBalance = 1000000n;
+    state.walletTxs = [];
+    state.walletReceipts.clear();
+    renderPermissionsInspector();
+    addLog("info", "HOST", "Reset mock wallet balance to 1,000,000 MEZON");
+  });
 
   // ---------------------------------------------------------------------------
   // Lifecycle & Boot
@@ -2645,6 +3264,9 @@
     if (caps.sfu_remote_video) supported.push("sfu_remote_video");
     if (caps.sfu_voice_room) supported.push("sfu_voice_room");
     if (caps.payments) supported.push("payments");
+    if (caps.camera || caps.sfu_voice_room) supported.push("camera");
+    if (caps.audio || caps.sfu_audio_meter || caps.sfu_voice_room) supported.push("audio");
+    if (caps.wallet_send_token) supported.push("wallet_send_token");
     const displayName = elUserName.value.trim() || "Alice";
     const scopedId = `user_${displayName.toLowerCase().replace(/[^a-z0-9]/g, "_") || "alice"}`;
     return {
@@ -2677,6 +3299,10 @@
   }
 
   async function boot() {
+    stopActiveCamera("Host remounted");
+    if (state.activePermPrompt) closePermPrompt({ granted: false, mode: "denied" });
+    if (state.activeWalletPrompt) closeWalletPrompt(false);
+    state.mediaAssets.clear();
     showError("");
     setStatus("loading", "building / loading");
     state.suspended = false;
@@ -2702,6 +3328,8 @@
       elStageLabel.textContent = `Channel Panel · ${manifest.id}`;
       elManifestView.textContent = JSON.stringify(manifest, null, 2);
       document.title = `Mezon Host Emulator — ${manifest.id}`;
+      loadPersistedPermissions();
+      renderPermissionsInspector();
       renderKvInspector();
       renderTreeInspector();
 
@@ -2842,6 +3470,18 @@
 
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (state.activeWalletPrompt) {
+      closeWalletPrompt(false);
+      return;
+    }
+    if (state.activePermPrompt) {
+      closePermPrompt({ granted: false, mode: "denied" });
+      return;
+    }
+    if (state.activeCameraSession) {
+      stopActiveCamera("Camera capture cancelled");
+      return;
+    }
     for (const [id, node] of state.tree.nodes) {
       if (node.kind === NodeKind.MODAL) {
         const el = state.elements.get(id);

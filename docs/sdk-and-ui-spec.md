@@ -47,7 +47,7 @@ Zero-dependency crate under [`sdks/rust/mezon-capp-sdk/`](../sdks/rust/mezon-cap
 
 - **`abi.rs`**: Imports all 8 `"mezon"` host callbacks and exports `capp_alloc` / `capp_dealloc` backed by Rust's global allocator.
 - **`wire.rs`**: Strongly typed `NodeKind`, `PropId`, `TokenId`, `EventKind`, `CapId`, `CapStatus`, `CommitBuilder`, `Surface2dBuilder`, `decode_host_message`, `encode_cap_call`, `encode_cap_cancel`.
-- **`caps.rs`**: `CapClient` helpers (`kv_get`, `kv_set`, `kv_delete`, `auth_get_token`, `auth_get_host_session`, `net_fetch`, `chat_post_card`, `chat_post_card_json`, `chat_reply_interaction`, `chat_open_deep_link`, `media_subscribe_remote_video`, `media_join_voice_room`, `media_leave_voice_room`, `media_set_mic`, `media_set_camera`, `media_set_screen`, `media_subscribe_voice_session`, `payments_request_purchase`).
+- **`caps.rs`**: `CapClient` helpers (`kv_get`, `kv_set`, `kv_delete`, `auth_get_token`, `auth_get_host_session`, `net_fetch`, `chat_post_card`, `chat_post_card_json`, `chat_reply_interaction`, `chat_open_deep_link`, `media_subscribe_remote_video`, `media_pick_media`, `media_capture_camera`, `media_join_voice_room`, `media_leave_voice_room`, `media_set_mic`, `media_set_camera`, `media_set_screen`, `media_subscribe_voice_session`, `payments_request_purchase`, `permissions_query`, `permissions_request`, `permissions_revoke`, `wallet_enabled`, `wallet_send_token`).
 - **`json.rs`**: Minimal zero-dependency UTF-8 JSON parser and `json_escape`.
 - **`app.rs` & `lib.rs`**: `Capp` trait (`mount`, `on_message`, `on_timer`, `unmount`), `MountConfig`, and the `export_capp!(MyApp)` macro.
 
@@ -79,6 +79,8 @@ All external effects pass through `MZMS` `CAP_CALL` RPC packets gated by `mezon.
 | `PAYMENTS` | `6` | `1=enabled`, `2=requestPurchase` | Gesture-gated, idempotent, host confirmation sheet; iOS requires `apple_iap`, Android requires `google_play_billing` for digital goods/subscriptions. |
 | `LOG` | `7` | Structured log event | Routed to host diagnostics. |
 | `COMPUTE` | `8` | `1=invoke({fnName, inputBase64})` | Invokes `integrity.wasm_compute` (strict zero-import Core Wasm module) with bounded timeout/fuel. |
+| `PERMISSIONS` | `9` | `1=query({scopes})`, `2=request({scope, reason?})`, `3=revoke({scope})` | Unified runtime approval for `camera`, `audio`, and `wallet.send_token`; `request` requires a `user_gesture_token` and manifest declaration. |
+| `WALLET` | `10` | `1=enabled`, `2=sendToken({recipientId, amount, token?, purpose?, memo?, idempotencyKey})` | Requires `wallet_send_token: true`, `wallet.send_token` grant, `user_gesture_token`, positive integer string `amount`, idempotency, and mandatory per-transfer host confirmation sheet. |
 
 ---
 
@@ -89,7 +91,7 @@ All external effects pass through `MZMS` `CAP_CALL` RPC packets gated by `mezon.
 | **Root** | `Root (0)` |
 | **Layout** | `Column (1)`, `Row (2)`, `Stack (3)`, `Spacer (4)`, `Divider (5)` |
 | **Scrolling** | `ScrollList (6)` — virtualized windowed list (`itemCount`, `estimatedItemSize`, `overscanCount`, `VISIBLE_RANGE_CHANGE`) |
-| **Content** | `Text (7)`, `RichText (8)`, `Image (9)` (`asset://` or allowlisted media proxy), `Icon (10)` |
+| **Content** | `Text (7)`, `RichText (8)`, `Image (9)` (`asset://`, captured `media://<assetToken>`, or allowlisted media proxy), `Icon (10)` |
 | **Controls** | `Button (11)`, `Input (12)` (host-owned IME-safe buffer), `Switch (13)` |
 | **Overlays** | `Modal (14)`, `Popover (15)` |
 | **2D Graphics** | `Surface2d (16)` — bound to the `MZ2D` binary command ring |

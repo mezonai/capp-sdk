@@ -37,6 +37,9 @@ struct ManifestCapabilities {
     bool sfu_remote_video = false;
     bool sfu_voice_room = false;
     bool payments = false;
+    bool camera = false;
+    bool audio = false;
+    bool wallet_send_token = false;
 };
 
 struct ManifestAssets {

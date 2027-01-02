@@ -268,6 +268,16 @@ std::unique_ptr<CappHost> CappHost::from_mza_bytes(
     }
     if (manifest.capabilities.sfu_voice_room) supported_features.emplace_back("sfu_voice_room");
     if (manifest.capabilities.payments) supported_features.emplace_back("payments");
+    if (manifest.capabilities.camera || manifest.capabilities.sfu_voice_room) {
+        supported_features.emplace_back("camera");
+    }
+    if (manifest.capabilities.audio || manifest.capabilities.sfu_audio_meter ||
+        manifest.capabilities.sfu_voice_room) {
+        supported_features.emplace_back("audio");
+    }
+    if (manifest.capabilities.wallet_send_token) {
+        supported_features.emplace_back("wallet_send_token");
+    }
 
     sandbox->mount_app_with_features(
         cfg.instance_id, cfg.user_id, cfg.display_name, cfg.channel_id,
@@ -393,6 +403,16 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             std::remove_if(pending_payment_requests_.begin(), pending_payment_requests_.end(),
                            [&](const PendingPaymentRequest& p) { return p.req_id == decoded.req_id; }),
             pending_payment_requests_.end());
+        in_flight_permission_reqs_.erase(decoded.req_id);
+        pending_permission_requests_.erase(
+            std::remove_if(pending_permission_requests_.begin(), pending_permission_requests_.end(),
+                           [&](const PendingPermissionRequest& p) { return p.req_id == decoded.req_id; }),
+            pending_permission_requests_.end());
+        in_flight_wallet_reqs_.erase(decoded.req_id);
+        pending_wallet_requests_.erase(
+            std::remove_if(pending_wallet_requests_.begin(), pending_wallet_requests_.end(),
+                           [&](const PendingWalletTransferRequest& p) { return p.req_id == decoded.req_id; }),
+            pending_wallet_requests_.end());
         return {};
     }
     if (decoded.kind != ControlMessage::Kind::CapCall) {
@@ -965,6 +985,205 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
         }
         case cap_id::LOG:
             return {};
+        case cap_id::PERMISSIONS: {
+            if (mid == 1) {
+                JsonValue grants = JsonValue::object();
+                const auto* arr = args.get("scopes");
+                if (arr && arr->is_array()) {
+                    bool bad = false;
+                    for (const auto& item : arr->as_array()) {
+                        if (!item.is_string()) { bad = true; break; }
+                        auto sc = parse_permission_scope(item.as_string());
+                        if (!sc.has_value()) { bad = true; break; }
+                        grants.set(permission_scope_str(*sc),
+                                   JsonValue(permission_status_str(permissions.status(*sc))));
+                    }
+                    if (bad) {
+                        status = cap_status::INVALID_ARGS;
+                        body = err_json("Unknown permission scope");
+                        break;
+                    }
+                } else {
+                    for (PermissionScope sc : {PermissionScope::Camera, PermissionScope::Audio,
+                                               PermissionScope::WalletSendToken}) {
+                        grants.set(permission_scope_str(sc),
+                                   JsonValue(permission_status_str(permissions.status(sc))));
+                    }
+                }
+                JsonValue out = JsonValue::object();
+                out.set("grants", std::move(grants));
+                status = cap_status::OK;
+                body = out.dump(false);
+            } else if (mid == 2) {
+                std::string scope_s = (args.get("scope") && args.get("scope")->is_string())
+                                          ? args.get("scope")->as_string()
+                                          : "";
+                auto sc = parse_permission_scope(scope_s);
+                if (!sc.has_value()) {
+                    status = cap_status::INVALID_ARGS;
+                    body = err_json("Unknown permission scope");
+                    break;
+                }
+                if (!permissions.is_declared(*sc)) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json("Permission scope not declared in manifest");
+                    break;
+                }
+                try {
+                    chat.consume_gesture_token(gesture_tok);
+                } catch (const PolicyError& e) {
+                    status = (e.kind == PolicyError::Kind::GestureRequired)
+                                 ? cap_status::GESTURE_REQUIRED
+                                 : cap_status::PERMISSION_DENIED;
+                    body = err_json(e.what());
+                    break;
+                }
+                if (permissions.status(*sc) == PermissionStatus::Granted) {
+                    JsonValue out = JsonValue::object();
+                    out.set("scope", JsonValue(permission_scope_str(*sc)));
+                    out.set("status", JsonValue("granted"));
+                    out.set("mode", JsonValue(permission_mode_str(permissions.mode(*sc))));
+                    status = cap_status::OK;
+                    body = out.dump(false);
+                    break;
+                }
+                if (in_flight_permission_reqs_.size() >= 8) {
+                    status = cap_status::RATE_LIMITED;
+                    body = err_json("Too many pending permission prompts");
+                    break;
+                }
+                PendingPermissionRequest pr;
+                pr.req_id = req_id;
+                pr.scope = *sc;
+                if (const auto* rs = args.get("reason"); rs && rs->is_string()) {
+                    pr.reason = rs->as_string().substr(0, 256);
+                }
+                pr.gesture_token = gesture_tok;
+                in_flight_permission_reqs_.emplace(req_id, pr);
+                pending_permission_requests_.push_back(std::move(pr));
+                return {};
+            } else if (mid == 3) {
+                std::string scope_s = (args.get("scope") && args.get("scope")->is_string())
+                                          ? args.get("scope")->as_string()
+                                          : "";
+                auto sc = parse_permission_scope(scope_s);
+                if (!sc.has_value()) {
+                    status = cap_status::INVALID_ARGS;
+                    body = err_json("Unknown permission scope");
+                    break;
+                }
+                try {
+                    permissions.revoke(*sc);
+                    JsonValue out = JsonValue::object();
+                    out.set("scope", JsonValue(permission_scope_str(*sc)));
+                    out.set("status", JsonValue("prompt"));
+                    status = cap_status::OK;
+                    body = out.dump(false);
+                } catch (const PolicyError& e) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json(e.what());
+                }
+            } else {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Unknown PERMISSIONS method");
+            }
+            break;
+        }
+        case cap_id::WALLET: {
+            if (mid == 1) {
+                JsonValue out = JsonValue::object();
+                out.set("enabled", JsonValue(wallet.enabled()));
+                out.set("sendToken", JsonValue(wallet.enabled()));
+                out.set("permission",
+                        JsonValue(permission_status_str(
+                            permissions.status(PermissionScope::WalletSendToken))));
+                status = cap_status::OK;
+                body = out.dump(false);
+            } else if (mid == 2) {
+                if (!wallet.enabled()) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json("wallet_send_token disabled in manifest");
+                    break;
+                }
+                WalletTransferParams wp;
+                if (const auto* v = args.get("recipientId"); v && v->is_string()) wp.recipient_id = v->as_string();
+                if (const auto* v = args.get("amount")) {
+                    if (v->is_string()) wp.amount = v->as_string();
+                    else if (v->is_number()) {
+                        int64_t iv = v->as_i64();
+                        if (iv > 0) wp.amount = std::to_string(iv);
+                    }
+                }
+                if (const auto* v = args.get("token"); v && v->is_string()) wp.token = v->as_string();
+                if (const auto* v = args.get("purpose"); v && v->is_string()) {
+                    auto pp = parse_wallet_purpose(v->as_string());
+                    if (!pp.has_value()) {
+                        status = cap_status::INVALID_ARGS;
+                        body = err_json("Invalid wallet transfer purpose");
+                        break;
+                    }
+                    wp.purpose = *pp;
+                }
+                if (const auto* v = args.get("memo"); v && v->is_string()) wp.memo = v->as_string();
+                if (const auto* v = args.get("idempotencyKey"); v && v->is_string()) wp.idempotency_key = v->as_string();
+
+                try {
+                    chat.consume_gesture_token(gesture_tok);
+                } catch (const PolicyError& e) {
+                    status = (e.kind == PolicyError::Kind::GestureRequired)
+                                 ? cap_status::GESTURE_REQUIRED
+                                 : cap_status::PERMISSION_DENIED;
+                    body = err_json(e.what());
+                    break;
+                }
+                try {
+                    wallet.validate_transfer_params(wp);
+                    if (auto cached = wallet.find_cached_receipt(wp)) {
+                        JsonValue r = JsonValue::object();
+                        r.set("transactionId", JsonValue(cached->transaction_id));
+                        r.set("txHash", JsonValue(cached->tx_hash));
+                        r.set("status", JsonValue("confirmed"));
+                        r.set("recipientId", JsonValue(cached->params.recipient_id));
+                        r.set("amount", JsonValue(cached->params.amount));
+                        r.set("token", JsonValue(cached->params.token));
+                        r.set("purpose", JsonValue(wallet_purpose_str(cached->params.purpose)));
+                        if (!cached->params.memo.empty()) r.set("memo", JsonValue(cached->params.memo));
+                        r.set("timestampMs", JsonValue(static_cast<double>(cached->timestamp_ms)));
+                        status = cap_status::OK;
+                        body = r.dump(false);
+                        break;
+                    }
+                } catch (const PolicyError& e) {
+                    status = (std::string(e.what()).find("store billing") != std::string::npos ||
+                              std::string(e.what()).find("disabled") != std::string::npos)
+                                 ? cap_status::PERMISSION_DENIED
+                                 : cap_status::INVALID_ARGS;
+                    body = err_json(e.what());
+                    break;
+                }
+                if (permissions.status(PermissionScope::WalletSendToken) == PermissionStatus::Denied) {
+                    status = cap_status::PERMISSION_DENIED;
+                    body = err_json("wallet.send_token permission denied by user");
+                    break;
+                }
+                if (in_flight_wallet_reqs_.size() >= 4) {
+                    status = cap_status::RATE_LIMITED;
+                    body = err_json("Too many pending wallet transfer confirmations");
+                    break;
+                }
+                PendingWalletTransferRequest wr;
+                wr.req_id = req_id;
+                wr.params = std::move(wp);
+                wr.gesture_token = gesture_tok;
+                in_flight_wallet_reqs_.emplace(req_id, wr);
+                pending_wallet_requests_.push_back(std::move(wr));
+                return {};
+            } else {
+                status = cap_status::INVALID_ARGS;
+                body = err_json("Unknown WALLET method");
+            }
+            break;
+        }
         default:
             status = cap_status::PERMISSION_DENIED;
             body = err_json("Unsupported capability");
@@ -1401,6 +1620,114 @@ void CappHost::resolve_payment_response(
     in_flight_payment_reqs_.erase(it);
     auto msg = encode_control_message(
         ControlMessage::cap_result(req_id, status, response_json));
+    sandbox->receive_host_message(msg);
+    pump_outbound();
+}
+
+void CappHost::set_permission_grants_json(const std::string& grants_json) {
+    JsonValue obj = parse_json(grants_json);
+    if (!obj.is_object()) {
+        throw std::invalid_argument("grants_json must be a JSON object");
+    }
+    for (const auto& kv : obj.as_object()) {
+        auto sc = parse_permission_scope(kv.first);
+        if (!sc.has_value()) continue;
+        if (!kv.second.is_object()) continue;
+        const auto* st = kv.second.get("status");
+        if (!st || !st->is_string()) continue;
+        if (st->as_string() == "prompt") {
+            if (permissions.is_declared(*sc)) permissions.revoke(*sc);
+        } else if (st->as_string() == "granted") {
+            const auto* md = kv.second.get("mode");
+            PermissionGrantMode mode = (md && md->is_string() && md->as_string() == "always")
+                                           ? PermissionGrantMode::Always
+                                           : PermissionGrantMode::Once;
+            permissions.set_grant(*sc, true, mode);
+        } else if (st->as_string() == "denied") {
+            permissions.set_grant(*sc, false, PermissionGrantMode::Denied);
+        }
+    }
+}
+
+JsonValue pending_permission_request_to_json(const PendingPermissionRequest& r) {
+    JsonValue obj = JsonValue::object();
+    obj.set("reqId", JsonValue(r.req_id));
+    obj.set("scope", JsonValue(permission_scope_str(r.scope)));
+    if (!r.reason.empty()) obj.set("reason", JsonValue(r.reason));
+    return obj;
+}
+
+std::vector<PendingPermissionRequest> CappHost::take_pending_permission_requests() {
+    std::vector<PendingPermissionRequest> out;
+    out.swap(pending_permission_requests_);
+    return out;
+}
+
+JsonValue CappHost::take_pending_permission_requests_json() {
+    JsonValue arr = JsonValue::array();
+    for (const auto& r : take_pending_permission_requests()) {
+        arr.push_back(pending_permission_request_to_json(r));
+    }
+    return arr;
+}
+
+void CappHost::resolve_permission_response(
+    uint32_t req_id, uint16_t status, const std::string& response_json) {
+    auto it = in_flight_permission_reqs_.find(req_id);
+    if (it == in_flight_permission_reqs_.end()) return;
+    PermissionScope scope = it->second.scope;
+    in_flight_permission_reqs_.erase(it);
+    if (status == cap_status::OK) {
+        try {
+            JsonValue obj = parse_json(response_json);
+            bool granted = false;
+            if (const auto* g = obj.get("granted"); g && g->is_bool()) granted = g->as_bool();
+            else if (const auto* s = obj.get("status"); s && s->is_string()) granted = (s->as_string() == "granted");
+            PermissionGrantMode mode = PermissionGrantMode::Once;
+            if (const auto* m = obj.get("mode"); m && m->is_string() && m->as_string() == "always") {
+                mode = PermissionGrantMode::Always;
+            }
+            permissions.set_grant(scope, granted, granted ? mode : PermissionGrantMode::Denied);
+        } catch (...) {
+        }
+    }
+    auto msg = encode_control_message(ControlMessage::cap_result(req_id, status, response_json));
+    sandbox->receive_host_message(msg);
+    pump_outbound();
+}
+
+JsonValue pending_wallet_request_to_json(const PendingWalletTransferRequest& r) {
+    JsonValue obj = JsonValue::object();
+    obj.set("reqId", JsonValue(r.req_id));
+    obj.set("recipientId", JsonValue(r.params.recipient_id));
+    obj.set("amount", JsonValue(r.params.amount));
+    obj.set("token", JsonValue(r.params.token));
+    obj.set("purpose", JsonValue(wallet_purpose_str(r.params.purpose)));
+    if (!r.params.memo.empty()) obj.set("memo", JsonValue(r.params.memo));
+    obj.set("idempotencyKey", JsonValue(r.params.idempotency_key));
+    return obj;
+}
+
+std::vector<PendingWalletTransferRequest> CappHost::take_pending_wallet_requests() {
+    std::vector<PendingWalletTransferRequest> out;
+    out.swap(pending_wallet_requests_);
+    return out;
+}
+
+JsonValue CappHost::take_pending_wallet_requests_json() {
+    JsonValue arr = JsonValue::array();
+    for (const auto& r : take_pending_wallet_requests()) {
+        arr.push_back(pending_wallet_request_to_json(r));
+    }
+    return arr;
+}
+
+void CappHost::resolve_wallet_response(
+    uint32_t req_id, uint16_t status, const std::string& response_json) {
+    auto it = in_flight_wallet_reqs_.find(req_id);
+    if (it == in_flight_wallet_reqs_.end()) return;
+    in_flight_wallet_reqs_.erase(it);
+    auto msg = encode_control_message(ControlMessage::cap_result(req_id, status, response_json));
     sandbox->receive_host_message(msg);
     pump_outbound();
 }

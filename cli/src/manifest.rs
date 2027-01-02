@@ -30,6 +30,12 @@ pub struct ManifestCapabilities {
     #[serde(default)]
     pub sfu_voice_room: bool,
     pub payments: bool,
+    #[serde(default)]
+    pub camera: bool,
+    #[serde(default)]
+    pub audio: bool,
+    #[serde(default)]
+    pub wallet_send_token: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -341,6 +347,24 @@ pub fn validate_manifest(input: &Value) -> Result<CappManifest> {
             .as_bool()
             .context("capabilities.sfu_voice_room must be a boolean")?,
     };
+    let camera = match caps.get("camera") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .context("capabilities.camera must be a boolean")?,
+    };
+    let audio = match caps.get("audio") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .context("capabilities.audio must be a boolean")?,
+    };
+    let wallet_send_token = match caps.get("wallet_send_token") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .context("capabilities.wallet_send_token must be a boolean")?,
+    };
 
     let assets = match m.get("assets") {
         None => None,
@@ -450,6 +474,9 @@ pub fn validate_manifest(input: &Value) -> Result<CappManifest> {
             sfu_remote_video,
             sfu_voice_room,
             payments,
+            camera,
+            audio,
+            wallet_send_token,
         },
         assets,
         integrity,

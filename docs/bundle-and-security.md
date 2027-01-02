@@ -70,7 +70,10 @@ Before instantiating any `.wasm` module:
     "sfu_audio_meter": false,
     "sfu_remote_video": false,
     "sfu_voice_room": false,
-    "payments": false
+    "payments": false,
+    "camera": false,
+    "audio": false,
+    "wallet_send_token": false
   },
   "assets": {
     "icon": "assets/icon.png"

@@ -314,8 +314,10 @@ enum {
     MZA_CAP_CHAT     = 4,
     MZA_CAP_MEDIA    = 5,
     MZA_CAP_PAYMENTS = 6,
-    MZA_CAP_LOG      = 7,
-    MZA_CAP_COMPUTE  = 8
+    MZA_CAP_LOG         = 7,
+    MZA_CAP_COMPUTE     = 8,
+    MZA_CAP_PERMISSIONS = 9,
+    MZA_CAP_WALLET      = 10
 };
 
 enum {

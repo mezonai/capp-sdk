@@ -272,6 +272,9 @@ export function validateManifestBrowser(raw: unknown): CappManifest {
       ...(typeof c.sfu_remote_video === "boolean" ? { sfu_remote_video: c.sfu_remote_video } : {}),
       ...(typeof c.sfu_voice_room === "boolean" ? { sfu_voice_room: c.sfu_voice_room } : {}),
       payments: c.payments,
+      ...(typeof c.camera === "boolean" ? { camera: c.camera } : {}),
+      ...(typeof c.audio === "boolean" ? { audio: c.audio } : {}),
+      ...(typeof c.wallet_send_token === "boolean" ? { wallet_send_token: c.wallet_send_token } : {}),
     },
     ...(m.assets ? { assets: m.assets as CappManifest["assets"] } : {}),
     ...(m.integrity ? { integrity: m.integrity as CappManifest["integrity"] } : {}),
@@ -591,6 +594,8 @@ export interface BrowserCapabilityDelegates {
   resolveRemoteVideoStream?: (trackId: string, quality: VideoQualityName) => unknown | null;
   onAttachRemoteVideo?: (videoEl: HTMLVideoElement, binding: RemoteVideoAttachBinding) => void;
   wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
+  onRequestPermission?: (req: { scope: "camera" | "audio" | "wallet.send_token"; reason?: string }) => Promise<{ granted: boolean; mode?: "once" | "always" }> | { granted: boolean; mode?: "once" | "always" };
+  onConfirmWalletTransfer?: (req: { recipientId: string; amount: string; token: string; purpose: string; memo?: string; idempotencyKey: string }) => Promise<{ approved: boolean; transactionId?: string; txHash?: string }> | { approved: boolean; transactionId?: string; txHash?: string };
   onLog?: (entry: Record<string, unknown>) => void;
 }
 
@@ -606,6 +611,8 @@ export class BrowserCappHost {
   private remoteVideoSnapshot: RemoteVideoTracksSnapshot = { callActive: false, tracks: [] };
   private voiceSessionSnapshot: VoiceSessionSnapshot = { ...EMPTY_VOICE_SESSION_SNAPSHOT, participants: [] };
   private readonly wasmRunner?: { invoke(fnName: string, input: Uint8Array): Promise<Uint8Array> | Uint8Array };
+  private readonly permissionGrants = new Map<string, { status: "granted" | "denied"; mode: "once" | "always" | "denied" }>();
+  private readonly walletReceipts = new Map<string, { fingerprint: string; receipt: Record<string, unknown> }>();
 
   private pruneExpiredGestures(now = Date.now()): void {
     for (const [tok, ts] of this.gestures.entries()) {
@@ -1064,6 +1071,209 @@ export class BrowserCappHost {
         case CapId.LOG:
           this.delegates.onLog?.(payload);
           return;
+        case CapId.PERMISSIONS: {
+          const validScopes = new Set(["camera", "audio", "wallet.send_token"]);
+          const isDeclared = (s: string) => {
+            const caps = this.manifest.capabilities;
+            if (s === "camera") return Boolean(caps.camera || caps.sfu_voice_room);
+            if (s === "audio") return Boolean(caps.audio || caps.sfu_audio_meter || caps.sfu_voice_room);
+            if (s === "wallet.send_token") return Boolean(caps.wallet_send_token);
+            return false;
+          };
+          const statusOf = (s: string) =>
+            !isDeclared(s) ? "undeclared" : (this.permissionGrants.get(s)?.status ?? "prompt");
+          if (msg.methodId === 1) {
+            const scopes = Array.isArray(payload.scopes)
+              ? payload.scopes.map(String)
+              : ["camera", "audio", "wallet.send_token"];
+            const grants: Record<string, string> = {};
+            for (const s of scopes) {
+              if (!validScopes.has(s)) {
+                throw Object.assign(new Error(`Unknown permission scope: ${s}`), { statusCode: CapStatus.INVALID_ARGS });
+              }
+              grants[s] = statusOf(s);
+            }
+            result = { grants };
+            break;
+          }
+          if (msg.methodId === 2) {
+            const scope = String(payload.scope ?? "") as "camera" | "audio" | "wallet.send_token";
+            if (!validScopes.has(scope)) {
+              throw Object.assign(new Error(`Unknown permission scope: ${scope}`), { statusCode: CapStatus.INVALID_ARGS });
+            }
+            if (!isDeclared(scope)) {
+              throw Object.assign(new Error(`Permission scope '${scope}' not declared in manifest`), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            if (!this.consumeGestureToken(msg.userGestureToken)) {
+              throw Object.assign(new Error("Valid user_gesture_token required to request permission"), {
+                statusCode: CapStatus.GESTURE_REQUIRED,
+              });
+            }
+            const existing = this.permissionGrants.get(scope);
+            if (existing?.status === "granted") {
+              result = { scope, status: "granted", mode: existing.mode };
+              break;
+            }
+            if (!this.delegates.onRequestPermission) {
+              throw Object.assign(new Error("Host permission prompt UI is required"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            const decision = await this.delegates.onRequestPermission({
+              scope,
+              reason: typeof payload.reason === "string" ? payload.reason.slice(0, 256) : undefined,
+            });
+            if (decision.granted) {
+              const mode = decision.mode === "always" ? "always" : "once";
+              this.permissionGrants.set(scope, { status: "granted", mode });
+              result = { scope, status: "granted", mode };
+            } else {
+              this.permissionGrants.set(scope, { status: "denied", mode: "denied" });
+              result = { scope, status: "denied", mode: "denied" };
+            }
+            break;
+          }
+          if (msg.methodId === 3) {
+            const scope = String(payload.scope ?? "");
+            if (!validScopes.has(scope)) {
+              throw Object.assign(new Error(`Unknown permission scope: ${scope}`), { statusCode: CapStatus.INVALID_ARGS });
+            }
+            if (!isDeclared(scope)) {
+              throw Object.assign(new Error(`Permission scope '${scope}' not declared in manifest`), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            this.permissionGrants.delete(scope);
+            result = { scope, status: "prompt" };
+            break;
+          }
+          throw Object.assign(new Error(`Unsupported PERMISSIONS method ${msg.methodId}`), {
+            statusCode: CapStatus.INVALID_ARGS,
+          });
+        }
+        case CapId.WALLET: {
+          const permStatus = !this.manifest.capabilities.wallet_send_token
+            ? "undeclared"
+            : (this.permissionGrants.get("wallet.send_token")?.status ?? "prompt");
+          if (msg.methodId === 1) {
+            const enabled = Boolean(this.manifest.capabilities.wallet_send_token);
+            result = { enabled, sendToken: enabled, permission: permStatus };
+            break;
+          }
+          if (msg.methodId !== 2) {
+            throw Object.assign(new Error(`Unsupported WALLET method ${msg.methodId}`), {
+              statusCode: CapStatus.INVALID_ARGS,
+            });
+          }
+          if (!this.manifest.capabilities.wallet_send_token) {
+            throw Object.assign(new Error("wallet_send_token disabled in manifest"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (!this.consumeGestureToken(msg.userGestureToken)) {
+            throw Object.assign(new Error("Valid user_gesture_token required for wallet transfer"), {
+              statusCode: CapStatus.GESTURE_REQUIRED,
+            });
+          }
+          const recipientId = String(payload.recipientId ?? "").trim();
+          const amount =
+            typeof payload.amount === "number" && Number.isSafeInteger(payload.amount) && payload.amount > 0
+              ? String(payload.amount)
+              : typeof payload.amount === "string"
+                ? payload.amount.trim()
+                : "";
+          const token = String(payload.token ?? "MEZON").trim().toUpperCase();
+          const purpose = String(payload.purpose ?? "p2p").trim();
+          const memo = typeof payload.memo === "string" && payload.memo.length > 0 ? payload.memo : undefined;
+          const idempotencyKey = String(payload.idempotencyKey ?? "").trim();
+          if (
+            !recipientId ||
+            recipientId.length > 128 ||
+            !/^[1-9][0-9]{0,17}$/.test(amount) ||
+            !/^[A-Z0-9_-]{2,16}$/.test(token) ||
+            !["p2p", "tip", "physical_good", "digital_good"].includes(purpose) ||
+            (memo !== undefined && memo.length > 256) ||
+            !idempotencyKey ||
+            idempotencyKey.length > 128
+          ) {
+            throw Object.assign(new Error("Invalid wallet transfer parameters"), {
+              statusCode: CapStatus.INVALID_ARGS,
+            });
+          }
+          const fingerprint = `${recipientId}|${amount}|${token}|${purpose}|${memo ?? ""}`;
+          const cached = this.walletReceipts.get(idempotencyKey);
+          if (cached) {
+            if (cached.fingerprint !== fingerprint) {
+              throw Object.assign(new Error("Idempotency key reused with mismatched wallet transfer parameters"), {
+                statusCode: CapStatus.INVALID_ARGS,
+              });
+            }
+            result = cached.receipt;
+            break;
+          }
+          if (permStatus === "denied") {
+            throw Object.assign(new Error("wallet.send_token permission denied by user"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          if (permStatus === "prompt") {
+            if (!this.delegates.onRequestPermission) {
+              throw Object.assign(new Error("wallet.send_token permission not granted"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            const decision = await this.delegates.onRequestPermission({
+              scope: "wallet.send_token",
+              reason: `Send ${amount} ${token} to ${recipientId}`,
+            });
+            if (!decision.granted) {
+              this.permissionGrants.set("wallet.send_token", { status: "denied", mode: "denied" });
+              throw Object.assign(new Error("wallet.send_token permission denied by user"), {
+                statusCode: CapStatus.PERMISSION_DENIED,
+              });
+            }
+            this.permissionGrants.set("wallet.send_token", {
+              status: "granted",
+              mode: decision.mode === "always" ? "always" : "once",
+            });
+          }
+          if (!this.delegates.onConfirmWalletTransfer) {
+            throw Object.assign(new Error("Host wallet confirmation UI is required"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const confirm = await this.delegates.onConfirmWalletTransfer({
+            recipientId,
+            amount,
+            token,
+            purpose,
+            ...(memo !== undefined ? { memo } : {}),
+            idempotencyKey,
+          });
+          if (!confirm.approved) {
+            throw Object.assign(new Error("User cancelled wallet transfer confirmation"), {
+              statusCode: CapStatus.PERMISSION_DENIED,
+            });
+          }
+          const txId = confirm.transactionId ?? `tx_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+          const txHash = confirm.txHash ?? `0x${Array.from(txId).map((ch) => ch.charCodeAt(0).toString(16).padStart(2, "0")).join("")}`;
+          const receipt = {
+            transactionId: txId,
+            txHash,
+            status: "confirmed",
+            recipientId,
+            amount,
+            token,
+            purpose,
+            ...(memo !== undefined ? { memo } : {}),
+            timestampMs: Date.now(),
+          };
+          this.walletReceipts.set(idempotencyKey, { fingerprint, receipt });
+          result = receipt;
+          break;
+        }
         default:
           throw Object.assign(new Error(`Unsupported capability ${msg.capId}`), {
             statusCode: CapStatus.PERMISSION_DENIED,

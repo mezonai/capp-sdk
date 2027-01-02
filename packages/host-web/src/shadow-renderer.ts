@@ -40,6 +40,7 @@ export interface ShadowRendererOptions {
   mintGestureToken?: () => bigint;
   bundleReader?: MzaReader;
   imageProxyAllowlist?: string[];
+  resolveMediaToken?: (token: string) => string | null;
   theme?: "light" | "dark" | "high-contrast";
   dir?: "ltr" | "rtl";
   limits?: WireLimits;
@@ -656,6 +657,18 @@ export class ShadowDomRenderer {
   }
 
   private applyImageSrc(nodeId: number, img: HTMLImageElement, src: string): void {
+    if (src.startsWith("media://")) {
+      const token = src.slice("media://".length);
+      const resolved = token ? this.opts.resolveMediaToken?.(token) ?? null : null;
+      if (resolved) {
+        img.src = resolved;
+        delete img.dataset.blockedSrc;
+        return;
+      }
+      img.removeAttribute("src");
+      img.dataset.blockedSrc = src;
+      return;
+    }
     if (src.startsWith("asset://")) {
       const assetPath = src.slice("asset://".length);
       try {
