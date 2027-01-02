@@ -1,49 +1,40 @@
-# Mezon Chess Match (Rust Wasm Capp + Auto-Login + Private Voice Room)
+# Mezon Clan Chess (`ai.mezon.chess-match`)
 
-Full playable Turn-Based Chess Channel App authored in Rust ([`src/lib.rs`](./src/lib.rs)) with [`mezon-capp-sdk`](../../sdks/rust/mezon-capp-sdk), compiled to Core WebAssembly (`dist/app.wasm`), and packaged into a signed `.mza` bundle.
+Full **Mezon Clan Chess** Channel App ported from [`nccasia/clan-chess`](https://github.com/nccasia/clan-chess) into a retained-mode **Rust Core WebAssembly** Capp (`dist/app.wasm`, zero external crates, [`mezon-capp-sdk`](../../sdks/rust/mezon-capp-sdk)).
 
 ## Features
-- **Standalone Rust Chess Client ([`src/lib.rs`](./src/lib.rs))**:
-  - Legal move generation & validation in Rust (castling, en passant, promotion defaulting to `Q`, check/checkmate/stalemate/draw banners, selected-square highlight `[♙]`, legal-move dots `•`, illegal move rejection)
-  - Authoritative game backend in [`server/chess-server.ts`](./server/chess-server.ts) reusing [`src/chess-engine.ts`](./src/chess-engine.ts) and `@mezon/capp-sdk/auth` (`verifyMezonWebAppData`)
-  - Automatic seat assignment: 1st user -> White, 2nd user -> Black, 3rd+ users -> read-only **Spectator**
-  - Repeating 1500 ms poll timer (`schedule_timer(1, 1500, true)`)
-- **Auto-Login via Host Session (`CapId.AUTH` method `2`)**:
-  - Exchanges Mezon's host session assertion against `POST <CHESS_API_ORIGIN>/v1/auth/mezon` and automatically refreshes expired tokens on HTTP `401`.
-- **Private Channel-less SFU Voice/Video Room (`capabilities.sfu_voice_room`)**:
-  - Join/leave a private match voice room, toggle mic, camera, and screen share, and view active opponent camera/screen streams inside host-direct `<videoTile>` elements.
 
-## Interactive Local Playable Playground
+### On-Device Wasm Gameplay (Offline in `capp emu`)
+- **Full FIDE Rules (`src/rules.rs`)**: Castling (including King-onto-own-Rook gesture), en passant, **4-piece Pawn Promotion modal (`Q / R / B / N`)**, checkmate, stalemate, threefold repetition, 50-move rule, FIDE Article 6.9 insufficient mating material, FEN/PGN, board flip, anti-slip move confirmation (`Confirm Move`), and premove queue (`Premove`).
+- **4 AI Bot Personas (`src/ai.rs`)**: *Fluffy Chick (250)*, *Little Fox (600)*, *Prof. Owl (1500)*, and *Cosmic Dragon (2100)* using opening book + PST evaluation + time-bounded iterative-deepening Negamax/Alpha-Beta/Quiescence (`<= 12 ms` per Wasm callback), plus **Local 2P Pass-and-Play**, **Live Hint**, and **Undo/Takeback**.
+- **59 ECO Openings (`src/openings.rs`), Post-Game Review & `Surface2d` Evaluation Bar**: Real-time ECO detection, live `MZ2D` White/Black evaluation bar, and chunked move-by-move accuracy analysis (`BOOK`/`BEST`/`GOOD`/`INACCURACY`/`MISTAKE`/`BLUNDER`).
+- **40 Curated Tactical Puzzles (`src/puzzles.rs`)**: Tiered (`Starter`, `Tactics`, `Master`) + **Daily Puzzle**, multi-move forced opponent replies, lessons, star tracking persisted in encrypted device-local `CapId::Kv`, and Chat badge card sharing.
+- **15-Question Adaptive Glicko-2 ELO Placement Test (`src/elo_test.rs`)**: 108 CC0 Lichess tactical & real-game decision positions (`548..2663` rating) with continuous centipawn-loss grading on Q4/Q8/Q12/Q15, `±RD` margin, Chess.com/Lichess/FIDE equivalents, and recommended AI tier.
+- **Hall of Fame, Bilingual `EN / VI` & Quick Support Modal (`src/i18n.rs`)**: Kid Rank progression (`🌱..🐉`), 8 collectible Achievement Badges, instant `EN/VI` toggle, and in-app coach help modal.
 
-From the `capp-sdk` workspace root:
+### Companion Clan Chess HTTP Backend & Multi-Player Playground (`server/`)
+- **Multi-Tenant Clan Lobby (`server/chess-server.ts`)**: `CapId::Auth` (`verifyMezonWebAppData` + 64-bit Snowflake-safe IDs + `401` auto-refresh), **Same Voice Room** peer spotlight, IME-safe member search, **1v1 & Open Challenges** across 8 Fischer time controls (`1+1`, `3+0`, `3+2`, `5+0`, `5+3`, `10+0`, `15+10`, `unlimited`) with atomic single-winner accept locks.
+- **Server-Authoritative Fischer Clocks & ELO**: White clock paused before Move 1, Black starts on Move 1, Fischer increments, `180s` first-move auto-abort (`0` ELO change), FIDE 6.9 timeout draw adjudication, draw offer/accept/decline, spectator floating emoji/cheer reactions, Clan PvP ELO (`DEFAULT_ELO = 800`, `K=32`/`24`), and Test ELO Leaderboards.
+- **Private Channel-less SFU Voice/Video (`capabilities.sfu_voice_room`)**: Join/leave match voice room, toggle mic/cam/screen share, and render opponent streams inside host-direct `<videoTile>` elements.
+
+## Commands (from repo root)
 
 ```bash
+# Offline standalone emulator (AI Bots, 40 Puzzles, ELO Test, Post-Game Analysis, KV persistence)
+./cli/target/release/capp build examples/chess-match
+./cli/target/release/capp doctor examples/chess-match
+./cli/target/release/capp emu examples/chess-match --port 4310
+
+# Interactive multi-player playground (Alice vs Bob + Charlie spectator + Clan Lobby + Voice/Video)
 npm run build:ts
 npm run dev:play --workspace=@mezon/example-chess-match
-```
 
-Then open **http://127.0.0.1:4320/** in your browser to play **Alice (White)** vs **Bob (Black)** side-by-side inside sandboxed Wasm `<iframe>` + Shadow DOM hosts (`'wasm-unsafe-eval'`), mount a **Charlie (Spectator)** panel, test private voice/camera/screen sharing, simulate `401` auto-refresh, and post move cards to chat.
+# Native Desktop GPUI preview
+npm run dev:desktop --workspace=@mezon/example-chess-match
 
-Pass `--port <port>` or `PORT=<port>` to use a custom port.
-
-## Build & Sign Distributable `.mza` Bundle
-
-```bash
+# Build & sign distributable .mza bundle
 npm run build:mza --workspace=@mezon/example-chess-match
-```
 
-Outputs `dist/ai.mezon.chess-match.mza` and `dist/ai.mezon.chess-match.signed.mza`.
-
-## Automated Verification Tests
-
-From the `capp-sdk` workspace root:
-
-```bash
+# Full verification suite (TS + Native WAMR + CLI + Cross-Platform Conformance + Headless Chrome E2E)
 npm run build && npm test
 ```
-
-Runs:
-- Rules engine unit tests ([`test/chess-engine.test.ts`](./test/chess-engine.test.ts))
-- Web `WasmCappSandbox` + Shadow DOM integration tests ([`test/chess-match.test.ts`](./test/chess-match.test.ts))
-- Headless Chrome `.mza` E2E tests including Scholar's Mate, Spectator, Rematch, 401 refresh, and Private Voice Room ([`test/web-local.test.ts`](./test/web-local.test.ts))
-- Native C/C++17 WAMR & Cross-Platform Chess Conformance tests (`--verify-chess-turns`)

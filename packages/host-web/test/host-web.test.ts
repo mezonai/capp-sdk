@@ -30,14 +30,12 @@ import {
   ShadowDomRenderer,
   WasmCappSandbox,
   WasmSandboxError,
-  WebViewStageError,
-  WebViewStageManager,
   buildSandboxCsp,
   buildSandboxIframeHtml,
   isBlockedIpAddress,
   verifyJwtEd25519,
 } from "../src/index.js";
-import { BrowserCappHost } from "../src/browser.js";
+import { BrowserCappHost, validateManifestBrowser } from "../src/browser.js";
 
 function makeManifest(): CappManifest {
   return {
@@ -385,7 +383,7 @@ function buildTinyTestWasmModule(): Uint8Array {
   return new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, ...types, ...funcs, ...memory, ...globals, ...exports, ...code]);
 }
 
-test("ShadowDomRenderer surface2d canvas, CoreWasmComputeRunner, media/payments policies, and WebViewStageManager", async () => {
+test("ShadowDomRenderer surface2d canvas, CoreWasmComputeRunner, media/payments policies, and WebView manifest rejection", async () => {
   // 1. surface2d DOM & frame tick gating
   const win = new Window();
   const doc = win.document as unknown as Document;
@@ -534,28 +532,35 @@ test("ShadowDomRenderer surface2d canvas, CoreWasmComputeRunner, media/payments 
     assert.equal(JSON.parse(okPay.payload).provider, "apple_iap");
   }
 
-  // 3. WebViewStageManager & CSP
-  assert.match(buildSandboxCsp({ enableWasm: true }), /wasm-unsafe-eval/);
-  const gameManifest: CappManifest = {
-    ...makeManifest(),
-    id: "ai.mezon.game3d",
-    ui_mode: "webview",
-    entry: "index.html",
-    webview: { presentation: "stage", webgl: true, webgpu: false },
-  };
-  const stageMgr = new WebViewStageManager();
+  // 3. CSP & WebView manifest rejection
+  const csp = buildSandboxCsp({ enableWasm: true });
+  assert.match(csp, /'wasm-unsafe-eval'/);
+  assert.match(csp, /img-src 'none'; style-src 'none';/);
   assert.throws(
-    () => stageMgr.open({ instanceId: "g1", manifest: gameManifest, placement: "inline" }),
-    WebViewStageError
+    () =>
+      validateManifestBrowser({
+        ...makeManifest(),
+        ui_mode: "webview",
+        entry: "index.html",
+      }),
+    /ui_mode/
   );
-  const s1 = stageMgr.open({ instanceId: "g1", manifest: gameManifest });
-  assert.equal(s1.placement, "stage");
   assert.throws(
-    () => stageMgr.open({ instanceId: "g2", manifest: gameManifest }),
-    WebViewStageError
+    () =>
+      validateManifestBrowser({
+        ...makeManifest(),
+        entry: "index.html",
+      }),
+    /\.wasm/
   );
-  s1.close();
-  assert.equal(stageMgr.current, null);
+  assert.throws(
+    () =>
+      validateManifestBrowser({
+        ...makeManifest(),
+        webview: { presentation: "stage" },
+      }),
+    /WebView mode is not supported/
+  );
 });
 
 test("ShadowDomRenderer, CapabilityBroker, and BrowserCappHost enforce sfu_remote_video host-direct videoTile", async () => {

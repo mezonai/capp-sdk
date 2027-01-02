@@ -178,46 +178,34 @@ test("rejects tampered bytes, path traversal, zip bombs, downgrades, and revocat
   );
 });
 
-test("validateManifest enforces WebView stage/modal presentation", () => {
-  const stageManifest = validateManifest(
-    sampleManifest({
-      ui_mode: "webview",
-      entry: "dist/index.html",
-      webview: {
-        presentation: "stage",
-        webgl: true,
-        webgpu: false,
-        preferred_aspect_ratio: "16:9",
-      },
-    })
+test("validateManifest rejects webview ui_mode, webview metadata, and non-.wasm entries", () => {
+  assert.throws(
+    () =>
+      validateManifest(
+        sampleManifest({
+          ui_mode: "webview" as never,
+          entry: "dist/index.html",
+        })
+      ),
+    ManifestValidationError
   );
-  assert.equal(stageManifest.ui_mode, "webview");
-  assert.equal(stageManifest.webview?.presentation, "stage");
-  assert.equal(stageManifest.webview?.webgl, true);
-  assert.equal(stageManifest.webview?.webgpu, false);
-
-  const modalManifest = validateManifest(
-    sampleManifest({
-      ui_mode: "webview",
-      entry: "dist/index.html",
-      webview: {
-        presentation: "modal",
-      },
-    })
-  );
-  assert.equal(modalManifest.webview?.presentation, "modal");
 
   assert.throws(
     () =>
       validateManifest(
         sampleManifest({
-          ui_mode: "webview",
           entry: "dist/index.html",
-          webview: {
-            presentation: "inline" as never,
-          },
         })
       ),
+    ManifestValidationError
+  );
+
+  assert.throws(
+    () =>
+      validateManifest({
+        ...sampleManifest(),
+        webview: { presentation: "stage" },
+      } as unknown),
     ManifestValidationError
   );
 });

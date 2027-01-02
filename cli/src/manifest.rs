@@ -7,7 +7,6 @@ use url::Url;
 #[serde(rename_all = "lowercase")]
 pub enum UiMode {
     Retained,
-    Webview,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,24 +51,6 @@ pub struct ManifestIntegrity {
     pub wasm_compute: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum WebViewPresentation {
-    Stage,
-    Modal,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ManifestWebView {
-    pub presentation: WebViewPresentation,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webgl: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webgpu: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub preferred_aspect_ratio: Option<String>,
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CappManifest {
     pub id: String,
@@ -85,8 +66,6 @@ pub struct CappManifest {
     pub assets: Option<ManifestAssets>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub integrity: Option<ManifestIntegrity>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub webview: Option<ManifestWebView>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -282,8 +261,7 @@ pub fn validate_manifest(input: &Value) -> Result<CappManifest> {
 
     let ui_mode = match m.get("ui_mode").and_then(Value::as_str) {
         Some("retained") => UiMode::Retained,
-        Some("webview") => UiMode::Webview,
-        other => bail!("Invalid ui_mode: {other:?}"),
+        other => bail!("Invalid ui_mode: {other:?} (only 'retained' Core Wasm mode is supported)"),
     };
 
     let raw_entry = m
@@ -291,8 +269,11 @@ pub fn validate_manifest(input: &Value) -> Result<CappManifest> {
         .and_then(Value::as_str)
         .context("Manifest entry must be a string path")?;
     let entry = canonicalize_bundle_path(raw_entry)?;
-    if ui_mode == UiMode::Retained && !entry.ends_with(".wasm") {
-        bail!("Retained ui_mode requires a .wasm entry: {entry}");
+    if !entry.ends_with(".wasm") {
+        bail!("Manifest entry must end with .wasm: {entry}");
+    }
+    if m.get("webview").is_some_and(|v| !v.is_null()) {
+        bail!("webview mode is not supported");
     }
 
     let requested_tier = match m.get("requested_tier").and_then(Value::as_str) {
@@ -419,42 +400,6 @@ pub fn validate_manifest(input: &Value) -> Result<CappManifest> {
         }
     };
 
-    let webview = match m.get("webview") {
-        None => None,
-        Some(val) => {
-            let w = val.as_object().context("webview must be an object")?;
-            let presentation = match w.get("presentation").and_then(Value::as_str) {
-                Some("stage") => WebViewPresentation::Stage,
-                Some("modal") => WebViewPresentation::Modal,
-                other => bail!(
-                    "webview.presentation must be 'stage' or 'modal' (inline placement is forbidden): {other:?}"
-                ),
-            };
-            let webgl = match w.get("webgl") {
-                None => None,
-                Some(v) => Some(v.as_bool().context("webview.webgl must be boolean")?),
-            };
-            let webgpu = match w.get("webgpu") {
-                None => None,
-                Some(v) => Some(v.as_bool().context("webview.webgpu must be boolean")?),
-            };
-            let preferred_aspect_ratio = match w.get("preferred_aspect_ratio") {
-                None => None,
-                Some(v) => Some(
-                    v.as_str()
-                        .context("webview.preferred_aspect_ratio must be string")?
-                        .to_owned(),
-                ),
-            };
-            Some(ManifestWebView {
-                presentation,
-                webgl,
-                webgpu,
-                preferred_aspect_ratio,
-            })
-        }
-    };
-
     Ok(CappManifest {
         id: id.to_owned(),
         version: version.to_owned(),
@@ -480,6 +425,5 @@ pub fn validate_manifest(input: &Value) -> Result<CappManifest> {
         },
         assets,
         integrity,
-        webview,
     })
 }

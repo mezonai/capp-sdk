@@ -221,46 +221,33 @@ export async function buildProject(projectDir: string, outFile?: string): Promis
   const outEntryPath = path.join(absProjectDir, manifest.entry);
   fs.mkdirSync(path.dirname(outEntryPath), { recursive: true });
 
-  const isHtmlWebViewEntry = manifest.ui_mode === "webview" && manifest.entry.endsWith(".html");
   const files: BundleInputFile[] = [];
 
-  if (isHtmlWebViewEntry) {
-    const htmlSrc = path.join(absProjectDir, manifest.entry);
-    if (!fs.existsSync(htmlSrc)) {
-      throw new Error(`Missing webview entry HTML file: ${manifest.entry}`);
-    }
-    files.push({
-      path: manifest.entry,
-      data: new Uint8Array(fs.readFileSync(htmlSrc)),
-      compress: true,
-    });
-  } else {
-    const cargoTomlPath = path.join(absProjectDir, "Cargo.toml");
-    const cSrcCandidates = [
-      path.join(absProjectDir, "src/app.c"),
-      path.join(absProjectDir, "src/app.cpp"),
-      path.join(absProjectDir, "src/app.cc"),
-    ];
-    const cSrc = cSrcCandidates.find((p) => fs.existsSync(p));
+  const cargoTomlPath = path.join(absProjectDir, "Cargo.toml");
+  const cSrcCandidates = [
+    path.join(absProjectDir, "src/app.c"),
+    path.join(absProjectDir, "src/app.cpp"),
+    path.join(absProjectDir, "src/app.cc"),
+  ];
+  const cSrc = cSrcCandidates.find((p) => fs.existsSync(p));
 
-    if (fs.existsSync(cargoTomlPath)) {
-      buildRustWasm(absProjectDir, outEntryPath, repoRoot);
-    } else if (cSrc) {
-      buildCWasm(absProjectDir, cSrc, outEntryPath, repoRoot);
-    } else if (!fs.existsSync(outEntryPath)) {
-      throw new Error(
-        `No Cargo.toml, src/app.{c,cpp}, or prebuilt ${manifest.entry} found in ${absProjectDir}`
-      );
-    }
-
-    const wasmBytes = new Uint8Array(fs.readFileSync(outEntryPath));
-    assertWasmMagic(wasmBytes, manifest.entry);
-    files.push({
-      path: manifest.entry,
-      data: wasmBytes,
-      compress: true,
-    });
+  if (fs.existsSync(cargoTomlPath)) {
+    buildRustWasm(absProjectDir, outEntryPath, repoRoot);
+  } else if (cSrc) {
+    buildCWasm(absProjectDir, cSrc, outEntryPath, repoRoot);
+  } else if (!fs.existsSync(outEntryPath)) {
+    throw new Error(
+      `No Cargo.toml, src/app.{c,cpp}, or prebuilt ${manifest.entry} found in ${absProjectDir}`
+    );
   }
+
+  const wasmBytes = new Uint8Array(fs.readFileSync(outEntryPath));
+  assertWasmMagic(wasmBytes, manifest.entry);
+  files.push({
+    path: manifest.entry,
+    data: wasmBytes,
+    compress: true,
+  });
 
   if (manifest.integrity?.wasm_compute) {
     const wasmPath = path.join(absProjectDir, manifest.integrity.wasm_compute);

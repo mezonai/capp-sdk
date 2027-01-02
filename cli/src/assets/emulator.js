@@ -1131,9 +1131,17 @@
   const elCommitLog = $("commit-log");
   const elKvUsageLabel = $("kv-usage-label");
   const elKvQuotaFill = $("kv-quota-fill");
+  const elKvEditKey = $("kv-edit-key");
+  const elKvEditVal = $("kv-edit-val");
+  const elBtnKvSet = $("btn-kv-set");
   const elKvView = $("kv-view");
   const elManifestView = $("manifest-view");
   const elSandbox = $("sandbox");
+  const elAuthModeBadge = $("auth-mode-badge");
+  const elAuthUserId = $("auth-user-id");
+  const elAuthWebAppData = $("auth-web-app-data");
+  const elBtnApplyAuth = $("btn-apply-auth");
+  const elBtnClearAuth = $("btn-clear-auth");
   const elCamModal = $("camera-modal");
   const elCamVideo = $("cam-video");
   const elCamStatus = $("cam-status");
@@ -1191,6 +1199,8 @@
     inFlightWalletTransfers: new Map(),
     walletTxs: [],
     walletBalance: 1000000n,
+    customWebAppData: "",
+    authMode: "mock",
     permissionGrants: new Map(), // scope -> { status: "granted"|"denied", mode: "once"|"always"|"denied" }
     activePermPrompt: null,
     permPromptQueue: [],
@@ -1738,7 +1748,6 @@
 
   function initShadowMount() {
     elMount.textContent = "";
-    elMount.classList.remove("webview-host");
     state.elements.clear();
     state.inputRevisions.clear();
     state.inputComposing.clear();
@@ -2389,6 +2398,41 @@
     return `${hdr}.${body}.emulator_unsigned_dev_sig`;
   }
 
+  function setAuthBadge(mode, label) {
+    state.authMode = mode;
+    if (elAuthModeBadge) elAuthModeBadge.textContent = label;
+  }
+
+  function parseWebAppDataClient(raw) {
+    const params = new URLSearchParams(raw);
+    const displayName = elUserName.value.trim() || "Alice";
+    const fallbackId = (elAuthUserId && elAuthUserId.value.trim()) || `user_${displayName.toLowerCase().replace(/[^a-z0-9]/g, "_") || "alice"}`;
+    const queryId = params.get("query_id") || "";
+    const authDate = Number.parseInt(params.get("auth_date") || "0", 10) || 0;
+    let id = fallbackId;
+    let username = fallbackId;
+    let disp = displayName;
+    let avatarUrl = "";
+    const userRaw = params.get("user");
+    if (userRaw) {
+      try {
+        const u = JSON.parse(userRaw);
+        if (u && typeof u === "object") {
+          if (u.id !== undefined && u.id !== null && String(u.id)) id = String(u.id);
+          if (typeof u.username === "string" && u.username) username = u.username;
+          if (typeof u.display_name === "string" && u.display_name) disp = u.display_name;
+          else if (typeof u.displayName === "string" && u.displayName) disp = u.displayName;
+          if (typeof u.avatar_url === "string" && u.avatar_url) avatarUrl = u.avatar_url;
+          else if (typeof u.avatarUrl === "string" && u.avatarUrl) avatarUrl = u.avatarUrl;
+        }
+      } catch {}
+    }
+    const expiresAtMs = authDate > 0 ? authDate * 1000 + 240000 : Date.now() + 240000;
+    const user = { id, username, displayName: disp };
+    if (avatarUrl) user.avatarUrl = avatarUrl;
+    return { webAppData: raw, queryId, authDate, expiresAtMs, user };
+  }
+
   function makeMockHostSession() {
     const user = elUserName.value.trim() || "Alice";
     const id = `user_${user.toLowerCase().replace(/[^a-z0-9]/g, "_") || "alice"}`;
@@ -2402,6 +2446,63 @@
       expiresAtMs: (authDate + 240) * 1000,
       user: { id, username: id, displayName: user },
     };
+  }
+
+  async function resolveHostSession() {
+    const override = state.customWebAppData.trim();
+    if (override) {
+      setAuthBadge("custom_web_app_data", "custom web_app_data");
+      return parseWebAppDataClient(override);
+    }
+    const displayName = elUserName.value.trim() || "Alice";
+    const customUid = elAuthUserId ? elAuthUserId.value.trim() : "";
+    const qs = new URLSearchParams({ displayName });
+    if (customUid) {
+      qs.set("userId", customUid);
+      qs.set("username", customUid);
+    }
+    try {
+      const resp = await fetch(`/api/host-session?${qs.toString()}`, { cache: "no-store" });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.signed && typeof data.webAppData === "string" && data.webAppData) {
+          setAuthBadge(
+            data.mode || "signed",
+            data.mode === "static_web_app_data" ? "static (CLI)" : "signed (CLI)"
+          );
+          return {
+            webAppData: data.webAppData,
+            queryId: data.queryId || "",
+            authDate: data.authDate || 0,
+            expiresAtMs: data.expiresAtMs || Date.now() + 240000,
+            user: data.user || { id: customUid || "user_alice", username: customUid || "user_alice", displayName },
+          };
+        }
+      }
+    } catch {}
+    setAuthBadge("mock", "unsigned mock");
+    return makeMockHostSession();
+  }
+
+  async function probeHostSessionMode() {
+    if (state.customWebAppData.trim()) {
+      setAuthBadge("custom_web_app_data", "custom web_app_data");
+      return;
+    }
+    try {
+      const resp = await fetch("/api/host-session", { cache: "no-store" });
+      if (resp.ok) {
+        const data = await resp.json();
+        if (data && data.signed) {
+          setAuthBadge(
+            data.mode || "signed",
+            data.mode === "static_web_app_data" ? "static (CLI)" : "signed (CLI)"
+          );
+          return;
+        }
+      }
+    } catch {}
+    setAuthBadge("mock", "unsigned mock");
   }
 
   async function handleCapCall(bytes) {
@@ -2470,7 +2571,7 @@
         case CapId.AUTH: {
           const auds = caps.auth_audiences || [];
           if (auds.length === 0) { replyErr(CapStatus.PERMISSION_DENIED, "auth_audiences is empty in manifest"); break; }
-          if (msg.methodId === 2) { replyOk(makeMockHostSession()); break; }
+          if (msg.methodId === 2) { replyOk(await resolveHostSession()); break; }
           const reqAud = String(payload.audience ?? "");
           if (reqAud && !auds.includes(reqAud)) {
             replyErr(CapStatus.PERMISSION_DENIED, `Audience not declared in manifest: ${reqAud}`);
@@ -3480,21 +3581,7 @@
       renderPermissionsInspector();
       renderKvInspector();
       renderTreeInspector();
-
-      if (manifest.ui_mode === "webview") {
-        if (state.shadow) { state.shadow.textContent = ""; }
-        elMount.classList.add("webview-host");
-        elMount.textContent = "";
-        const wf = document.createElement("iframe");
-        wf.className = "webview-frame";
-        wf.setAttribute("sandbox", "allow-scripts");
-        wf.src = `/webview?t=${Date.now()}`;
-        wf.title = manifest.id;
-        elMount.appendChild(wf);
-        setStatus("mounted", "webview");
-        addLog("info", "HOST", `Loaded WebView app ${manifest.id}@${manifest.version}`);
-        return;
-      }
+      await probeHostSessionMode();
 
       initShadowMount();
       const wResp = await fetch("/app.wasm", { cache: "no-store" });
@@ -3603,6 +3690,41 @@
     addLog("info", "HOST", state.suspended ? "Guest suspended" : "Guest resumed");
   });
   elBtnClearKv.addEventListener("click", () => { kvClearAll(); });
+  if (elBtnKvSet) {
+    elBtnKvSet.addEventListener("click", () => {
+      const k = elKvEditKey ? elKvEditKey.value.trim() : "";
+      const v = elKvEditVal ? elKvEditVal.value : "";
+      if (!k) return;
+      try {
+        kvSet(k, v);
+        addLog("info", "KV", `Set ${k} (${formatBytes(utf8Enc.encode(v).byteLength)})`);
+        if (elKvEditVal) elKvEditVal.value = "";
+      } catch (err) {
+        addLog("error", "KV", err instanceof Error ? err.message : String(err));
+      }
+    });
+  }
+  if (elBtnApplyAuth) {
+    elBtnApplyAuth.addEventListener("click", () => {
+      state.customWebAppData = elAuthWebAppData ? elAuthWebAppData.value.trim() : "";
+      addLog(
+        "info",
+        "AUTH",
+        state.customWebAppData
+          ? "Applied in-memory web_app_data override; remounting"
+          : "Using CLI / default host session; remounting"
+      );
+      boot();
+    });
+  }
+  if (elBtnClearAuth) {
+    elBtnClearAuth.addEventListener("click", () => {
+      state.customWebAppData = "";
+      if (elAuthWebAppData) elAuthWebAppData.value = "";
+      probeHostSessionMode();
+      addLog("info", "AUTH", "Cleared custom web_app_data override");
+    });
+  }
   elBtnClearChat.addEventListener("click", () => {
     elChatFeed.textContent = "";
     const empty = document.createElement("div");

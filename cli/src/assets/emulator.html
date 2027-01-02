@@ -220,17 +220,6 @@
       padding: 14px;
       position: relative;
     }
-    #mount.webview-host {
-      padding: 0;
-      height: 520px;
-    }
-    .webview-frame {
-      width: 100%;
-      height: 100%;
-      border: 0;
-      display: block;
-      background: #000000;
-    }
     .error-banner {
       display: none;
       margin: 12px 20px 0;
@@ -544,6 +533,40 @@
     }
     .detail-grid dt { color: var(--chrome-muted); }
     .detail-grid dd { margin: 0; font-family: var(--font-mono); color: var(--chrome-text); word-break: break-word; }
+    .auth-box {
+      padding: 10px;
+      border-radius: 8px;
+      background: var(--chrome-panel-alt);
+      border: 1px solid var(--chrome-border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      margin-bottom: 10px;
+    }
+    .auth-box input,
+    .auth-box textarea,
+    .kv-editor input {
+      width: 100%;
+      background: var(--chrome-panel);
+      color: var(--chrome-text);
+      border: 1px solid var(--chrome-border);
+      border-radius: 6px;
+      padding: 5px 7px;
+      font-family: var(--font-mono);
+      font-size: 11px;
+    }
+    .auth-box textarea {
+      min-height: 54px;
+      resize: vertical;
+    }
+    .kv-editor {
+      display: grid;
+      grid-template-columns: 1fr 1fr auto;
+      gap: 6px;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--chrome-border);
+      background: var(--chrome-panel-alt);
+    }
   </style>
 </head>
 <body>
@@ -671,6 +694,11 @@
             </div>
             <div class="quota-track"><div id="kv-quota-fill" class="quota-fill"></div></div>
           </div>
+          <div class="kv-editor">
+            <input id="kv-edit-key" type="text" placeholder="key (e.g. ims_access_token)" aria-label="KV key">
+            <input id="kv-edit-val" type="text" placeholder="value" aria-label="KV value">
+            <button id="btn-kv-set" class="btn btn-mini" type="button">Set</button>
+          </div>
           <div class="pane-scroll" id="kv-view">
             <div class="empty-hint">No KV keys stored.</div>
           </div>
@@ -682,6 +710,19 @@
             <button id="btn-reset-perms" class="btn btn-mini" type="button">Reset Grants</button>
           </div>
           <div class="pane-scroll">
+            <div class="section-title">Host Session Auth</div>
+            <div class="auth-box">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <span style="color:var(--chrome-muted);font-size:11px;">Session Mode</span>
+                <span id="auth-mode-badge" class="badge badge-muted">unsigned mock</span>
+              </div>
+              <input id="auth-user-id" type="text" placeholder="User ID / username for signed session (optional)" aria-label="Signed session user ID">
+              <textarea id="auth-web-app-data" placeholder="Paste signed Mezon web_app_data (in-memory only)" aria-label="Signed Mezon web_app_data"></textarea>
+              <div style="display:flex;gap:6px;justify-content:flex-end;">
+                <button id="btn-clear-auth" class="btn btn-mini" type="button">Clear</button>
+                <button id="btn-apply-auth" class="btn btn-mini btn-primary" type="button">Apply &amp; Remount</button>
+              </div>
+            </div>
             <div class="section-title">Permissions</div>
             <div id="perms-list"></div>
             <div class="section-title">Mock Mezon Wallet</div>

@@ -16,7 +16,9 @@ export type GameOutcome =
   | "stalemate"
   | "draw_insufficient"
   | "draw_50move"
-  | "resigned";
+  | "draw_repetition"
+  | "resigned"
+  | "aborted";
 
 export interface ChessPosition {
   board: string[];
@@ -25,6 +27,7 @@ export interface ChessPosition {
   enPassant: string | null;
   halfMoveClock: number;
   fullMoveNumber: number;
+  positionCounts?: Record<string, number>;
 }
 
 export interface ChessMove {
@@ -190,7 +193,7 @@ export function createInitialBoard(): string[] {
 }
 
 export function createInitialPosition(): ChessPosition {
-  return {
+  const pos: ChessPosition = {
     board: createInitialBoard(),
     turn: "white",
     castling: { wK: true, wQ: true, bK: true, bQ: true },
@@ -198,6 +201,8 @@ export function createInitialPosition(): ChessPosition {
     halfMoveClock: 0,
     fullMoveNumber: 1,
   };
+  pos.positionCounts = { [positionHashKey(pos)]: 1 };
+  return pos;
 }
 
 export function clonePosition(pos: ChessPosition): ChessPosition {
@@ -208,7 +213,187 @@ export function clonePosition(pos: ChessPosition): ChessPosition {
     enPassant: pos.enPassant,
     halfMoveClock: pos.halfMoveClock,
     fullMoveNumber: pos.fullMoveNumber,
+    ...(pos.positionCounts ? { positionCounts: { ...pos.positionCounts } } : {}),
   };
+}
+
+export function boardPlacementFen(board: readonly string[]): string {
+  const ranks: string[] = [];
+  for (let r = 0; r < 8; r++) {
+    let empty = 0;
+    let row = "";
+    for (let c = 0; c < 8; c++) {
+      const p = board[r * 8 + c] ?? "";
+      if (!p) {
+        empty += 1;
+      } else {
+        if (empty > 0) {
+          row += String(empty);
+          empty = 0;
+        }
+        const letter = p[1]!;
+        row += p[0] === "w" ? letter.toUpperCase() : letter.toLowerCase();
+      }
+    }
+    if (empty > 0) row += String(empty);
+    ranks.push(row);
+  }
+  return ranks.join("/");
+}
+
+export function positionToFen(pos: ChessPosition): string {
+  const placement = boardPlacementFen(pos.board);
+  const turnChar = pos.turn === "white" ? "w" : "b";
+  let castlingStr = "";
+  if (pos.castling.wK) castlingStr += "K";
+  if (pos.castling.wQ) castlingStr += "Q";
+  if (pos.castling.bK) castlingStr += "k";
+  if (pos.castling.bQ) castlingStr += "q";
+  if (!castlingStr) castlingStr = "-";
+  const ep = pos.enPassant ?? "-";
+  return `${placement} ${turnChar} ${castlingStr} ${ep} ${pos.halfMoveClock} ${pos.fullMoveNumber}`;
+}
+
+export function positionHashKey(pos: ChessPosition): string {
+  const placement = boardPlacementFen(pos.board);
+  const turnChar = pos.turn === "white" ? "w" : "b";
+  let castlingStr = "";
+  if (pos.castling.wK) castlingStr += "K";
+  if (pos.castling.wQ) castlingStr += "Q";
+  if (pos.castling.bK) castlingStr += "k";
+  if (pos.castling.bQ) castlingStr += "q";
+  if (!castlingStr) castlingStr = "-";
+  const ep = pos.enPassant ?? "-";
+  return `${placement} ${turnChar} ${castlingStr} ${ep}`;
+}
+
+export function fenToPosition(fen: string): ChessPosition {
+  const parts = fen.trim().split(/\s+/);
+  if (parts.length < 2) {
+    throw new Error(`Invalid FEN string: ${fen}`);
+  }
+  const board = new Array<string>(64).fill("");
+  const ranks = parts[0]!.split("/");
+  if (ranks.length !== 8) {
+    throw new Error(`Invalid FEN placement: ${parts[0]}`);
+  }
+  for (let r = 0; r < 8; r++) {
+    let col = 0;
+    for (const ch of ranks[r]!) {
+      if (ch >= "1" && ch <= "8") {
+        col += Number(ch);
+      } else {
+        const isWhite = ch === ch.toUpperCase();
+        const pt = ch.toUpperCase();
+        if (!"PNBRQK".includes(pt) || col >= 8) {
+          throw new Error(`Invalid FEN char '${ch}' in ${fen}`);
+        }
+        board[r * 8 + col] = `${isWhite ? "w" : "b"}${pt}`;
+        col += 1;
+      }
+    }
+    if (col !== 8) {
+      throw new Error(`Invalid FEN rank width in ${ranks[r]}`);
+    }
+  }
+  const turn: ChessColor = parts[1] === "b" ? "black" : "white";
+  const cStr = parts[2] ?? "-";
+  const castling: CastlingRights = {
+    wK: cStr.includes("K"),
+    wQ: cStr.includes("Q"),
+    bK: cStr.includes("k"),
+    bQ: cStr.includes("q"),
+  };
+  const epRaw = parts[3] ?? "-";
+  const enPassant = epRaw !== "-" && squareIndex(epRaw) >= 0 ? epRaw : null;
+  const halfMoveClock = Number.parseInt(parts[4] ?? "0", 10) || 0;
+  const fullMoveNumber = Math.max(1, Number.parseInt(parts[5] ?? "1", 10) || 1);
+  const pos: ChessPosition = { board, turn, castling, enPassant, halfMoveClock, fullMoveNumber };
+  pos.positionCounts = { [positionHashKey(pos)]: 1 };
+  return pos;
+}
+
+export function parseUciMove(
+  uci: string
+): { from: string; to: string; promotion?: PromotionPiece } | null {
+  const clean = uci.trim().toLowerCase();
+  if (clean.length < 4 || clean.length > 5) return null;
+  const from = clean.slice(0, 2);
+  const to = clean.slice(2, 4);
+  if (squareIndex(from) < 0 || squareIndex(to) < 0) return null;
+  if (clean.length === 5) {
+    const p = clean[4]!.toUpperCase();
+    if (p === "Q" || p === "R" || p === "B" || p === "N") {
+      return { from, to, promotion: p };
+    }
+    return null;
+  }
+  return { from, to };
+}
+
+export function resolveKingRookCastlingTarget(
+  pos: ChessPosition,
+  from: string,
+  to: string
+): string {
+  const fromIdx = squareIndex(from);
+  const toIdx = squareIndex(to);
+  if (fromIdx < 0 || toIdx < 0) return to;
+  const piece = pos.board[fromIdx] ?? "";
+  const target = pos.board[toIdx] ?? "";
+  if (piece === "wK" && from === "e1" && target === "wR") {
+    if (to === "h1") return "g1";
+    if (to === "a1") return "c1";
+  } else if (piece === "bK" && from === "e8" && target === "bR") {
+    if (to === "h8") return "g8";
+    if (to === "a8") return "c8";
+  }
+  return to;
+}
+
+export function isValidPremoveGeometry(
+  pos: ChessPosition,
+  from: string,
+  to: string,
+  myColor: ChessColor
+): boolean {
+  const fi = squareIndex(from);
+  const ti = squareIndex(to);
+  if (fi < 0 || ti < 0 || fi === ti) return false;
+  const piece = pos.board[fi] ?? "";
+  if (pieceColor(piece) !== myColor) return false;
+  const pt = pieceType(piece);
+  if (!pt) return false;
+  const fr = Math.floor(fi / 8);
+  const fc = fi % 8;
+  const tr = Math.floor(ti / 8);
+  const tc = ti % 8;
+  const dr = tr - fr;
+  const dc = tc - fc;
+  const adr = Math.abs(dr);
+  const adc = Math.abs(dc);
+  if (pt === "P") {
+    const dir = myColor === "white" ? -1 : 1;
+    const startRow = myColor === "white" ? 6 : 1;
+    if (dc === 0 && dr === dir) return true;
+    if (dc === 0 && fr === startRow && dr === 2 * dir) return true;
+    if (adc === 1 && dr === dir) return true;
+    return false;
+  }
+  if (pt === "N") return (adr === 2 && adc === 1) || (adr === 1 && adc === 2);
+  if (pt === "B") return adr === adc && adr > 0;
+  if (pt === "R") return (adr === 0) !== (adc === 0);
+  if (pt === "Q") return (adr === adc || adr === 0 || adc === 0) && (adr > 0 || adc > 0);
+  if (pt === "K") {
+    if (adr <= 1 && adc <= 1) return true;
+    const homeRow = myColor === "white" ? 7 : 0;
+    if (fr === homeRow && fc === 4 && tr === homeRow) {
+      if (tc === 6 || tc === 7) return myColor === "white" ? pos.castling.wK : pos.castling.bK;
+      if (tc === 2 || tc === 0) return myColor === "white" ? pos.castling.wQ : pos.castling.bQ;
+    }
+    return false;
+  }
+  return false;
 }
 
 export function squareName(idx: number): string {
@@ -629,6 +814,62 @@ export function isInsufficientMaterial(board: readonly string[]): boolean {
   return false;
 }
 
+/**
+ * FIDE Article 6.9 check: If a player flags (runs out of time), the opponent
+ * only wins if the opponent has sufficient material to theoretically checkmate;
+ * otherwise (e.g. lone King, solitary minor piece vs bare King, or K+B vs K+B
+ * on the same square color) it is a Draw.
+ */
+export function hasFideMatingMaterial(board: readonly string[], side: ChessColor): boolean {
+  let pawnsOrHeavy = 0;
+  let knights = 0;
+  let lightBishops = 0;
+  let darkBishops = 0;
+
+  for (let i = 0; i < 64; i++) {
+    const p = board[i] ?? "";
+    if (!p || pieceColor(p) !== side) continue;
+    const t = pieceType(p);
+    if (!t || t === "K") continue;
+    if (t === "P" || t === "R" || t === "Q") pawnsOrHeavy++;
+    else if (t === "N") knights++;
+    else if (t === "B") {
+      const r = Math.floor(i / 8);
+      const c = i % 8;
+      if ((r + c) % 2 === 0) lightBishops++;
+      else darkBishops++;
+    }
+  }
+
+  const totalBishops = lightBishops + darkBishops;
+  if (pawnsOrHeavy > 0) return true;
+  if (lightBishops >= 1 && darkBishops >= 1) return true;
+  if (totalBishops >= 1 && knights >= 1) return true;
+  if (knights >= 2) return true;
+
+  if (knights === 1 || totalBishops >= 1) {
+    const otherSide = oppositeColor(side);
+    const myBishopColor =
+      knights === 0 ? (lightBishops > 0 ? "light" : "dark") : null;
+    for (let i = 0; i < 64; i++) {
+      const p = board[i] ?? "";
+      if (!p || pieceColor(p) !== otherSide) continue;
+      const t = pieceType(p);
+      if (!t || t === "K") continue;
+      if (myBishopColor && t === "B") {
+        const r = Math.floor(i / 8);
+        const c = i % 8;
+        const oppColor = (r + c) % 2 === 0 ? "light" : "dark";
+        if (oppColor !== myBishopColor) return true;
+        continue;
+      }
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 export function evaluateOutcome(pos: ChessPosition): {
   outcome: GameOutcome;
   winner: ChessColor | null;
@@ -653,6 +894,12 @@ export function evaluateOutcome(pos: ChessPosition): {
   }
   if (pos.halfMoveClock >= 100) {
     return { outcome: "draw_50move", winner: null, inCheck: inCheckColor };
+  }
+  if (pos.positionCounts) {
+    const key = positionHashKey(pos);
+    if ((pos.positionCounts[key] ?? 0) >= 3) {
+      return { outcome: "draw_repetition", winner: null, inCheck: inCheckColor };
+    }
   }
   if (isInsufficientMaterial(pos.board)) {
     return { outcome: "draw_insufficient", winner: null, inCheck: inCheckColor };
@@ -687,13 +934,14 @@ function buildSanBase(chosen: ChessMove, allLegal: readonly ChessMove[]): string
 export function applyChessMove(
   pos: ChessPosition,
   from: string,
-  to: string,
+  toRaw: string,
   promotion?: PromotionPiece
 ): AppliedMoveResult | { error: string } {
+  const to = resolveKingRookCastlingTarget(pos, from, toRaw);
   const fromIdx = squareIndex(from);
   const toIdx = squareIndex(to);
   if (fromIdx < 0 || toIdx < 0) {
-    return { error: `Invalid square coordinate (${from}->${to})` };
+    return { error: `Invalid square coordinate (${from}->${toRaw})` };
   }
   if (promotion !== undefined && !PROMOTION_PIECES.includes(promotion)) {
     return { error: `Invalid promotion piece: ${String(promotion)}` };
@@ -702,7 +950,7 @@ export function applyChessMove(
   const allLegal = getLegalMoves(pos);
   const candidates = allLegal.filter((m) => m.from === from && m.to === to);
   if (candidates.length === 0) {
-    return { error: `Illegal move: ${from}->${to}` };
+    return { error: `Illegal move: ${from}->${toRaw}` };
   }
 
   let chosen: ChessMove | undefined;
@@ -714,7 +962,7 @@ export function applyChessMove(
     chosen = candidates[0];
   }
   if (!chosen) {
-    return { error: `Illegal move: ${from}->${to}` };
+    return { error: `Illegal move: ${from}->${toRaw}` };
   }
 
   const nextBoard = applyMoveToBoard(pos.board, chosen);
@@ -754,6 +1002,10 @@ export function applyChessMove(
     halfMoveClock: nextHalfMove,
     fullMoveNumber: nextFullMove,
   };
+  const nextCounts: Record<string, number> = pos.positionCounts ? { ...pos.positionCounts } : {};
+  const nextKey = positionHashKey(nextPos);
+  nextCounts[nextKey] = (nextCounts[nextKey] ?? 0) + 1;
+  nextPos.positionCounts = nextCounts;
 
   const evalRes = evaluateOutcome(nextPos);
   const sanBase = buildSanBase(chosen, allLegal);
@@ -769,6 +1021,29 @@ export function applyChessMove(
     outcome: evalRes.outcome,
     winner: evalRes.winner,
   };
+}
+
+export function historyToPgn(
+  history: readonly ChessMoveRecord[],
+  meta?: { white?: string; black?: string; result?: string; event?: string }
+): string {
+  const result = meta?.result ?? "*";
+  const headers = [
+    `[Event "${meta?.event ?? "Mezon Clan Chess"}"]`,
+    `[White "${meta?.white ?? "White"}"]`,
+    `[Black "${meta?.black ?? "Black"}"]`,
+    `[Result "${result}"]`,
+  ];
+  const tokens: string[] = [];
+  for (let i = 0; i < history.length; i++) {
+    const rec = history[i]!;
+    if (i % 2 === 0) {
+      tokens.push(`${Math.floor(i / 2) + 1}.`);
+    }
+    tokens.push(rec.san);
+  }
+  tokens.push(result);
+  return `${headers.join("\n")}\n\n${tokens.join(" ")}`;
 }
 
 function sortCaptured(pieces: string[]): string[] {

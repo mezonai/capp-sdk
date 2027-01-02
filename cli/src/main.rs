@@ -7,9 +7,9 @@ use anyhow::Result;
 use clap::{Parser, Subcommand};
 
 use mezon_capp_cli::commands::build::build_project;
-use mezon_capp_cli::commands::dev::start_dev_server;
+use mezon_capp_cli::commands::dev::{start_dev_server_with_config, DevServerConfig};
 use mezon_capp_cli::commands::doctor::{run_doctor, Severity};
-use mezon_capp_cli::commands::init::{init_project, InitLanguage};
+use mezon_capp_cli::commands::init::{init_project_with_options, InitLanguage};
 use mezon_capp_cli::commands::sign::{keygen_command, sign_command, verify_command};
 
 #[derive(Debug, Parser)]
@@ -36,8 +36,11 @@ enum Commands {
         /// Guest language template
         #[arg(long, value_enum, default_value_t = InitLanguage::Rust)]
         lang: InitLanguage,
+        /// Always embed the SDK locally (.mezon/sdk or include/mezon_capp.h) for offline builds
+        #[arg(long)]
+        standalone: bool,
     },
-    /// Compile the guest Wasm (or package a WebView HTML entry) into a .mza bundle
+    /// Compile the guest Wasm into a .mza bundle
     Build {
         /// Project directory containing mezon.app.json
         #[arg(default_value = ".")]
@@ -95,15 +98,29 @@ enum Commands {
         /// Host emulator port (cross-origin sandbox runs on port + 1)
         #[arg(long, default_value_t = 4310)]
         port: u16,
+        /// Mezon app token used server-side to sign fresh host-session web_app_data (or MEZON_APP_TOKEN env)
+        #[arg(long)]
+        app_token: Option<String>,
+        /// Static pre-signed Mezon web_app_data served by /api/host-session (or MEZON_WEB_APP_DATA env)
+        #[arg(long)]
+        web_app_data: Option<String>,
+        /// Default user ID/username when signing host-session web_app_data via --app-token (or MEZON_USER_ID env)
+        #[arg(long)]
+        user_id: Option<String>,
     },
 }
 
 fn run() -> Result<ExitCode> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Init { dir, id, lang } => {
+        Commands::Init {
+            dir,
+            id,
+            lang,
+            standalone,
+        } => {
             let abs = std::env::current_dir()?.join(&dir);
-            init_project(&abs, &id, lang)?;
+            init_project_with_options(&abs, &id, lang, standalone)?;
             let label = match lang {
                 InitLanguage::Rust => "rust",
                 InitLanguage::C => "c",
@@ -167,13 +184,47 @@ fn run() -> Result<ExitCode> {
             }
             println!("Doctor passed with 0 errors.");
         }
-        Commands::Dev { dir, port } => {
+        Commands::Dev {
+            dir,
+            port,
+            app_token,
+            web_app_data,
+            user_id,
+        } => {
+            let app_token = app_token.or_else(|| std::env::var("MEZON_APP_TOKEN").ok());
+            let web_app_data = web_app_data.or_else(|| std::env::var("MEZON_WEB_APP_DATA").ok());
+            let user_id = user_id.or_else(|| std::env::var("MEZON_USER_ID").ok());
             let sandbox_port = port.checked_add(1).unwrap_or(0);
-            let handle = start_dev_server(&dir, port, sandbox_port)?;
+            let auth_label = if web_app_data
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                "static via --web-app-data"
+            } else if app_token
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty())
+            {
+                "signed via --app-token"
+            } else {
+                "unsigned mock"
+            };
+            let handle = start_dev_server_with_config(
+                &dir,
+                port,
+                sandbox_port,
+                DevServerConfig {
+                    app_token,
+                    web_app_data,
+                    default_user_id: user_id,
+                },
+            )?;
             println!("Mezon Host Emulator: {}", handle.host_url);
             println!("Manifest URL: {}/manifest.json", handle.host_url);
             println!("Bundle URL: {}/app.mza", handle.host_url);
             println!("Cross-origin sandbox iframe: {}", handle.sandbox_url);
+            println!("Host session auth: {auth_label}");
             loop {
                 thread::sleep(Duration::from_secs(3600));
             }

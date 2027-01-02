@@ -23,9 +23,8 @@ inline constexpr size_t MZA_TRAILER_SIZE = 196;
 inline constexpr uint8_t CODEC_RAW = 0;
 inline constexpr uint8_t CODEC_ZSTD = 1;
 
-enum class UiMode { Retained, Webview };
+enum class UiMode { Retained };
 enum class ResourceTier { Standard, Elevated };
-enum class WebViewPresentation { Stage, Modal };
 
 struct ManifestCapabilities {
     double kv_local_quota_mb = 0.0;
@@ -52,13 +51,6 @@ struct ManifestIntegrity {
     std::optional<std::string> wasm_compute;
 };
 
-struct ManifestWebView {
-    WebViewPresentation presentation = WebViewPresentation::Stage;
-    bool webgl = false;
-    bool webgpu = false;
-    std::optional<std::string> preferred_aspect_ratio;
-};
-
 struct CappManifest {
     std::string id;
     std::string version;
@@ -71,7 +63,6 @@ struct CappManifest {
     ManifestCapabilities capabilities;
     std::optional<ManifestAssets> assets;
     std::optional<ManifestIntegrity> integrity;
-    std::optional<ManifestWebView> webview;
 };
 
 struct TierCeilings {

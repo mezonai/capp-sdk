@@ -4,7 +4,9 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::process::Command;
 
-use mezon_capp_cli::commands::dev::start_dev_server;
+use mezon_capp_cli::commands::dev::{
+    generate_mezon_web_app_data, start_dev_server, start_dev_server_with_config, DevServerConfig,
+};
 use mezon_capp_cli::commands::doctor::run_doctor;
 use mezon_capp_cli::commands::init::{init_project, InitLanguage};
 use mezon_capp_cli::commands::sign::verify_command;
@@ -338,7 +340,7 @@ fn cli_doctor_and_build_enforce_wasm_rules_compute_webview_video_and_js_rejectio
     .unwrap();
     assert_eq!(reader.read_file("dist/sim.wasm").unwrap(), valid_compute);
 
-    // 4. WebView Stage app stays supported with HTML entry
+    // 4. WebView ui_mode and HTML entry are rejected by doctor & build
     fs::create_dir_all(webview_dir.join("dist")).unwrap();
     fs::create_dir_all(webview_dir.join("src")).unwrap();
     fs::write(
@@ -376,22 +378,17 @@ fn cli_doctor_and_build_enforce_wasm_rules_compute_webview_video_and_js_rejectio
         r#"<!doctype html><html><body><canvas id="game"></canvas></body></html>"#,
     )
     .unwrap();
-    assert!(run_doctor(&webview_dir).ok);
-    run_ok(capp_bin().args(["build", webview_dir.to_str().unwrap()]));
-    let webview_bytes = fs::read(webview_dir.join("dist/ai.mezon.webview-stage-demo.mza")).unwrap();
-    let webview_reader = open_mza(
-        &webview_bytes,
-        &OpenMzaOptions {
-            require_developer_sig: false,
-            require_registry_sig: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(webview_reader
-        .read_text("dist/index.html")
-        .unwrap()
-        .contains(r#"<canvas id="game">"#));
+    let wv_report = run_doctor(&webview_dir);
+    assert!(!wv_report.ok);
+    assert!(wv_report
+        .findings
+        .iter()
+        .any(|f| f.code == "INVALID_MANIFEST"));
+    let wv_build = capp_bin()
+        .args(["build", webview_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!wv_build.status.success());
 
     // 5. Retained .js entry is rejected by doctor & build
     init_project(&js_dir, "ai.mezon.legacy-js", InitLanguage::C).unwrap();
@@ -441,4 +438,127 @@ fn cli_doctor_and_build_enforce_wasm_rules_compute_webview_video_and_js_rejectio
         .findings
         .iter()
         .any(|f| f.code == "BANNED_WASM_START_SECTION"));
+}
+
+#[test]
+fn cli_dev_server_host_session_signing_and_override() {
+    let tmp = tempdir().unwrap();
+    let app_dir = tmp.path().join("auth-emu-app");
+    init_project(&app_dir, "ai.mezon.auth-emu", InitLanguage::Rust).unwrap();
+
+    // 1. Deterministic GenerateHashChannelApps vector check
+    let sample_wad = generate_mezon_web_app_data(
+        "test-secret-token",
+        "nguyentran",
+        "nguyentran",
+        "Nguyen Tran",
+        Some(1_700_000_000),
+        Some("q_fixed"),
+    );
+    assert!(sample_wad.starts_with("query_id=q_fixed&user="));
+    assert!(sample_wad.contains("&auth_date=1700000000&signature="));
+    assert!(sample_wad.contains("&hash="));
+    assert!(!sample_wad.contains("test-secret-token"));
+
+    // 2. Server with app_token signs fresh assertions without CORS * or leaking secret
+    let srv_signed = start_dev_server_with_config(
+        &app_dir,
+        0,
+        0,
+        DevServerConfig {
+            app_token: Some("super-secret-app-token".to_owned()),
+            web_app_data: None,
+            default_user_id: Some("nguyentran".to_owned()),
+        },
+    )
+    .unwrap();
+    let (status, head, body) = http_get(&format!(
+        "{}/api/host-session?displayName=Nguyen%20Tran",
+        srv_signed.host_url
+    ));
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let head_low = head.to_ascii_lowercase();
+    assert!(head_low.contains("cache-control: no-store"));
+    assert!(!head_low.contains("access-control-allow-origin"));
+    let body_str = String::from_utf8(body).unwrap();
+    assert!(!body_str.contains("super-secret-app-token"));
+    let val: serde_json::Value = serde_json::from_str(&body_str).unwrap();
+    assert_eq!(val["signed"], true);
+    assert_eq!(val["mode"], "signed_app_token");
+    assert_eq!(val["user"]["id"], "nguyentran");
+    assert_eq!(val["user"]["displayName"], "Nguyen Tran");
+    assert!(val["webAppData"].as_str().unwrap().contains("&hash="));
+    drop(srv_signed);
+
+    // 3. Server with static web_app_data returns exact raw assertion
+    let srv_static = start_dev_server_with_config(
+        &app_dir,
+        0,
+        0,
+        DevServerConfig {
+            app_token: None,
+            web_app_data: Some(sample_wad.clone()),
+            default_user_id: None,
+        },
+    )
+    .unwrap();
+    let (status2, head2, body2) = http_get(&format!("{}/api/host-session", srv_static.host_url));
+    assert_eq!(status2, "HTTP/1.1 200 OK");
+    assert!(!head2.to_ascii_lowercase().contains("access-control-allow-origin"));
+    let val2: serde_json::Value = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(val2["signed"], true);
+    assert_eq!(val2["mode"], "static_web_app_data");
+    assert_eq!(val2["webAppData"], sample_wad);
+    assert_eq!(val2["user"]["id"], "nguyentran");
+    drop(srv_static);
+
+    // 4. Default server reports unsigned mock
+    let srv_mock = start_dev_server(&app_dir, 0, 0).unwrap();
+    let (status3, _, body3) = http_get(&format!("{}/api/host-session", srv_mock.host_url));
+    assert_eq!(status3, "HTTP/1.1 200 OK");
+    let val3: serde_json::Value = serde_json::from_slice(&body3).unwrap();
+    assert_eq!(val3["signed"], false);
+    assert_eq!(val3["mode"], "mock");
+    drop(srv_mock);
+}
+
+#[test]
+fn cli_standalone_init_embeds_rust_and_c_sdks() {
+    let tmp = tempdir().unwrap();
+    let rust_dir = tmp.path().join("standalone-rust");
+    let c_dir = tmp.path().join("standalone-c");
+
+    // Rust standalone init embeds .mezon/sdk and builds + passes doctor cleanly
+    run_ok(capp_bin().args([
+        "init",
+        rust_dir.to_str().unwrap(),
+        "--id",
+        "ai.mezon.standalone-rust",
+        "--lang",
+        "rust",
+        "--standalone",
+    ]));
+    assert!(rust_dir.join(".mezon/sdk/Cargo.toml").is_file());
+    assert!(rust_dir.join(".mezon/sdk/src/lib.rs").is_file());
+    assert!(rust_dir.join(".mezon/sdk/src/wire.rs").is_file());
+    assert!(rust_dir.join(".mezon/sdk/src/caps.rs").is_file());
+    let cargo_toml = fs::read_to_string(rust_dir.join("Cargo.toml")).unwrap();
+    assert!(cargo_toml.contains(r#"mezon-capp-sdk = { path = ".mezon/sdk" }"#));
+    assert!(!cargo_toml.contains("sdks/rust/mezon-capp-sdk"));
+    run_ok(capp_bin().args(["build", rust_dir.to_str().unwrap()]));
+    run_ok(capp_bin().args(["doctor", rust_dir.to_str().unwrap()]));
+
+    // C standalone init embeds include/mezon_capp.h and builds + passes doctor cleanly
+    run_ok(capp_bin().args([
+        "init",
+        c_dir.to_str().unwrap(),
+        "--id",
+        "ai.mezon.standalone-c",
+        "--lang",
+        "c",
+        "--standalone",
+    ]));
+    assert!(c_dir.join("include/mezon_capp.h").is_file());
+    run_ok(capp_bin().args(["build", c_dir.to_str().unwrap()]));
+    run_ok(capp_bin().args(["doctor", c_dir.to_str().unwrap()]));
 }

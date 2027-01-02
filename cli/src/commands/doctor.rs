@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use serde_json::Value;
 
-use crate::manifest::{clamp_host_budgets, validate_manifest, UiMode};
+use crate::manifest::{clamp_host_budgets, validate_manifest};
 use crate::mza::{open_mza, OpenMzaOptions};
 use crate::wasm_inspect::inspect_wasm_binary;
 
@@ -269,24 +269,22 @@ pub fn run_doctor(project_dir: &Path) -> DoctorReport {
             });
         }
 
-        if manifest.ui_mode == UiMode::Retained {
-            let entry_path = project_dir.join(&manifest.entry);
-            if entry_path.is_file() {
-                match fs::read(&entry_path) {
-                    Ok(bytes) => inspect_entry_wasm(
-                        &bytes,
-                        &manifest.entry,
-                        budgets.ceilings.max_heap_mb,
-                        budgets.ceilings.max_asset_bytes,
-                        &mut findings,
-                    ),
-                    Err(err) => findings.push(DoctorFinding {
-                        severity: Severity::Error,
-                        code: "INVALID_WASM_BINARY".to_owned(),
-                        message: err.to_string(),
-                        file: Some(manifest.entry.clone()),
-                    }),
-                }
+        let entry_path = project_dir.join(&manifest.entry);
+        if entry_path.is_file() {
+            match fs::read(&entry_path) {
+                Ok(bytes) => inspect_entry_wasm(
+                    &bytes,
+                    &manifest.entry,
+                    budgets.ceilings.max_heap_mb,
+                    budgets.ceilings.max_asset_bytes,
+                    &mut findings,
+                ),
+                Err(err) => findings.push(DoctorFinding {
+                    severity: Severity::Error,
+                    code: "INVALID_WASM_BINARY".to_owned(),
+                    message: err.to_string(),
+                    file: Some(manifest.entry.clone()),
+                }),
             }
         }
 
@@ -361,25 +359,13 @@ pub fn run_doctor(project_dir: &Path) -> DoctorReport {
                 });
             match res {
                 Ok((m, mza_budgets, entry_bytes)) => {
-                    if m.ui_mode == UiMode::Retained {
-                        inspect_entry_wasm(
-                            &entry_bytes,
-                            &m.entry,
-                            mza_budgets.ceilings.max_heap_mb,
-                            mza_budgets.ceilings.max_asset_bytes,
-                            &mut findings,
-                        );
-                    } else if entry_bytes.len() > mza_budgets.ceilings.max_asset_bytes {
-                        findings.push(DoctorFinding {
-                            severity: Severity::Error,
-                            code: "OVERSIZED_BUNDLE".to_owned(),
-                            message: format!(
-                                "Bundle entry exceeds {} bytes",
-                                mza_budgets.ceilings.max_asset_bytes
-                            ),
-                            file: Some(m.entry),
-                        });
-                    }
+                    inspect_entry_wasm(
+                        &entry_bytes,
+                        &m.entry,
+                        mza_budgets.ceilings.max_heap_mb,
+                        mza_budgets.ceilings.max_asset_bytes,
+                        &mut findings,
+                    );
                 }
                 Err(err) => findings.push(DoctorFinding {
                     severity: Severity::Error,

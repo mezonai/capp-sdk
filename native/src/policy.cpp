@@ -624,30 +624,6 @@ PaymentAuthResult PaymentsPolicyGuard::authorize_purchase(
     return PaymentAuthResult{effective, std::move(tx_id), false};
 }
 
-void WebViewStageGuard::open_stage(
-    const CappManifest& manifest, const std::string& instance_id, WebViewPlacement placement) {
-    if (manifest.ui_mode != UiMode::Webview) {
-        throw PolicyError(PolicyError::Kind::Denied, "WebView stage requires ui_mode == 'webview'");
-    }
-    if (placement == WebViewPlacement::Inline) {
-        throw PolicyError(PolicyError::Kind::Denied,
-                          "WebView apps cannot be mounted inline in chat; use 'stage' or 'modal'");
-    }
-    std::lock_guard<std::mutex> lock(mu_);
-    if (active_instance_id_.has_value()) {
-        throw PolicyError(PolicyError::Kind::Denied,
-                          "Single active WebView stage limit reached (" + *active_instance_id_ + ")");
-    }
-    active_instance_id_ = instance_id;
-}
-
-void WebViewStageGuard::close_stage(std::string_view instance_id) {
-    std::lock_guard<std::mutex> lock(mu_);
-    if (active_instance_id_.has_value() && *active_instance_id_ == instance_id) {
-        active_instance_id_.reset();
-    }
-}
-
 bool PermissionPolicyGuard::is_declared(PermissionScope scope) const {
     switch (scope) {
         case PermissionScope::Camera: return camera_declared_;
