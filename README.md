@@ -134,6 +134,7 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 | [Chess Match (Clan Chess)](examples/chess-match/README.md) | Rust | Full Clan Chess port: FIDE rules, 4 AI bots, 40 puzzles, adaptive Glicko-2 ELO test, 59 ECO openings, `Surface2d` eval bar, post-game review, Clan lobby/leaderboards, Fischer clocks, KV, `EN/VI`, and SFU voice/`<videoTile>`. |
 | [IMS Face Check-in](examples/ims-checkin/README.md) | Rust | Retained-mode NCC IMS Face-ID check-in (`ims-api.nccsoft.vn`) with gesture-gated camera capture (`media://`), auto-login/401 refresh, low-confidence modal, and chat cards. |
 | [Token Tip & Permissions](examples/token-tip/README.md) | Rust | Demonstrates `CapId::Permissions` (`camera`, `audio`, `wallet.send_token`) host approval dialogs and `CapId::Wallet` token transfers with mandatory per-tx confirmation. |
+| [Mello Board](examples/mello/README.md) | Rust | Retained-mode Mello Kanban board (`mello.mezon.vn`) with Mezon login, workspace/board switcher, ticket filters, offline demo board, and chat cards. |
 
 ---
 

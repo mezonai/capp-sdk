@@ -1,0 +1,15 @@
+[package]
+name = "mello"
+version = "1.0.0"
+edition = "2021"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+mezon-capp-sdk = { path = "../../sdks/rust/mezon-capp-sdk" }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
