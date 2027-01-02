@@ -370,14 +370,28 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
   const isLoopbackAddr = (addr?: string): boolean =>
     addr === "127.0.0.1" || addr === "::1" || addr === "::ffff:127.0.0.1";
 
-  const isSameOrLoopbackOrigin = (originHeader: string, reqHost?: string): boolean => {
+  const isLoopbackHostHeader = (hostHeader?: string): boolean => {
+    if (!hostHeader) return false;
+    try {
+      const parsed = new URL(`http://${hostHeader}`);
+      return (
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "[::1]"
+      );
+    } catch {
+      return false;
+    }
+  };
+
+  const isLoopbackOriginHeader = (originHeader: string): boolean => {
     try {
       const parsed = new URL(originHeader);
-      if (parsed.hostname === "127.0.0.1" || parsed.hostname === "localhost" || parsed.hostname === "[::1]") {
-        return true;
-      }
-      if (reqHost && parsed.host === reqHost) return true;
-      return false;
+      return (
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "[::1]"
+      );
     } catch {
       return false;
     }
@@ -393,17 +407,24 @@ export function createStudioServer(opts: StudioServerOptions = {}): StudioServer
       return;
     }
     const pathname = u.pathname;
-    const isAdminApi =
-      pathname.startsWith("/api/") &&
-      (req.method === "POST" || req.method === "PUT" || req.method === "PATCH" || req.method === "DELETE" || pathname === "/api/keys/export");
-    if (isAdminApi) {
+    const isApiRoute = pathname.startsWith("/api/");
+    if (isApiRoute) {
       if (!isLoopbackAddr(req.socket.remoteAddress)) {
-        sendJson(res, 403, { error: "Studio admin APIs are restricted to loopback clients" });
+        sendJson(res, 403, { error: "Studio APIs are restricted to loopback clients" });
+        return;
+      }
+      if (!isLoopbackHostHeader(req.headers.host)) {
+        sendJson(res, 403, { error: "Forbidden non-loopback Host header" });
+        return;
+      }
+      const secFetchSite = req.headers["sec-fetch-site"];
+      if (typeof secFetchSite === "string" && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+        sendJson(res, 403, { error: "Forbidden cross-site Studio API request" });
         return;
       }
       const originHdr = req.headers.origin;
-      if (typeof originHdr === "string" && !isSameOrLoopbackOrigin(originHdr, req.headers.host)) {
-        sendJson(res, 403, { error: "Forbidden cross-origin admin request" });
+      if (typeof originHdr === "string" && !isLoopbackOriginHeader(originHdr)) {
+        sendJson(res, 403, { error: "Forbidden cross-origin Studio API request" });
         return;
       }
       if (req.method === "POST" || req.method === "PUT" || req.method === "PATCH") {

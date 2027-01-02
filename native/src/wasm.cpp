@@ -193,9 +193,30 @@ std::vector<uint8_t> WasmComputeEngine::invoke(
         out_ptr = a_argv[0];
     }
 
+    uint64_t mem_bytes = 0;
+    {
+        wasm_memory_inst_t def_mem = wasm_runtime_get_default_memory(inst);
+        if (!def_mem) {
+            throw WasmError(WasmError::Kind::Runtime, "Wasm module missing default memory");
+        }
+        mem_bytes = wasm_memory_get_cur_page_count(def_mem) * 65536ULL;
+    }
+    if (out_ptr == 0 || static_cast<uint64_t>(out_ptr) >= mem_bytes ||
+        !wasm_runtime_validate_app_addr(inst, out_ptr, 1)) {
+        throw WasmError(WasmError::Kind::Runtime, "alloc_out returned OOB pointer");
+    }
+    int32_t bounded_out_cap = static_cast<int32_t>(
+        std::min<uint64_t>(static_cast<uint64_t>(out_cap), mem_bytes - static_cast<uint64_t>(out_ptr)));
     if (in_len > 0) {
         if (!wasm_runtime_validate_app_addr(inst, in_ptr, static_cast<uint64_t>(in_len))) {
             throw WasmError(WasmError::Kind::Runtime, "alloc_in returned OOB pointer");
+        }
+        uint64_t in_start = static_cast<uint64_t>(in_ptr);
+        uint64_t in_end = in_start + static_cast<uint64_t>(in_len);
+        uint64_t out_start = static_cast<uint64_t>(out_ptr);
+        uint64_t out_end = out_start + static_cast<uint64_t>(bounded_out_cap);
+        if (in_start < out_end && out_start < in_end) {
+            throw WasmError(WasmError::Kind::Runtime, "alloc returned overlapping input/output buffers");
         }
         void* dst = wasm_runtime_addr_app_to_native(inst, in_ptr);
         if (!dst) {
@@ -204,11 +225,11 @@ std::vector<uint8_t> WasmComputeEngine::invoke(
         std::memcpy(dst, input, input_len);
     }
 
-    uint32_t f_argv[4] = {in_ptr, static_cast<uint32_t>(in_len), out_ptr, static_cast<uint32_t>(out_cap)};
+    uint32_t f_argv[4] = {in_ptr, static_cast<uint32_t>(in_len), out_ptr, static_cast<uint32_t>(bounded_out_cap)};
     call_checked(fn_target, 4, f_argv, fn_key.c_str());
 
     int32_t written = static_cast<int32_t>(f_argv[0]);
-    if (written < 0 || written > out_cap ||
+    if (written < 0 || written > bounded_out_cap ||
         !wasm_runtime_validate_app_addr(inst, out_ptr, static_cast<uint64_t>(written))) {
         throw WasmError(WasmError::Kind::Runtime, "Compute function returned invalid output length");
     }

@@ -488,6 +488,32 @@ fn cli_dev_server_host_session_signing_and_override() {
     assert_eq!(val["user"]["id"], "nguyentran");
     assert_eq!(val["user"]["displayName"], "Nguyen Tran");
     assert!(val["webAppData"].as_str().unwrap().contains("&hash="));
+
+    // Reject DNS-rebinding Host header and cross-site Sec-Fetch-Site on /api/host-session
+    let send_raw = |host_hdr: &str, extra: &str| -> String {
+        let addr = srv_signed.host_url.strip_prefix("http://").unwrap();
+        let mut s = TcpStream::connect(addr).unwrap();
+        let req = format!(
+            "GET /api/host-session HTTP/1.1\r\nHost: {host_hdr}\r\n{extra}Connection: close\r\n\r\n"
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = Vec::new();
+        s.read_to_end(&mut raw).unwrap();
+        String::from_utf8_lossy(&raw).lines().next().unwrap_or("").to_owned()
+    };
+    let port_str = srv_signed.host_url.rsplit(':').next().unwrap();
+    assert_eq!(
+        send_raw(&format!("evil.rebind.example:{port_str}"), ""),
+        "HTTP/1.1 403 Forbidden"
+    );
+    assert_eq!(
+        send_raw(&format!("127.0.0.1:{port_str}"), "Sec-Fetch-Site: cross-site\r\n"),
+        "HTTP/1.1 403 Forbidden"
+    );
+    assert_eq!(
+        send_raw(&format!("127.0.0.1:{port_str}"), "Origin: https://evil.example\r\n"),
+        "HTTP/1.1 403 Forbidden"
+    );
     drop(srv_signed);
 
     // 3. Server with static web_app_data returns exact raw assertion

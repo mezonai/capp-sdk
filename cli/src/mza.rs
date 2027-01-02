@@ -452,8 +452,11 @@ impl MzaReader {
         let out = match entry.codec {
             CompressionCodec::Raw => slice.to_vec(),
             CompressionCodec::Zstd => {
-                let decoder = zstd::stream::read::Decoder::new(slice)
+                let mut decoder = zstd::stream::read::Decoder::new(slice)
                     .with_context(|| format!("Zstd init failed for '{path}'"))?;
+                decoder
+                    .window_log_max(23)
+                    .with_context(|| format!("Zstd window_log_max failed for '{path}'"))?;
                 let mut limited = decoder.take(entry.uncompressed_size as u64 + 1);
                 let mut buf = Vec::with_capacity(entry.uncompressed_size.min(64 * 1024));
                 limited

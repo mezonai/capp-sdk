@@ -103,9 +103,23 @@ function encodeUleb32(n: number): number[] {
   return out;
 }
 
-function validateAndClampWasmBinary(bytes: Uint8Array, maxPages: number): Uint8Array<ArrayBuffer> {
+export interface ValidateWasmOptions {
+  maxTables?: number;
+  maxTableElements?: number;
+  forbidAllImports?: boolean;
+}
+
+export function validateAndClampWasmBinary(
+  bytes: Uint8Array,
+  maxPages: number,
+  opts: ValidateWasmOptions = {}
+): Uint8Array<ArrayBuffer> {
+  const maxTables = opts.maxTables ?? 4;
+  const maxTableElements = opts.maxTableElements ?? 65_536;
+  const forbidAllImports = opts.forbidAllImports ?? false;
   const chunks: Uint8Array[] = [bytes.slice(0, 8)];
-  let seenMemory = false;
+  const seenSections = new Uint8Array(13);
+  let totalTableEntries = 0;
   const state = { pos: 8 };
   while (state.pos < bytes.byteLength) {
     const secStart = state.pos;
@@ -116,14 +130,111 @@ function validateAndClampWasmBinary(bytes: Uint8Array, maxPages: number): Uint8A
     }
     const bodyStart = state.pos;
     const secEnd = bodyStart + secLen;
+    if (secId >= 1 && secId <= 12) {
+      if (seenSections[secId]) {
+        throw new WasmSandboxError(`Duplicate Wasm section ${secId}`);
+      }
+      seenSections[secId] = 1;
+    }
     if (secId === 8) {
       throw new WasmSandboxError("Wasm start section (section 8) is forbidden; use capp_mount");
     }
-    if (secId === 5) {
-      if (seenMemory) {
-        throw new WasmSandboxError("Duplicate Wasm memory section");
+    if (secId === 2) {
+      const impState = { pos: bodyStart };
+      const count = readUleb32(bytes, secEnd, impState);
+      if (forbidAllImports && count > 0) {
+        throw new WasmSandboxError("Ambient Wasm imports are forbidden");
       }
-      seenMemory = true;
+      for (let i = 0; i < count; i++) {
+        const modLen = readUleb32(bytes, secEnd, impState);
+        if (modLen > secEnd - impState.pos) {
+          throw new WasmSandboxError("Truncated Wasm import module name");
+        }
+        const modName = utf8Decoder.decode(bytes.subarray(impState.pos, impState.pos + modLen));
+        impState.pos += modLen;
+        const fieldLen = readUleb32(bytes, secEnd, impState);
+        if (fieldLen > secEnd - impState.pos) {
+          throw new WasmSandboxError("Truncated Wasm import field name");
+        }
+        impState.pos += fieldLen;
+        if (impState.pos >= secEnd) {
+          throw new WasmSandboxError("Truncated Wasm import kind");
+        }
+        const kind = bytes[impState.pos++]!;
+        if (modName !== "mezon") {
+          throw new WasmSandboxError(`Forbidden Wasm import module '${modName}'`);
+        }
+        if (kind === 0) {
+          readUleb32(bytes, secEnd, impState);
+        } else if (kind === 1 || kind === 2) {
+          throw new WasmSandboxError("Imported Wasm tables/memories are forbidden");
+        } else if (kind === 3) {
+          if (secEnd - impState.pos < 2) {
+            throw new WasmSandboxError("Truncated Wasm global import");
+          }
+          impState.pos += 2;
+        } else if (kind === 4) {
+          if (impState.pos >= secEnd) {
+            throw new WasmSandboxError("Truncated Wasm tag import");
+          }
+          impState.pos += 1;
+          readUleb32(bytes, secEnd, impState);
+        } else {
+          throw new WasmSandboxError(`Unsupported Wasm import kind ${kind}`);
+        }
+      }
+      if (impState.pos !== secEnd) {
+        throw new WasmSandboxError("Trailing bytes in Wasm import section");
+      }
+      chunks.push(bytes.subarray(secStart, secEnd));
+    } else if (secId === 4) {
+      const tblState = { pos: bodyStart };
+      const count = readUleb32(bytes, secEnd, tblState);
+      if (count > maxTables) {
+        throw new WasmSandboxError(`Wasm table count (${count}) exceeds ceiling (${maxTables})`);
+      }
+      const newBody: number[] = [...encodeUleb32(count)];
+      for (let i = 0; i < count; i++) {
+        if (tblState.pos >= secEnd) {
+          throw new WasmSandboxError("Truncated Wasm table reftype");
+        }
+        const reftype = bytes[tblState.pos++]!;
+        if (reftype !== 0x70 && reftype !== 0x6f) {
+          throw new WasmSandboxError(`Unsupported Wasm table reftype 0x${reftype.toString(16)}`);
+        }
+        if (tblState.pos >= secEnd) {
+          throw new WasmSandboxError("Truncated Wasm table limits");
+        }
+        const flags = bytes[tblState.pos++]!;
+        if ((flags & ~0x01) !== 0) {
+          throw new WasmSandboxError("Unsupported Wasm table flags");
+        }
+        const initEntries = readUleb32(bytes, secEnd, tblState);
+        let maxDecl = maxTableElements;
+        if ((flags & 0x01) !== 0) {
+          maxDecl = readUleb32(bytes, secEnd, tblState);
+          if (maxDecl < initEntries) {
+            throw new WasmSandboxError("Wasm table max entries < initial entries");
+          }
+        }
+        if (initEntries > maxTableElements) {
+          throw new WasmSandboxError(
+            `Wasm table initial entries (${initEntries}) exceeds ceiling (${maxTableElements})`
+          );
+        }
+        totalTableEntries += initEntries;
+        if (totalTableEntries > maxTableElements) {
+          throw new WasmSandboxError("Cumulative Wasm table initial entries exceed ceiling");
+        }
+        const clampedMax = Math.min(maxDecl, maxTableElements);
+        newBody.push(reftype, 0x01, ...encodeUleb32(initEntries), ...encodeUleb32(clampedMax));
+      }
+      if (tblState.pos !== secEnd) {
+        throw new WasmSandboxError("Trailing bytes in Wasm table section");
+      }
+      const secLenEnc = encodeUleb32(newBody.length);
+      chunks.push(new Uint8Array([4, ...secLenEnc, ...newBody]));
+    } else if (secId === 5) {
       const memState = { pos: bodyStart };
       const count = readUleb32(bytes, secEnd, memState);
       if (count > 1) {
@@ -221,8 +332,8 @@ export class WasmCappSandbox {
     const mod = await WebAssembly.compile(clampedBytes);
 
     for (const imp of WebAssembly.Module.imports(mod)) {
-      if (imp.module !== "mezon" || imp.kind === "memory") {
-        throw new WasmSandboxError(`Forbidden Wasm import '${imp.module}.${imp.name}' (only module 'mezon' non-memory imports are allowed)`);
+      if (imp.module !== "mezon" || imp.kind === "memory" || imp.kind === "table") {
+        throw new WasmSandboxError(`Forbidden Wasm import '${imp.module}.${imp.name}' (only module 'mezon' non-memory/non-table imports are allowed)`);
       }
     }
 

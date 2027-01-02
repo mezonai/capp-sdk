@@ -338,7 +338,202 @@ export async function verifyMzaDigestBrowser(bytes: Uint8Array): Promise<boolean
   }
 }
 
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
+
+function sha256BytesSync(data: Uint8Array): Uint8Array {
+  let h0 = 0x6a09e667;
+  let h1 = 0xbb67ae85;
+  let h2 = 0x3c6ef372;
+  let h3 = 0xa54ff53a;
+  let h4 = 0x510e527f;
+  let h5 = 0x9b05688c;
+  let h6 = 0x1f83d9ab;
+  let h7 = 0x5be0cd19;
+
+  const bitLen = BigInt(data.byteLength) * 8n;
+  const paddedLen = Math.ceil((data.byteLength + 9) / 64) * 64;
+  const buf = new Uint8Array(paddedLen);
+  buf.set(data, 0);
+  buf[data.byteLength] = 0x80;
+  const view = new DataView(buf.buffer);
+  view.setUint32(paddedLen - 8, Number((bitLen >> 32n) & 0xffffffffn), false);
+  view.setUint32(paddedLen - 4, Number(bitLen & 0xffffffffn), false);
+
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => ((x >>> n) | (x << (32 - n))) >>> 0;
+
+  for (let off = 0; off < paddedLen; off += 64) {
+    for (let i = 0; i < 16; i++) {
+      w[i] = view.getUint32(off + i * 4, false);
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15]!, 7) ^ rotr(w[i - 15]!, 18) ^ (w[i - 15]! >>> 3);
+      const s1 = rotr(w[i - 2]!, 17) ^ rotr(w[i - 2]!, 19) ^ (w[i - 2]! >>> 10);
+      w[i] = (w[i - 16]! + s0 + w[i - 7]! + s1) >>> 0;
+    }
+    let a = h0;
+    let b = h1;
+    let c = h2;
+    let d = h3;
+    let e = h4;
+    let f = h5;
+    let g = h6;
+    let h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (h + S1 + ch + SHA256_K[i]! + w[i]!) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0;
+    h1 = (h1 + b) >>> 0;
+    h2 = (h2 + c) >>> 0;
+    h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0;
+    h5 = (h5 + f) >>> 0;
+    h6 = (h6 + g) >>> 0;
+    h7 = (h7 + h) >>> 0;
+  }
+
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  outView.setUint32(0, h0, false);
+  outView.setUint32(4, h1, false);
+  outView.setUint32(8, h2, false);
+  outView.setUint32(12, h3, false);
+  outView.setUint32(16, h4, false);
+  outView.setUint32(20, h5, false);
+  outView.setUint32(24, h6, false);
+  outView.setUint32(28, h7, false);
+  return out;
+}
+
+function validateZstdFrameHeaderBrowser(
+  compressed: Uint8Array,
+  maxWindowBytes = 8 * 1024 * 1024,
+  maxContentBytes = 4 * 1024 * 1024
+): void {
+  if (compressed.byteLength < 5) {
+    throw new Error("Truncated Zstd frame header");
+  }
+  const magic =
+    ((compressed[0]! |
+      (compressed[1]! << 8) |
+      (compressed[2]! << 16) |
+      (compressed[3]! << 24)) >>>
+      0);
+  if (magic !== 0xfd2fb528) {
+    throw new Error(`Disallowed or invalid Zstd frame magic: 0x${magic.toString(16)}`);
+  }
+  const desc = compressed[4]!;
+  if ((desc & 0x08) !== 0) {
+    throw new Error("Invalid Zstd frame descriptor (reserved bit set)");
+  }
+  const singleSegment = ((desc >> 5) & 1) === 1;
+  const dictIdFlag = desc & 0x03;
+  const fcsFlag = desc >> 6;
+  let pos = 5;
+  if (!singleSegment) {
+    if (pos >= compressed.byteLength) {
+      throw new Error("Truncated Zstd window descriptor");
+    }
+    const wd = compressed[pos++]!;
+    const exponent = wd >> 3;
+    const mantissa = wd & 0x07;
+    const winBase = 2 ** (10 + exponent);
+    const windowSize = winBase + (winBase / 8) * mantissa;
+    if (windowSize > maxWindowBytes) {
+      throw new Error(`Zstd window size (${windowSize}B) exceeds limit (${maxWindowBytes}B)`);
+    }
+  }
+  pos += dictIdFlag === 3 ? 4 : dictIdFlag;
+  const fcsBytes = fcsFlag === 0 ? (singleSegment ? 1 : 0) : 1 << fcsFlag;
+  if (pos + fcsBytes > compressed.byteLength) {
+    throw new Error("Truncated Zstd frame content size");
+  }
+  let frameContentSize = 0n;
+  for (let i = 0; i < fcsBytes; i++) {
+    frameContentSize |= BigInt(compressed[pos + i]!) << BigInt(i * 8);
+  }
+  if (fcsFlag === 1) {
+    frameContentSize += 256n;
+  }
+  if (fcsBytes > 0 && frameContentSize > BigInt(maxContentBytes)) {
+    throw new Error(`Zstd frame content size (${frameContentSize}B) exceeds limit (${maxContentBytes}B)`);
+  }
+  if (singleSegment && frameContentSize > BigInt(maxWindowBytes)) {
+    throw new Error(`Zstd single-segment window (${frameContentSize}B) exceeds limit (${maxWindowBytes}B)`);
+  }
+}
+
+function isBlockedDeepLinkIpBrowser(rawHost: string): boolean {
+  const h = rawHost.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (h === "localhost" || h.endsWith(".localhost") || h.endsWith(".local") || h.endsWith(".internal")) {
+    return true;
+  }
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    const [a, b] = h.split(".").map(Number) as [number, number];
+    return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || a >= 224;
+  }
+  if (h.includes(":")) {
+    return h === "::" || h === "::1" || h.startsWith("fc") || h.startsWith("fd") || h.startsWith("fe80") || h.startsWith("fec0") || h.startsWith("ff") || h.startsWith("::ffff:");
+  }
+  return false;
+}
+
+function isSafeDeepLinkTargetBrowser(target: string): boolean {
+  if (!target || target.length > 2048) return false;
+  for (let i = 0; i < target.length; i++) {
+    const c = target.charCodeAt(i);
+    if (c <= 0x20 || c === 0x7f || c === 0x5c) return false;
+  }
+  const hasInstallRoute = (rawPath: string): boolean => {
+    const p = rawPath.replace(/^\/+/, "").toLowerCase();
+    const match = (route: string) =>
+      p === route || p.startsWith(`${route}/`) || p.startsWith(`${route}?`) || p.startsWith(`${route}#`);
+    return match("capp/install") || match("app/install");
+  };
+  if (target.startsWith("https://")) {
+    try {
+      const u = new URL(target);
+      if (u.protocol !== "https:" || u.username || u.password || isBlockedDeepLinkIpBrowser(u.hostname)) {
+        return false;
+      }
+      if (hasInstallRoute(u.pathname)) return false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+  let rest = "";
+  if (target.startsWith("mezon://")) rest = target.slice("mezon://".length);
+  else if (target.startsWith("mezon.ai://")) rest = target.slice("mezon.ai://".length);
+  else return false;
+  if (!rest || rest.includes("@")) return false;
+  return !hasInstallRoute(rest);
+}
+
 function defaultZstdDecompressBrowser(compressed: Uint8Array, expectedBytes: number): Uint8Array {
+  validateZstdFrameHeaderBrowser(compressed, 8 * 1024 * 1024, Math.min(expectedBytes, 4 * 1024 * 1024));
   const out = new Uint8Array(expectedBytes);
   let offset = 0;
   const dec = new Decompress((chunk) => {
@@ -472,7 +667,7 @@ export async function openMzaBrowser(
   }
 
   const requireDev = opts.requireDeveloperSig ?? true;
-  const requireReg = opts.requireRegistrySig ?? false;
+  const requireReg = opts.requireRegistrySig ?? true;
   if (requireDev) {
     const devPub = opts.trustedDeveloperKeys?.get(parsed.devKeyIdHex);
     if (!devPub || !(await verifyEd25519Browser(actualDigest, parsed.devSig, devPub))) {
@@ -528,11 +723,16 @@ export async function openMzaBrowser(
   };
 }
 
+/** @internal Test-only synchronous archive reader; verifies SHA-256 digest & chunk hashes (no Ed25519 signature check). */
 export function parseMzaBrowser(
   bytes: Uint8Array,
   zstdDecompress: (compressed: Uint8Array, maxBytes: number) => Uint8Array = defaultZstdDecompressBrowser
 ): BrowserMzaBundle {
   const parsed = parseMzaStructureBrowser(bytes);
+  const actualDigestHex = toHex(sha256BytesSync(bytes.subarray(0, parsed.tocEndOffset)));
+  if (actualDigestHex !== parsed.signedDigestHex) {
+    throw new Error("MZA signed header/TOC digest mismatch");
+  }
   const byPath = new Map(parsed.entries.map((e) => [e.path, e]));
 
   const readFile = (rawPath: string): Uint8Array => {
@@ -540,15 +740,21 @@ export function parseMzaBrowser(
     const entry = byPath.get(path);
     if (!entry) throw new Error(`Missing bundle entry: ${path}`);
     const slice = bytes.subarray(entry.chunkOffset, entry.chunkOffset + entry.compressedSize);
+    let out: Uint8Array;
     if (entry.codec === 0) {
       if (slice.byteLength !== entry.uncompressedSize) {
         throw new Error(`Size mismatch for ${path}`);
       }
-      return new Uint8Array(slice);
+      out = new Uint8Array(slice);
+    } else {
+      validateZstdFrameHeaderBrowser(slice, 8 * 1024 * 1024, Math.min(entry.uncompressedSize, 4 * 1024 * 1024));
+      out = zstdDecompress(slice, entry.uncompressedSize);
+      if (out.byteLength !== entry.uncompressedSize) {
+        throw new Error(`Zip-bomb / size mismatch for ${path}`);
+      }
     }
-    const out = zstdDecompress(slice, entry.uncompressedSize);
-    if (out.byteLength !== entry.uncompressedSize) {
-      throw new Error(`Zip-bomb / size mismatch for ${path}`);
+    if (toHex(sha256BytesSync(out)) !== entry.sha256Hex) {
+      throw new Error(`Chunk SHA-256 mismatch for '${path}'`);
     }
     return out;
   };
@@ -579,16 +785,7 @@ async function sha256HexBrowser(text: string): Promise<string> {
     const digest = await subtle.digest("SHA-256", new Uint8Array(bytes));
     return toHex(new Uint8Array(digest));
   }
-  // Fallback FNV-1a-style deterministic 256-bit digest if SubtleCrypto is unavailable.
-  const words = new Uint32Array(8);
-  for (let i = 0; i < 8; i++) words[i] = (0x811c9dc5 ^ (i * 0x9e3779b1)) >>> 0;
-  for (let i = 0; i < bytes.byteLength; i++) {
-    const lane = i & 7;
-    words[lane] = Math.imul(words[lane]! ^ bytes[i]!, 0x01000193) >>> 0;
-  }
-  return Array.from(words)
-    .map((w) => w.toString(16).padStart(8, "0"))
-    .join("");
+  return toHex(sha256BytesSync(bytes));
 }
 
 export interface BrowserCapabilityDelegates {
@@ -615,6 +812,7 @@ export class BrowserCappHost {
   private kvBytes = 0;
   private readonly kvQuotaBytes: number;
   private readonly gestures = new Map<bigint, number>();
+  private readonly chatTimestamps: number[] = [];
   private readonly audioMeterSubscriptions = new Map<number, number>();
   private readonly remoteVideoSubscriptions = new Map<number, number>();
   private readonly voiceSessionSubscriptions = new Map<number, number>();
@@ -961,9 +1159,24 @@ export class BrowserCappHost {
             break;
           }
           if (msg.methodId === 4) {
+            if (!this.consumeGestureToken(msg.userGestureToken)) {
+              throw Object.assign(new Error("Valid user_gesture_token required for openDeepLink"), {
+                statusCode: CapStatus.GESTURE_REQUIRED,
+              });
+            }
+            const now = Date.now();
+            while (this.chatTimestamps.length > 0 && now - this.chatTimestamps[0]! > 10_000) {
+              this.chatTimestamps.shift();
+            }
+            if (this.chatTimestamps.length >= 5) {
+              throw Object.assign(new Error("Chat rate limit exceeded"), {
+                statusCode: CapStatus.RATE_LIMITED,
+              });
+            }
+            this.chatTimestamps.push(now);
             const target = typeof payload.target === "string" ? payload.target.trim() : "";
-            if (!target) {
-              throw Object.assign(new Error("Deep link target required"), {
+            if (!isSafeDeepLinkTargetBrowser(target)) {
+              throw Object.assign(new Error("Invalid or disallowed deep link target"), {
                 statusCode: CapStatus.INVALID_ARGS,
               });
             }
@@ -1082,11 +1295,12 @@ export class BrowserCappHost {
               }
               const audio = payload.audio !== false;
               const video = Boolean(payload.video);
+              const failClosed = Boolean(this.delegates.voiceRoom);
               if (audio) {
-                await this.ensureMediaPermission("audio", "Join voice room with microphone audio", false);
+                await this.ensureMediaPermission("audio", "Join voice room with microphone audio", failClosed);
               }
               if (video) {
-                await this.ensureMediaPermission("camera", "Join voice room with camera video", false);
+                await this.ensureMediaPermission("camera", "Join voice room with camera video", failClosed);
               }
               const next = this.delegates.voiceRoom
                 ? await this.delegates.voiceRoom.join({ roomKey, audio, video })
@@ -1123,10 +1337,11 @@ export class BrowserCappHost {
                   statusCode: CapStatus.INVALID_ARGS,
                 });
               }
+              const failClosed = Boolean(this.delegates.voiceRoom);
               if (enabled && msg.methodId === 7) {
-                await this.ensureMediaPermission("audio", "Enable microphone in voice room", false);
+                await this.ensureMediaPermission("audio", "Enable microphone in voice room", failClosed);
               } else if (enabled && msg.methodId === 8) {
-                await this.ensureMediaPermission("camera", "Enable camera in voice room", false);
+                await this.ensureMediaPermission("camera", "Enable camera in voice room", failClosed);
               }
               let next: VoiceSessionSnapshot;
               if (this.delegates.voiceRoom) {

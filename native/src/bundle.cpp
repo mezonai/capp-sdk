@@ -504,6 +504,10 @@ std::vector<uint8_t> MzaReader::read_file(std::string_view raw_path) const {
         if (!dstream) throw BundleError("ZSTD_createDStream failed");
         size_t init_res = ZSTD_initDStream(dstream.get());
         if (ZSTD_isError(init_res)) throw BundleError("Zstd init failed");
+        size_t win_res = ZSTD_DCtx_setParameter(dstream.get(), ZSTD_d_windowLogMax, 23);
+        if (ZSTD_isError(win_res)) {
+            throw BundleError(std::string("Zstd windowLogMax failed: ") + ZSTD_getErrorName(win_res));
+        }
 
         ZSTD_inBuffer zin{slice, entry.compressed_size, 0};
         std::vector<uint8_t> scratch(64 * 1024);

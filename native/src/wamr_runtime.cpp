@@ -233,7 +233,10 @@ void validate_wasm_module_limits(
     }
 
     size_t pos = 8;
-    bool seen_memory_section = false;
+    bool seen_sections[13] = {false};
+    static constexpr uint32_t kMaxWasmTables = 4;
+    static constexpr uint64_t kMaxWasmTableElements = 65536;
+    uint64_t total_table_entries = 0;
     while (pos < len) {
         uint8_t sec_id = bytes[pos++];
         uint32_t sec_len = read_leb_u32(bytes, len, pos);
@@ -241,14 +244,113 @@ void validate_wasm_module_limits(
             throw std::runtime_error("Wasm section length exceeds binary size");
         }
         size_t sec_end = pos + sec_len;
+        if (sec_id >= 1 && sec_id <= 12) {
+            if (seen_sections[sec_id]) {
+                throw std::runtime_error("Duplicate Wasm section " + std::to_string(sec_id));
+            }
+            seen_sections[sec_id] = true;
+        }
         if (sec_id == 8) {  // Start section
             throw std::runtime_error("Wasm start section (section 8) is forbidden; use capp_mount");
         }
-        if (sec_id == 5) {  // Memory section
-            if (seen_memory_section) {
-                throw std::runtime_error("Duplicate Wasm memory section");
+        if (sec_id == 2) {  // Import section
+            size_t ip = pos;
+            uint32_t count = read_leb_u32(bytes, sec_end, ip);
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t mod_len = read_leb_u32(bytes, sec_end, ip);
+                if (mod_len > sec_end - ip) {
+                    throw std::runtime_error("Truncated Wasm import module name");
+                }
+                ip += mod_len;
+                uint32_t field_len = read_leb_u32(bytes, sec_end, ip);
+                if (field_len > sec_end - ip) {
+                    throw std::runtime_error("Truncated Wasm import field name");
+                }
+                ip += field_len;
+                if (ip >= sec_end) {
+                    throw std::runtime_error("Truncated Wasm import kind");
+                }
+                uint8_t kind = bytes[ip++];
+                switch (kind) {
+                    case 0:  // function
+                        (void)read_leb_u32(bytes, sec_end, ip);
+                        break;
+                    case 1:  // table
+                    case 2:  // memory
+                        throw std::runtime_error("Imported Wasm tables/memories are forbidden");
+                    case 3:  // global (valtype + mutability)
+                        if (sec_end - ip < 2) {
+                            throw std::runtime_error("Truncated Wasm global import");
+                        }
+                        ip += 2;
+                        break;
+                    case 4:  // tag (attribute + type_idx)
+                        if (ip >= sec_end) {
+                            throw std::runtime_error("Truncated Wasm tag import");
+                        }
+                        ++ip;
+                        (void)read_leb_u32(bytes, sec_end, ip);
+                        break;
+                    default:
+                        throw std::runtime_error("Unsupported Wasm import kind");
+                }
             }
-            seen_memory_section = true;
+            if (ip != sec_end) {
+                throw std::runtime_error("Trailing bytes in Wasm import section");
+            }
+        }
+        if (sec_id == 4) {  // Table section (tabletype := reftype limits)
+            size_t tp = pos;
+            uint32_t count = read_leb_u32(bytes, sec_end, tp);
+            if (count > kMaxWasmTables) {
+                throw std::runtime_error("Wasm table count exceeds ceiling (" +
+                                         std::to_string(count) + " > " +
+                                         std::to_string(kMaxWasmTables) + ")");
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                if (tp >= sec_end) {
+                    throw std::runtime_error("Truncated Wasm table reftype");
+                }
+                uint8_t reftype = bytes[tp++];
+                if (reftype != 0x70u && reftype != 0x6Fu) {
+                    throw std::runtime_error("Unsupported Wasm table reftype");
+                }
+                if (tp >= sec_end) {
+                    throw std::runtime_error("Truncated Wasm table limits");
+                }
+                uint8_t flags = bytes[tp++];
+                if ((flags & ~0x01u) != 0) {
+                    throw std::runtime_error("Unsupported Wasm table flags");
+                }
+                uint32_t init_entries = read_leb_u32(bytes, sec_end, tp);
+                uint32_t effective_entries = init_entries;
+                if (flags & 0x01u) {
+                    uint32_t max_entries = read_leb_u32(bytes, sec_end, tp);
+                    if (max_entries < init_entries) {
+                        throw std::runtime_error("Wasm table max entries < initial entries");
+                    }
+                    if (max_entries > kMaxWasmTableElements) {
+                        throw std::runtime_error("Wasm table max entries exceeds ceiling (" +
+                                                 std::to_string(max_entries) + " > " +
+                                                 std::to_string(kMaxWasmTableElements) + ")");
+                    }
+                    effective_entries = max_entries;
+                }
+                if (init_entries > kMaxWasmTableElements) {
+                    throw std::runtime_error("Wasm table initial entries exceeds ceiling (" +
+                                             std::to_string(init_entries) + " > " +
+                                             std::to_string(kMaxWasmTableElements) + ")");
+                }
+                total_table_entries += effective_entries;
+                if (total_table_entries > kMaxWasmTableElements) {
+                    throw std::runtime_error("Cumulative Wasm table entries exceed ceiling");
+                }
+            }
+            if (tp != sec_end) {
+                throw std::runtime_error("Trailing bytes in Wasm table section");
+            }
+        }
+        if (sec_id == 5) {  // Memory section
             size_t sp = pos;
             uint32_t count = read_leb_u32(bytes, sec_end, sp);
             if (count > 1) {

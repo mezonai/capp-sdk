@@ -2597,18 +2597,88 @@
             method: init.method || "GET",
             headers: init.headers || undefined,
             body: init.body !== undefined ? String(init.body) : undefined,
+            redirect: "manual",
+            credentials: "omit",
           });
+          if (resp.type === "opaqueredirect" || (resp.status >= 300 && resp.status < 400)) {
+            replyErr(CapStatus.SSRF_BLOCKED, "Blocked redirect response in emulator");
+            break;
+          }
+          const MAX_EMU_NET_BYTES = 2 * 1024 * 1024;
+          const clHeader = resp.headers.get("content-length");
+          if (clHeader && Number(clHeader) > MAX_EMU_NET_BYTES) {
+            replyErr(CapStatus.QUOTA_EXCEEDED, "Response body exceeds 2 MiB limit");
+            break;
+          }
+          let body = "";
+          if (resp.body && typeof resp.body.getReader === "function") {
+            const reader = resp.body.getReader();
+            const chunks = [];
+            let totalBytes = 0;
+            let tooLarge = false;
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value) {
+                totalBytes += value.byteLength;
+                if (totalBytes > MAX_EMU_NET_BYTES) {
+                  tooLarge = true;
+                  await reader.cancel().catch(() => {});
+                  break;
+                }
+                chunks.push(value);
+              }
+            }
+            if (tooLarge) {
+              replyErr(CapStatus.QUOTA_EXCEEDED, "Response body exceeds 2 MiB limit");
+              break;
+            }
+            const merged = new Uint8Array(totalBytes);
+            let off = 0;
+            for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+            body = new TextDecoder("utf-8", { fatal: false }).decode(merged);
+          } else {
+            body = await resp.text();
+            if (new TextEncoder().encode(body).byteLength > MAX_EMU_NET_BYTES) {
+              replyErr(CapStatus.QUOTA_EXCEEDED, "Response body exceeds 2 MiB limit");
+              break;
+            }
+          }
           const headers = {};
           resp.headers.forEach((v, k) => { headers[k.toLowerCase()] = v; });
-          const body = await resp.text();
           replyOk({ status: resp.status, headers, body });
           break;
         }
         case CapId.CHAT: {
           if (msg.methodId === 1) { replyOk(Boolean(caps.chat_card_post)); break; }
           if (msg.methodId === 4) {
+            if (!consumeGestureToken(msg.userGestureToken)) {
+              replyErr(CapStatus.GESTURE_REQUIRED, "Valid user gesture token required for openDeepLink");
+              break;
+            }
             const target = String(payload.target ?? "").trim();
-            if (!target) { replyErr(CapStatus.INVALID_ARGS, "Deep link target required"); break; }
+            const isSafeTarget = (() => {
+              if (!target || target.length > 2048 || /[\x00-\x20\x7f\\]/.test(target)) return false;
+              const hasInstall = (p) => {
+                const low = p.replace(/^\/+/, "").toLowerCase();
+                const m = (r) => low === r || low.startsWith(`${r}/`) || low.startsWith(`${r}?`) || low.startsWith(`${r}#`);
+                return m("capp/install") || m("app/install");
+              };
+              if (target.startsWith("https://")) {
+                try {
+                  const tu = new URL(target);
+                  return tu.protocol === "https:" && !tu.username && !tu.password && !hasInstall(tu.pathname);
+                } catch {
+                  return false;
+                }
+              }
+              if (target.startsWith("mezon://") || target.startsWith("mezon.ai://")) {
+                const rest = target.startsWith("mezon://") ? target.slice(8) : target.slice(11);
+                return Boolean(rest) && !rest.includes("@") && !hasInstall(rest);
+              }
+              return false;
+            })();
+            if (!isSafeTarget) { replyErr(CapStatus.INVALID_ARGS, "Invalid or disallowed deep link target"); break; }
             appendChatCard("DEEP LINK", target);
             replyOk({ ok: true, target });
             break;
