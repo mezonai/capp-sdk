@@ -1,0 +1,29 @@
+{
+  "id": "ai.mezon.token-tip",
+  "version": "1.0.0",
+  "version_code": 1,
+  "sdk_api_version": 1,
+  "min_host_version": "2.4.0",
+  "ui_mode": "retained",
+  "entry": "dist/app.wasm",
+  "requested_tier": "standard",
+  "capabilities": {
+    "kv_local_quota_mb": 2,
+    "auth_audiences": [],
+    "network_allowlist": [],
+    "image_proxy_allowlist": [],
+    "chat_card_post": true,
+    "sfu_audio_meter": false,
+    "payments": false,
+    "camera": true,
+    "audio": true,
+    "wallet_send_token": true
+  },
+  "assets": {
+    "icon": "assets/icon.png"
+  },
+  "integrity": {
+    "hash_algorithm": "sha256",
+    "wasm_compute": null
+  }
+}

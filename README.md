@@ -140,6 +140,9 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 | [Counter C](examples/counter-c/README.md) | C | Freestanding single-header `mezon_capp.h` counter with KV persistence and gesture-gated chat card posting. |
 | [Team Poll & Voting](examples/team-poll/README.md) | Rust | `<scrollList>`, `<switch>`, `<modal>`, `<image src="asset://...">`, `<icon>`, IME-safe `<input>`, KV, EdDSA JWT auth + HTTPS sync, and chat cards. |
 | [Chess Match](examples/chess-match/README.md) | Rust | Full turn-based chess rules, host-session auto-login + 401 refresh, 1500 ms timer polling, remote `<videoTile>`, and private SFU voice room controls. |
+| [WebGL 3D Stage](examples/webgl-stage/README.md) | WebGL (HTML) | Self-contained `"ui_mode": "webview"` (`presentation: "stage"`) 3D scene with custom GLSL shaders, orbit/zoom controls, and Canvas2D fallback. |
+| [IMS Face Check-in](examples/ims-checkin/README.md) | Rust | Retained-mode NCC IMS Face-ID check-in (`ims-api.nccsoft.vn`) with gesture-gated camera capture (`media://`), auto-login/401 refresh, low-confidence modal, and chat cards. |
+| [Token Tip & Permissions](examples/token-tip/README.md) | Rust | Demonstrates `CapId::Permissions` (`camera`, `audio`, `wallet.send_token`) host approval dialogs and `CapId::Wallet` token transfers with mandatory per-tx confirmation. |
 
 ---
 

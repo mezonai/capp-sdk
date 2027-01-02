@@ -280,4 +280,38 @@ test("validateManifest normalizes sfu_remote_video and enforces TIER_CEILINGS.ma
       ),
     ManifestValidationError
   );
+
+  const permsOmitted = validateManifest(sampleManifest());
+  assert.equal(permsOmitted.capabilities.camera, false);
+  assert.equal(permsOmitted.capabilities.audio, false);
+  assert.equal(permsOmitted.capabilities.wallet_send_token, false);
+
+  const permsEnabled = validateManifest(
+    sampleManifest({
+      capabilities: {
+        ...sampleManifest().capabilities,
+        camera: true,
+        audio: true,
+        wallet_send_token: true,
+      },
+    })
+  );
+  assert.equal(permsEnabled.capabilities.camera, true);
+  assert.equal(permsEnabled.capabilities.audio, true);
+  assert.equal(permsEnabled.capabilities.wallet_send_token, true);
+
+  for (const field of ["camera", "audio", "wallet_send_token"] as const) {
+    assert.throws(
+      () =>
+        validateManifest(
+          sampleManifest({
+            capabilities: {
+              ...sampleManifest().capabilities,
+              [field]: "yes" as never,
+            },
+          })
+        ),
+      ManifestValidationError
+    );
+  }
 });

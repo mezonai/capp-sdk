@@ -648,4 +648,191 @@ void WebViewStageGuard::close_stage(std::string_view instance_id) {
     }
 }
 
+bool PermissionPolicyGuard::is_declared(PermissionScope scope) const {
+    switch (scope) {
+        case PermissionScope::Camera: return camera_declared_;
+        case PermissionScope::Audio: return audio_declared_;
+        case PermissionScope::WalletSendToken: return wallet_declared_;
+    }
+    return false;
+}
+
+PermissionStatus PermissionPolicyGuard::status(PermissionScope scope) const {
+    if (!is_declared(scope)) return PermissionStatus::Undeclared;
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = grants_.find(static_cast<int>(scope));
+    if (it == grants_.end()) return PermissionStatus::Prompt;
+    return it->second.first;
+}
+
+PermissionGrantMode PermissionPolicyGuard::mode(PermissionScope scope) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = grants_.find(static_cast<int>(scope));
+    if (it == grants_.end()) return PermissionGrantMode::Denied;
+    return it->second.second;
+}
+
+void PermissionPolicyGuard::set_grant(PermissionScope scope, bool granted, PermissionGrantMode mode_in) {
+    if (!is_declared(scope)) {
+        throw PolicyError(PolicyError::Kind::Denied,
+                          std::string("Permission scope '") + permission_scope_str(scope) +
+                              "' is not declared in manifest");
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    if (granted) {
+        PermissionGrantMode eff = (mode_in == PermissionGrantMode::Always)
+                                      ? PermissionGrantMode::Always
+                                      : PermissionGrantMode::Once;
+        grants_[static_cast<int>(scope)] = {PermissionStatus::Granted, eff};
+    } else {
+        grants_[static_cast<int>(scope)] = {PermissionStatus::Denied, PermissionGrantMode::Denied};
+    }
+}
+
+void PermissionPolicyGuard::revoke(PermissionScope scope) {
+    if (!is_declared(scope)) {
+        throw PolicyError(PolicyError::Kind::Denied,
+                          std::string("Permission scope '") + permission_scope_str(scope) +
+                              "' is not declared in manifest");
+    }
+    std::lock_guard<std::mutex> lock(mu_);
+    grants_.erase(static_cast<int>(scope));
+}
+
+void PermissionPolicyGuard::consume_if_once(PermissionScope scope) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = grants_.find(static_cast<int>(scope));
+    if (it != grants_.end() &&
+        it->second.first == PermissionStatus::Granted &&
+        it->second.second == PermissionGrantMode::Once) {
+        grants_.erase(it);
+    }
+}
+
+void WalletPolicyGuard::validate_transfer_params(const WalletTransferParams& p) const {
+    if (!enabled_) {
+        throw PolicyError(PolicyError::Kind::Denied, "wallet_send_token disabled in manifest");
+    }
+    if (p.recipient_id.empty() || p.recipient_id.size() > 128) {
+        throw PolicyError(PolicyError::Kind::Denied, "Invalid wallet recipientId");
+    }
+    for (unsigned char ch : p.recipient_id) {
+        if (ch < 0x20 || ch == 0x7f) {
+            throw PolicyError(PolicyError::Kind::Denied, "Invalid control character in recipientId");
+        }
+    }
+    if (p.amount.empty() || p.amount.size() > 18 || p.amount[0] < '1' || p.amount[0] > '9') {
+        throw PolicyError(PolicyError::Kind::Denied, "amount must be a positive base-10 integer string");
+    }
+    for (unsigned char ch : p.amount) {
+        if (ch < '0' || ch > '9') {
+            throw PolicyError(PolicyError::Kind::Denied, "amount must be a positive base-10 integer string");
+        }
+    }
+    if (p.token.size() < 2 || p.token.size() > 16) {
+        throw PolicyError(PolicyError::Kind::Denied, "Invalid token symbol");
+    }
+    for (unsigned char ch : p.token) {
+        bool ok = (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_' || ch == '-';
+        if (!ok) {
+            throw PolicyError(PolicyError::Kind::Denied, "Invalid token symbol");
+        }
+    }
+    if (p.memo.size() > 256) {
+        throw PolicyError(PolicyError::Kind::Denied, "Wallet memo exceeds 256 characters");
+    }
+    if (p.idempotency_key.empty() || p.idempotency_key.size() > 128) {
+        throw PolicyError(PolicyError::Kind::Denied, "Invalid wallet idempotencyKey");
+    }
+    if ((platform_ == HostPlatformKind::Ios || platform_ == HostPlatformKind::Android) &&
+        p.purpose == WalletTransferPurpose::DigitalGood) {
+        throw PolicyError(PolicyError::Kind::Denied,
+                          "Mobile store compliance requires store billing for digital_good purchases");
+    }
+}
+
+std::string WalletPolicyGuard::fingerprint(const WalletTransferParams& p) const {
+    return p.recipient_id + "|" + p.amount + "|" + p.token + "|" +
+           wallet_purpose_str(p.purpose) + "|" + p.memo;
+}
+
+std::optional<WalletTransferReceipt> WalletPolicyGuard::find_cached_receipt(
+    const WalletTransferParams& p) const {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = receipts_.find(p.idempotency_key);
+    if (it == receipts_.end()) return std::nullopt;
+    if (it->second.first != fingerprint(p)) {
+        throw PolicyError(PolicyError::Kind::Denied,
+                          "Idempotency key reused with mismatched wallet transfer parameters");
+    }
+    WalletTransferReceipt r = it->second.second;
+    r.cached = true;
+    return r;
+}
+
+WalletTransferReceipt WalletPolicyGuard::record_confirmed_transfer(
+    const WalletTransferParams& params,
+    const std::string& tx_id_override,
+    const std::string& tx_hash_override,
+    uint64_t timestamp_ms_override) {
+    validate_transfer_params(params);
+    std::string fp = fingerprint(params);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = receipts_.find(params.idempotency_key);
+    if (it != receipts_.end()) {
+        if (it->second.first != fp) {
+            throw PolicyError(PolicyError::Kind::Denied,
+                              "Idempotency key reused with mismatched wallet transfer parameters");
+        }
+        WalletTransferReceipt r = it->second.second;
+        r.cached = true;
+        return r;
+    }
+    uint64_t now_ms = timestamp_ms_override > 0
+        ? timestamp_ms_override
+        : static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count());
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count();
+    std::string tx_id = tx_id_override.empty() ? ("tx_wallet_" + std::to_string(ns)) : tx_id_override;
+    std::string tx_hash = tx_hash_override;
+    if (tx_hash.empty()) {
+        std::string material = tx_id + "|" + fp;
+        auto digest = sha256_bytes(reinterpret_cast<const uint8_t*>(material.data()), material.size());
+        tx_hash = "0x" + hex_encode(digest.data(), digest.size());
+    }
+    WalletTransferReceipt receipt{tx_id, tx_hash, params, now_ms, false};
+    receipts_.emplace(params.idempotency_key, std::make_pair(std::move(fp), receipt));
+    return receipt;
+}
+
+WalletTransferReceipt WalletPolicyGuard::authorize_transfer(
+    ChatGestureGuard& gesture_guard,
+    PermissionPolicyGuard& permissions,
+    uint64_t gesture_token,
+    const WalletTransferParams& params,
+    bool user_confirmed,
+    const std::string& tx_id_override,
+    const std::string& tx_hash_override) {
+    validate_transfer_params(params);
+    gesture_guard.consume_gesture_token(gesture_token);
+    if (permissions.status(PermissionScope::WalletSendToken) != PermissionStatus::Granted) {
+        throw PolicyError(PolicyError::Kind::Denied, "wallet.send_token permission not granted");
+    }
+    if (auto cached = find_cached_receipt(params)) {
+        permissions.consume_if_once(PermissionScope::WalletSendToken);
+        return *cached;
+    }
+    if (!user_confirmed) {
+        permissions.consume_if_once(PermissionScope::WalletSendToken);
+        throw PolicyError(PolicyError::Kind::Denied, "User cancelled wallet transfer confirmation");
+    }
+    auto receipt = record_confirmed_transfer(params, tx_id_override, tx_hash_override, 0);
+    permissions.consume_if_once(PermissionScope::WalletSendToken);
+    return receipt;
+}
+
 }  // namespace mezon::capp

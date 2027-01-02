@@ -18,6 +18,7 @@ struct MzaHostHandle {
     mutable std::recursive_mutex mu;
     std::unique_ptr<mezon::capp::CappHost> host;
     std::optional<std::string> initial_web_app_data;
+    std::optional<std::string> initial_permission_grants_json;
     mezon::capp::HostPlatformKind platform = mezon::capp::HostPlatformKind::Desktop;
     uint8_t require_developer_sig = 0;
     uint8_t require_registry_sig = 0;
@@ -124,6 +125,7 @@ int32_t load_bundle_impl(
     cfg.trusted_developer_keys = req_dev ? &dev_keys : nullptr;
     cfg.trusted_registry_keys = req_reg ? &reg_keys : nullptr;
     cfg.initial_web_app_data = handle->initial_web_app_data;
+    cfg.initial_permission_grants_json = handle->initial_permission_grants_json;
     cfg.platform = handle->platform;
 
     if (kv_db_path && *kv_db_path) {
@@ -654,6 +656,7 @@ int32_t mza_host_set_platform(MzaHostHandle* handle, uint8_t platform_kind) {
     }
     if (handle->host) {
         handle->host->payments.set_platform(handle->platform);
+        handle->host->wallet.set_platform(handle->platform);
     }
     return 0;
 }
@@ -735,6 +738,112 @@ int32_t mza_host_resolve_payment_response(
     }
     try {
         handle->host->resolve_payment_response(req_id, cap_status, raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+int32_t mza_host_set_permission_grants_json(MzaHostHandle* handle, const char* grants_json) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    const char* raw = grants_json ? grants_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid grants_json UTF-8";
+        return -1;
+    }
+    try {
+        auto parsed = mezon::capp::parse_json(raw);
+        if (!parsed.is_object()) {
+            handle->last_error = "grants_json must be a JSON object";
+            return -1;
+        }
+        handle->initial_permission_grants_json = std::string(raw);
+        if (handle->host) {
+            handle->host->set_permission_grants_json(raw);
+        }
+        handle->last_error.clear();
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+char* mza_host_take_pending_permission_requests_json(MzaHostHandle* handle) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
+    try {
+        return alloc_c_string(handle->host->take_pending_permission_requests_json().dump(false));
+    } catch (...) {
+        return alloc_c_string("[]");
+    }
+}
+
+int32_t mza_host_resolve_permission_response(
+    MzaHostHandle* handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char* response_json) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = response_json ? response_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid response_json UTF-8";
+        try {
+            handle->host->resolve_permission_response(
+                req_id,
+                mezon::capp::cap_status::HOST_ERROR,
+                R"({"error":"invalid_response_encoding"})");
+        } catch (...) {
+        }
+        return -1;
+    }
+    try {
+        handle->host->resolve_permission_response(req_id, cap_status, raw);
+        return 0;
+    } catch (const std::exception& e) {
+        handle->last_error = e.what();
+        return -1;
+    }
+}
+
+char* mza_host_take_pending_wallet_requests_json(MzaHostHandle* handle) {
+    if (!handle) return nullptr;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) return nullptr;
+    try {
+        return alloc_c_string(handle->host->take_pending_wallet_requests_json().dump(false));
+    } catch (...) {
+        return alloc_c_string("[]");
+    }
+}
+
+int32_t mza_host_resolve_wallet_response(
+    MzaHostHandle* handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char* response_json) {
+    if (!handle) return -1;
+    std::lock_guard<std::recursive_mutex> lock(handle->mu);
+    if (!handle->host) { handle->last_error = "Host not initialized"; return -1; }
+    const char* raw = response_json ? response_json : "{}";
+    if (!mezon::capp::is_valid_utf8(reinterpret_cast<const uint8_t*>(raw), std::strlen(raw))) {
+        handle->last_error = "Invalid response_json UTF-8";
+        try {
+            handle->host->resolve_wallet_response(
+                req_id,
+                mezon::capp::cap_status::HOST_ERROR,
+                R"({"error":"invalid_response_encoding"})");
+        } catch (...) {
+        }
+        return -1;
+    }
+    try {
+        handle->host->resolve_wallet_response(req_id, cap_status, raw);
         return 0;
     } catch (const std::exception& e) {
         handle->last_error = e.what();

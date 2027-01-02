@@ -40,6 +40,7 @@ struct HostLaunchConfig {
     std::optional<std::string> kv_db_path;
     std::optional<std::array<uint8_t, 32>> kv_dek;
     std::optional<std::string> initial_web_app_data;
+    std::optional<std::string> initial_permission_grants_json;
     HostPlatformKind platform = HostPlatformKind::Desktop;
 };
 
@@ -99,11 +100,27 @@ struct PendingPaymentRequest {
     uint64_t gesture_token = 0;
 };
 
+struct PendingPermissionRequest {
+    uint32_t req_id = 0;
+    PermissionScope scope = PermissionScope::Camera;
+    std::string reason;
+    uint64_t gesture_token = 0;
+};
+
+struct PendingWalletTransferRequest {
+    uint32_t req_id = 0;
+    WalletTransferParams params;
+    PermissionStatus permission_status = PermissionStatus::Prompt;
+    uint64_t gesture_token = 0;
+};
+
 JsonValue active_video_tile_binding_to_json(const ActiveVideoTileBinding& b);
 JsonValue pending_net_request_to_json(const PendingNetRequest& r);
 JsonValue pending_auth_request_to_json(const PendingAuthRequest& r);
 JsonValue pending_media_command_to_json(const PendingMediaCommand& c);
 JsonValue pending_payment_request_to_json(const PendingPaymentRequest& p);
+JsonValue pending_permission_request_to_json(const PendingPermissionRequest& r);
+JsonValue pending_wallet_request_to_json(const PendingWalletTransferRequest& r);
 
 class CappHost {
 public:
@@ -116,6 +133,8 @@ public:
     ChatGestureGuard chat;
     MediaPolicyGuard media;
     PaymentsPolicyGuard payments;
+    PermissionPolicyGuard permissions;
+    WalletPolicyGuard wallet;
     std::optional<WasmComputeEngine> wasm_engine;
     std::string auth_public_key_hex;
     std::vector<JsonValue> posted_cards;
@@ -166,6 +185,13 @@ public:
     std::vector<PendingPaymentRequest> take_pending_payment_requests();
     JsonValue take_pending_payment_requests_json();
     void resolve_payment_response(uint32_t req_id, uint16_t status, const std::string& response_json);
+    void set_permission_grants_json(const std::string& grants_json);
+    std::vector<PendingPermissionRequest> take_pending_permission_requests();
+    JsonValue take_pending_permission_requests_json();
+    void resolve_permission_response(uint32_t req_id, uint16_t status, const std::string& response_json);
+    std::vector<PendingWalletTransferRequest> take_pending_wallet_requests();
+    JsonValue take_pending_wallet_requests_json();
+    void resolve_wallet_response(uint32_t req_id, uint16_t status, const std::string& response_json);
     void set_voice_session_json(const std::string& snapshot_json);
     void sync_clock(uint64_t elapsed_ms);
     int32_t tick_timers(uint64_t elapsed_ms);
@@ -205,6 +231,11 @@ private:
                 manifest.capabilities.sfu_remote_video,
                 manifest.capabilities.sfu_voice_room),
           payments(manifest.capabilities.payments, platform_in),
+          permissions(manifest.capabilities.camera || manifest.capabilities.sfu_voice_room,
+                      manifest.capabilities.audio || manifest.capabilities.sfu_audio_meter ||
+                          manifest.capabilities.sfu_voice_room,
+                      manifest.capabilities.wallet_send_token),
+          wallet(manifest.capabilities.wallet_send_token, platform_in),
           wasm_engine(std::move(wasm_in)),
           auth_public_key_hex(std::move(auth_pub_in)),
           host_user_id_(std::move(user_id_in)),
@@ -229,6 +260,10 @@ private:
     std::unordered_set<uint32_t> in_flight_media_reqs_;
     std::vector<PendingPaymentRequest> pending_payment_requests_;
     std::unordered_map<uint32_t, InFlightPayment> in_flight_payment_reqs_;
+    std::vector<PendingPermissionRequest> pending_permission_requests_;
+    std::unordered_map<uint32_t, PendingPermissionRequest> in_flight_permission_reqs_;
+    std::vector<PendingWalletTransferRequest> pending_wallet_requests_;
+    std::unordered_map<uint32_t, PendingWalletTransferRequest> in_flight_wallet_reqs_;
     std::unordered_map<uint32_t, uint32_t> voice_session_subscriptions_;
     std::string voice_session_json_ =
         R"({"state":"disconnected","roomKey":null,"localMicEnabled":false,"localCameraEnabled":false,"localScreenEnabled":false,"participants":[]})";

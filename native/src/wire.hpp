@@ -239,6 +239,8 @@ inline constexpr uint16_t MEDIA = 5;
 inline constexpr uint16_t PAYMENTS = 6;
 inline constexpr uint16_t LOG = 7;
 inline constexpr uint16_t COMPUTE = 8;
+inline constexpr uint16_t PERMISSIONS = 9;
+inline constexpr uint16_t WALLET = 10;
 }  // namespace cap_id
 
 namespace cap_status {

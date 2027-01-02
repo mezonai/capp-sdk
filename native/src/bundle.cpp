@@ -248,6 +248,18 @@ CappManifest manifest_from_json(const JsonValue& v) {
     if (const auto* b = caps->get("sfu_remote_video")) m.capabilities.sfu_remote_video = b->as_bool();
     if (const auto* b = caps->get("sfu_voice_room")) m.capabilities.sfu_voice_room = b->as_bool();
     if (const auto* b = caps->get("payments")) m.capabilities.payments = b->as_bool();
+    if (const auto* b = caps->get("camera")) {
+        if (!b->is_bool()) throw BundleError("capabilities.camera must be boolean");
+        m.capabilities.camera = b->as_bool();
+    }
+    if (const auto* b = caps->get("audio")) {
+        if (!b->is_bool()) throw BundleError("capabilities.audio must be boolean");
+        m.capabilities.audio = b->as_bool();
+    }
+    if (const auto* b = caps->get("wallet_send_token")) {
+        if (!b->is_bool()) throw BundleError("capabilities.wallet_send_token must be boolean");
+        m.capabilities.wallet_send_token = b->as_bool();
+    }
 
     if (const auto* assets = v.get("assets"); assets && !assets->is_null()) {
         if (!assets->is_object()) throw BundleError("manifest.assets must be object");
@@ -317,6 +329,9 @@ JsonValue manifest_to_json(const CappManifest& m) {
     caps.set("sfu_remote_video", JsonValue(m.capabilities.sfu_remote_video));
     caps.set("sfu_voice_room", JsonValue(m.capabilities.sfu_voice_room));
     caps.set("payments", JsonValue(m.capabilities.payments));
+    caps.set("camera", JsonValue(m.capabilities.camera));
+    caps.set("audio", JsonValue(m.capabilities.audio));
+    caps.set("wallet_send_token", JsonValue(m.capabilities.wallet_send_token));
     obj.set("capabilities", std::move(caps));
 
     if (m.assets.has_value()) {

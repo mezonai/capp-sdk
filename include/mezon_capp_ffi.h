@@ -141,6 +141,21 @@ int32_t mza_host_resolve_payment_response(
     uint16_t cap_status,
     const char *response_json
 );
+int32_t mza_host_set_permission_grants_json(MzaHostHandle *handle, const char *grants_json);
+char *mza_host_take_pending_permission_requests_json(MzaHostHandle *handle);
+int32_t mza_host_resolve_permission_response(
+    MzaHostHandle *handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char *response_json
+);
+char *mza_host_take_pending_wallet_requests_json(MzaHostHandle *handle);
+int32_t mza_host_resolve_wallet_response(
+    MzaHostHandle *handle,
+    uint32_t req_id,
+    uint16_t cap_status,
+    const char *response_json
+);
 
 uint8_t *mza_host_read_asset(MzaHostHandle *handle, const char *asset_path, size_t *out_len);
 void mza_host_bytes_free(uint8_t *ptr, size_t len);

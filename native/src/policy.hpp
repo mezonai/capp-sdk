@@ -169,6 +169,137 @@ private:
     std::unordered_map<std::string, std::string> completed_receipts_;
 };
 
+enum class PermissionScope { Camera, Audio, WalletSendToken };
+enum class PermissionStatus { Undeclared, Prompt, Granted, Denied };
+enum class PermissionGrantMode { Once, Always, Denied };
+
+inline const char* permission_scope_str(PermissionScope s) {
+    switch (s) {
+        case PermissionScope::Camera: return "camera";
+        case PermissionScope::Audio: return "audio";
+        case PermissionScope::WalletSendToken: return "wallet.send_token";
+    }
+    return "camera";
+}
+
+inline std::optional<PermissionScope> parse_permission_scope(std::string_view s) {
+    if (s == "camera") return PermissionScope::Camera;
+    if (s == "audio") return PermissionScope::Audio;
+    if (s == "wallet.send_token") return PermissionScope::WalletSendToken;
+    return std::nullopt;
+}
+
+inline const char* permission_status_str(PermissionStatus s) {
+    switch (s) {
+        case PermissionStatus::Undeclared: return "undeclared";
+        case PermissionStatus::Prompt: return "prompt";
+        case PermissionStatus::Granted: return "granted";
+        case PermissionStatus::Denied: return "denied";
+    }
+    return "undeclared";
+}
+
+inline const char* permission_mode_str(PermissionGrantMode m) {
+    switch (m) {
+        case PermissionGrantMode::Once: return "once";
+        case PermissionGrantMode::Always: return "always";
+        case PermissionGrantMode::Denied: return "denied";
+    }
+    return "denied";
+}
+
+class PermissionPolicyGuard {
+public:
+    PermissionPolicyGuard(bool camera_declared, bool audio_declared, bool wallet_declared)
+        : camera_declared_(camera_declared),
+          audio_declared_(audio_declared),
+          wallet_declared_(wallet_declared) {}
+
+    bool is_declared(PermissionScope scope) const;
+    PermissionStatus status(PermissionScope scope) const;
+    PermissionGrantMode mode(PermissionScope scope) const;
+    void set_grant(PermissionScope scope, bool granted, PermissionGrantMode mode);
+    void revoke(PermissionScope scope);
+    void consume_if_once(PermissionScope scope);
+
+private:
+    bool camera_declared_;
+    bool audio_declared_;
+    bool wallet_declared_;
+    mutable std::mutex mu_;
+    std::unordered_map<int, std::pair<PermissionStatus, PermissionGrantMode>> grants_;
+};
+
+enum class WalletTransferPurpose { P2p, Tip, PhysicalGood, DigitalGood };
+
+inline const char* wallet_purpose_str(WalletTransferPurpose p) {
+    switch (p) {
+        case WalletTransferPurpose::P2p: return "p2p";
+        case WalletTransferPurpose::Tip: return "tip";
+        case WalletTransferPurpose::PhysicalGood: return "physical_good";
+        case WalletTransferPurpose::DigitalGood: return "digital_good";
+    }
+    return "p2p";
+}
+
+inline std::optional<WalletTransferPurpose> parse_wallet_purpose(std::string_view s) {
+    if (s == "p2p") return WalletTransferPurpose::P2p;
+    if (s == "tip") return WalletTransferPurpose::Tip;
+    if (s == "physical_good") return WalletTransferPurpose::PhysicalGood;
+    if (s == "digital_good") return WalletTransferPurpose::DigitalGood;
+    return std::nullopt;
+}
+
+struct WalletTransferParams {
+    std::string recipient_id;
+    std::string amount;
+    std::string token = "MEZON";
+    WalletTransferPurpose purpose = WalletTransferPurpose::P2p;
+    std::string memo;
+    std::string idempotency_key;
+};
+
+struct WalletTransferReceipt {
+    std::string transaction_id;
+    std::string tx_hash;
+    WalletTransferParams params;
+    uint64_t timestamp_ms = 0;
+    bool cached = false;
+};
+
+class WalletPolicyGuard {
+public:
+    WalletPolicyGuard(bool enabled, HostPlatformKind platform)
+        : enabled_(enabled), platform_(platform) {}
+
+    void set_platform(HostPlatformKind platform) { platform_ = platform; }
+    HostPlatformKind platform() const { return platform_; }
+    bool enabled() const { return enabled_; }
+
+    void validate_transfer_params(const WalletTransferParams& params) const;
+    std::string fingerprint(const WalletTransferParams& params) const;
+    std::optional<WalletTransferReceipt> find_cached_receipt(const WalletTransferParams& params) const;
+    WalletTransferReceipt record_confirmed_transfer(
+        const WalletTransferParams& params,
+        const std::string& tx_id_override = "",
+        const std::string& tx_hash_override = "",
+        uint64_t timestamp_ms_override = 0);
+    WalletTransferReceipt authorize_transfer(
+        ChatGestureGuard& gesture_guard,
+        PermissionPolicyGuard& permissions,
+        uint64_t gesture_token,
+        const WalletTransferParams& params,
+        bool user_confirmed,
+        const std::string& tx_id_override = "",
+        const std::string& tx_hash_override = "");
+
+private:
+    bool enabled_;
+    HostPlatformKind platform_;
+    mutable std::mutex mu_;
+    std::unordered_map<std::string, std::pair<std::string, WalletTransferReceipt>> receipts_;
+};
+
 enum class WebViewPlacement { Inline, Stage, Modal };
 
 class WebViewStageGuard {

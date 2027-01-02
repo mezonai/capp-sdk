@@ -11,6 +11,9 @@ export interface ManifestCapabilities {
   sfu_remote_video?: boolean;
   sfu_voice_room?: boolean;
   payments: boolean;
+  camera?: boolean;
+  audio?: boolean;
+  wallet_send_token?: boolean;
 }
 
 export interface ManifestAssets {
@@ -202,6 +205,11 @@ export function validateManifest(input: unknown): CappManifest {
   if (caps.sfu_voice_room !== undefined && typeof caps.sfu_voice_room !== "boolean") {
     throw new ManifestValidationError("capabilities.sfu_voice_room must be a boolean");
   }
+  for (const optBool of ["camera", "audio", "wallet_send_token"] as const) {
+    if (caps[optBool] !== undefined && typeof caps[optBool] !== "boolean") {
+      throw new ManifestValidationError(`capabilities.${optBool} must be a boolean`);
+    }
+  }
 
   let assets: ManifestAssets | undefined;
   if (m.assets !== undefined) {
@@ -287,6 +295,9 @@ export function validateManifest(input: unknown): CappManifest {
       sfu_remote_video: (caps.sfu_remote_video as boolean | undefined) ?? false,
       sfu_voice_room: (caps.sfu_voice_room as boolean | undefined) ?? false,
       payments: caps.payments as boolean,
+      camera: (caps.camera as boolean | undefined) ?? false,
+      audio: (caps.audio as boolean | undefined) ?? false,
+      wallet_send_token: (caps.wallet_send_token as boolean | undefined) ?? false,
     },
     assets,
     integrity,

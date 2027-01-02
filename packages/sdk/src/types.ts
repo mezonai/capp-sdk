@@ -209,6 +209,60 @@ export interface PaymentsCapability {
   requestPurchase(req: PurchaseRequest, opts: { gestureToken: string }): Promise<PurchaseReceipt>;
 }
 
+export type PermissionScope = "camera" | "audio" | "wallet.send_token";
+export type PermissionStatus = "undeclared" | "prompt" | "granted" | "denied";
+export type PermissionGrantMode = "once" | "always" | "denied";
+
+export interface PermissionRequestResult {
+  scope: PermissionScope;
+  status: "granted" | "denied";
+  mode: PermissionGrantMode;
+}
+
+export interface PermissionsCapability {
+  query(scopes?: PermissionScope[]): Promise<{ grants: Record<string, PermissionStatus> }>;
+  request(
+    scope: PermissionScope,
+    opts: { gestureToken: string; reason?: string }
+  ): Promise<PermissionRequestResult>;
+  revoke(scope: PermissionScope): Promise<{ scope: PermissionScope; status: "prompt" }>;
+}
+
+export type WalletTransferPurpose = "p2p" | "tip" | "physical_good" | "digital_good";
+
+export interface WalletEnabledStatus {
+  enabled: boolean;
+  sendToken: boolean;
+  permission: PermissionStatus;
+}
+
+export interface WalletSendTokenRequest {
+  recipientId: string;
+  amount: string;
+  token?: string;
+  purpose?: WalletTransferPurpose;
+  memo?: string;
+  idempotencyKey: string;
+}
+
+export interface WalletTransferReceipt {
+  transactionId: string;
+  txHash: string;
+  status: "confirmed";
+  recipientId: string;
+  amount: string;
+  token: string;
+  purpose: WalletTransferPurpose;
+  memo?: string;
+  timestampMs: number;
+}
+
+export interface WalletCapability {
+  isAvailable(): boolean;
+  getStatus(): Promise<WalletEnabledStatus>;
+  sendToken(req: WalletSendTokenRequest, opts: { gestureToken: string }): Promise<WalletTransferReceipt>;
+}
+
 export interface ComputeCapability {
   isAvailable(): boolean;
   invoke(fnName: string, input: Uint8Array): Promise<Uint8Array>;
@@ -221,6 +275,8 @@ export interface Capabilities {
   readonly chat: ChatCapability;
   readonly media: MediaCapability;
   readonly payments: PaymentsCapability;
+  readonly permissions: PermissionsCapability;
+  readonly wallet: WalletCapability;
 }
 
 export interface Logger {

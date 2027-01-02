@@ -133,6 +133,28 @@ impl CapClient {
         self.call(CapId::Chat, 4, 0, &body)
     }
 
+    pub fn media_pick_media(&mut self, options_json: &str, gesture_token: u64) -> u32 {
+        self.call(CapId::Media, 2, gesture_token, options_json)
+    }
+
+    pub fn media_capture_camera(
+        &mut self,
+        max_width: u32,
+        max_height: u32,
+        mirror: bool,
+        include_full_frame: bool,
+        gesture_token: u64,
+    ) -> u32 {
+        let body = format!(
+            r#"{{"source":"camera","facing":"user","mirror":{},"mimeType":"image/jpeg","quality":0.88,"maxWidth":{},"maxHeight":{},"includeFullFrame":{}}}"#,
+            if mirror { "true" } else { "false" },
+            max_width,
+            max_height,
+            if include_full_frame { "true" } else { "false" },
+        );
+        self.media_pick_media(&body, gesture_token)
+    }
+
     pub fn media_subscribe_remote_video(&mut self) -> u32 {
         self.call(CapId::Media, 4, 0, "{}")
     }
@@ -194,6 +216,73 @@ impl CapClient {
             json_escape(idempotency_key),
         );
         self.call(CapId::Payments, 2, gesture_token, &body)
+    }
+
+    pub fn permissions_query(&mut self, scopes: &[&str]) -> u32 {
+        let mut arr = String::from("[");
+        for (i, s) in scopes.iter().enumerate() {
+            if i > 0 {
+                arr.push(',');
+            }
+            arr.push_str(&json_escape(s));
+        }
+        arr.push(']');
+        let body = format!(r#"{{"scopes":{arr}}}"#);
+        self.call(CapId::Permissions, 1, 0, &body)
+    }
+
+    pub fn permissions_request(&mut self, scope: &str, reason: &str, gesture_token: u64) -> u32 {
+        let body = if reason.is_empty() {
+            format!(r#"{{"scope":{}}}"#, json_escape(scope))
+        } else {
+            format!(
+                r#"{{"scope":{},"reason":{}}}"#,
+                json_escape(scope),
+                json_escape(reason),
+            )
+        };
+        self.call(CapId::Permissions, 2, gesture_token, &body)
+    }
+
+    pub fn permissions_revoke(&mut self, scope: &str) -> u32 {
+        let body = format!(r#"{{"scope":{}}}"#, json_escape(scope));
+        self.call(CapId::Permissions, 3, 0, &body)
+    }
+
+    pub fn wallet_enabled(&mut self) -> u32 {
+        self.call(CapId::Wallet, 1, 0, "{}")
+    }
+
+    pub fn wallet_send_token(
+        &mut self,
+        recipient_id: &str,
+        amount: &str,
+        token: &str,
+        purpose: &str,
+        memo: Option<&str>,
+        idempotency_key: &str,
+        gesture_token: u64,
+    ) -> u32 {
+        let body = match memo {
+            Some(m) if !m.is_empty() => format!(
+                r#"{{"recipientId":{},"amount":{},"token":{},"purpose":{},"memo":{},"idempotencyKey":{}}}"#,
+                json_escape(recipient_id),
+                json_escape(amount),
+                json_escape(token),
+                json_escape(purpose),
+                json_escape(m),
+                json_escape(idempotency_key),
+            ),
+            _ => format!(
+                r#"{{"recipientId":{},"amount":{},"token":{},"purpose":{},"idempotencyKey":{}}}"#,
+                json_escape(recipient_id),
+                json_escape(amount),
+                json_escape(token),
+                json_escape(purpose),
+                json_escape(idempotency_key),
+            ),
+        };
+        self.call(CapId::Wallet, 2, gesture_token, &body)
     }
 }
 

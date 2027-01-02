@@ -70,7 +70,10 @@ Before instantiating any `.wasm` module:
     "sfu_audio_meter": false,
     "sfu_remote_video": false,
     "sfu_voice_room": false,
-    "payments": false
+    "payments": false,
+    "camera": false,
+    "audio": false,
+    "wallet_send_token": false
   },
   "assets": {
     "icon": "assets/icon.png"
@@ -124,3 +127,21 @@ Before instantiating any `.wasm` module:
 | **Identity Spoofing** | Guest sends spoofed `displayName`/`userId` to backend. | Backends verify Mezon-signed EdDSA JWT (`CapId.AUTH` method 1) or HMAC-signed `webAppData` (`CapId.AUTH` method 2 via `@mezon/capp-sdk/auth`). |
 | **Host UI Thread OOM / Stack Overflow** | Malformed `MZUI` commit with >3,000 nodes, cycles, or `NaN` sizes. | Atomic staging validation before touching live host widgets. |
 | **Mobile App Store Rejection (2.5.2 / 4.7)** | Dynamic native code generation (`MAP_JIT`) or downloaded AOT binaries on iOS. | The hybrid runtime compiles WAMR on iOS strictly in `wamr-fast-interp` mode (`WAMR_BUILD_FAST_JIT=0`, verified zero `fast_jit` symbols in static library); digital goods require `apple_iap` / `google_play_billing`; `WKWebView` retained as fallback. |
+
+---
+
+## 6. Runtime Permission Approval & Wallet Transfer Policy
+
+Manifest capabilities `camera`, `audio`, and `wallet_send_token` default to `false` (`sfu_voice_room: true` implies `camera` and `audio`; `sfu_audio_meter: true` implies `audio`). Declaring a capability only makes its permission scope requestable at runtime — it does **not** grant access automatically:
+
+1. **Runtime Scopes (`CapId.PERMISSIONS = 9`):**
+   - `camera`, `audio`, and `wallet.send_token` report `"undeclared"`, `"prompt"`, `"granted"`, or `"denied"`.
+   - `request({ scope, reason? })` requires a manifest declaration and a fresh single-use `user_gesture_token` (`<= 5 s`).
+   - `"once"` grants are **consumed on the first capability use** (returning the scope to `"prompt"` afterward). `"always"` grants persist until explicitly revoked by the user or guest (`revoke`).
+   - `camera` capture (`CapId.MEDIA` method `2` with `source: "camera"`) **fails closed** when permission is `"prompt"` and no prompt delegate is configured, or when `"denied"` / `"undeclared"`. Denied `audio` or `camera` grants also block `sfu_audio_meter` and `sfu_voice_room` join/enable calls.
+2. **Wallet Token Transfers (`CapId.WALLET = 10`):**
+   - Requires `capabilities.wallet_send_token: true`, a valid `user_gesture_token`, and a granted `wallet.send_token` permission (never silently bypassed).
+   - **Strict input validation:** `recipientId` must be non-empty (`<= 128` chars, no control chars); `amount` must be a positive base-10 integer string (`1..18` digits — floats like `12.5` are rejected); `token` is normalized to uppercase (`[A-Z0-9_-]{2,16}`); `memo` is capped at `256` chars; `purpose` is one of `p2p`, `tip`, `physical_good`, `digital_good`.
+   - **Idempotency & conflict detection:** Replaying an `idempotencyKey` with identical parameters returns the cached receipt without re-prompting; reusing the key with mismatched parameters (including concurrently while in flight) is rejected with `INVALID_ARGS`.
+   - **Mandatory per-transfer confirmation:** Every non-cached `wallet.sendToken` call requires an explicit host confirmation sheet showing recipient, amount, token, purpose, memo, and idempotency key — even when `wallet.send_token` is granted with mode `"always"`.
+   - **Mobile store compliance:** On `ios` and `android`, `purpose: "digital_good"` is blocked via `CapId.WALLET`; apps must use `CapId.PAYMENTS` (`apple_iap` / `google_play_billing`).

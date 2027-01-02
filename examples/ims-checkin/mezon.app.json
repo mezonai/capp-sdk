@@ -1,0 +1,27 @@
+{
+  "id": "ai.mezon.ims-checkin",
+  "version": "1.0.0",
+  "version_code": 1,
+  "sdk_api_version": 1,
+  "min_host_version": "2.4.0",
+  "ui_mode": "retained",
+  "entry": "dist/app.wasm",
+  "requested_tier": "standard",
+  "capabilities": {
+    "kv_local_quota_mb": 4,
+    "auth_audiences": ["https://ims-api.nccsoft.vn"],
+    "network_allowlist": ["https://ims-api.nccsoft.vn"],
+    "image_proxy_allowlist": [],
+    "chat_card_post": true,
+    "camera": true,
+    "sfu_audio_meter": false,
+    "payments": false
+  },
+  "assets": {
+    "icon": "assets/icon.png"
+  },
+  "integrity": {
+    "hash_algorithm": "sha256",
+    "wasm_compute": null
+  }
+}
