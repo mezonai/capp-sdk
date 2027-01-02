@@ -841,3 +841,125 @@ test("P0/P1/P2 regressions: button variant STRING_REF, handler unbinding, dispos
   assert.equal(loginRpcs, 2); // 1 initial login + 1 deduplicated 401 refresh
   assert.equal(sessionFetches, 2);
 });
+
+test("SDK exposes permissions and wallet capabilities with wire encoding and gesture forwarding", async () => {
+  const capCalls: Uint8Array[] = [];
+  let mountedCtx!: Parameters<Parameters<typeof defineApp>[0]["setup"]>[0];
+
+  const app = defineApp({
+    setup(ctx) {
+      mountedCtx = ctx;
+      return () => <text value={ctx.caps.wallet.isAvailable() ? "wallet-ok" : "wallet-no"} />;
+    },
+  });
+
+  const mounted = mountApp(app, {
+    instanceId: "inst-wallet-sdk",
+    platform: "web",
+    hostVersion: "2.4.0",
+    supportedFeatures: ["camera", "wallet_send_token"],
+    user: { scopedId: "u1", displayName: "Alice" },
+    channel: { scopedId: "c1", type: "channel" },
+    bridge: {
+      sendCommit: () => undefined,
+      sendCapCall: (bytes) => capCalls.push(bytes),
+    },
+  });
+  await mounted.runtime.triggerMount();
+
+  assert.equal(mountedCtx.caps.wallet.isAvailable(), true);
+
+  const qPromise = mountedCtx.caps.permissions.query(["camera", "wallet.send_token"]);
+  const qCall = decodeControlMessage(capCalls[0]!);
+  assert.ok(qCall.type === ControlMsgType.CAP_CALL && qCall.capId === CapId.PERMISSIONS && qCall.methodId === 1);
+  assert.deepEqual(JSON.parse(qCall.payload), { scopes: ["camera", "wallet.send_token"] });
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: qCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({ grants: { camera: "prompt", "wallet.send_token": "prompt" } }),
+    })
+  );
+  assert.deepEqual((await qPromise).grants, { camera: "prompt", "wallet.send_token": "prompt" });
+
+  const reqPromise = mountedCtx.caps.permissions.request("camera", {
+    gestureToken: "0xabc",
+    reason: "Selfie check-in",
+  });
+  const reqCall = decodeControlMessage(capCalls[1]!);
+  assert.ok(reqCall.type === ControlMsgType.CAP_CALL && reqCall.capId === CapId.PERMISSIONS && reqCall.methodId === 2);
+  assert.equal(reqCall.userGestureToken, 0xabcn);
+  assert.deepEqual(JSON.parse(reqCall.payload), { scope: "camera", reason: "Selfie check-in" });
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: reqCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({ scope: "camera", status: "granted", mode: "once" }),
+    })
+  );
+  assert.deepEqual(await reqPromise, { scope: "camera", status: "granted", mode: "once" });
+
+  const revPromise = mountedCtx.caps.permissions.revoke("camera");
+  const revCall = decodeControlMessage(capCalls[2]!);
+  assert.ok(revCall.type === ControlMsgType.CAP_CALL && revCall.capId === CapId.PERMISSIONS && revCall.methodId === 3);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: revCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({ scope: "camera", status: "prompt" }),
+    })
+  );
+  assert.deepEqual(await revPromise, { scope: "camera", status: "prompt" });
+
+  const stPromise = mountedCtx.caps.wallet.getStatus();
+  const stCall = decodeControlMessage(capCalls[3]!);
+  assert.ok(stCall.type === ControlMsgType.CAP_CALL && stCall.capId === CapId.WALLET && stCall.methodId === 1);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: stCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({ enabled: true, sendToken: true, permission: "prompt" }),
+    })
+  );
+  assert.equal((await stPromise).sendToken, true);
+
+  const sendPromise = mountedCtx.caps.wallet.sendToken(
+    {
+      recipientId: "user_bob",
+      amount: "50000",
+      token: "MEZON",
+      purpose: "tip",
+      memo: "Coffee",
+      idempotencyKey: "sdk-tip-1",
+    },
+    { gestureToken: "0xdef" }
+  );
+  const sendCall = decodeControlMessage(capCalls[4]!);
+  assert.ok(sendCall.type === ControlMsgType.CAP_CALL && sendCall.capId === CapId.WALLET && sendCall.methodId === 2);
+  assert.equal(sendCall.userGestureToken, 0xdefn);
+  mounted.runtime.receiveHostMessage(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_RESULT,
+      reqId: sendCall.reqId,
+      status: CapStatus.OK,
+      payload: JSON.stringify({
+        transactionId: "tx_sdk_1",
+        txHash: "0x" + "ab".repeat(32),
+        status: "confirmed",
+        recipientId: "user_bob",
+        amount: "50000",
+        token: "MEZON",
+        purpose: "tip",
+        memo: "Coffee",
+        timestampMs: 123456,
+      }),
+    })
+  );
+  const receipt = await sendPromise;
+  assert.equal(receipt.transactionId, "tx_sdk_1");
+  assert.equal(receipt.status, "confirmed");
+});

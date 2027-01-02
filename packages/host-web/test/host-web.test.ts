@@ -1534,4 +1534,261 @@ test("CapabilityBroker enforces CapId.PERMISSIONS (camera/audio/wallet) and CapI
     broker.gestures.mint()
   );
   assert.equal(sentMismatch.status, CapStatus.INVALID_ARGS);
+
+  // 12. "once" grant is consumed on first camera capture
+  grantMode = "once";
+  await call(14, CapId.PERMISSIONS, 3, { scope: "camera" });
+  const camOnce = await call(15, CapId.MEDIA, 2, { source: "camera" }, broker.gestures.mint());
+  assert.equal(camOnce.status, CapStatus.OK);
+  assert.equal(broker.getPermissionStatus("camera"), "prompt");
+
+  // 13. Fail-closed camera when onRequestPermission is omitted and status is prompt
+  const noPromptBroker = new CapabilityBroker({
+    manifest,
+    platform: "web",
+    userId: "u-alice",
+    channelId: "c-1",
+    authPrivateKeyHex: keys.privateKeyHex,
+    authPublicKeyHex: keys.publicKeyHex,
+    onPickMedia: async () => ({ assetToken: "should_not_run", mimeType: "image/jpeg", width: 1, height: 1, byteSize: 1 }),
+  });
+  const camFailClosed = decodeControlMessage(
+    (await noPromptBroker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 16,
+        capId: CapId.MEDIA,
+        methodId: 2,
+        userGestureToken: noPromptBroker.gestures.mint(),
+        payload: JSON.stringify({ source: "camera" }),
+      })
+    ))!
+  );
+  assert.ok(camFailClosed.type === ControlMsgType.CAP_RESULT && camFailClosed.status === CapStatus.PERMISSION_DENIED);
+
+  // 14. Denied audio / camera blocks sfu_audio_meter and sfu_voice_room join/enable
+  const mediaManifest: CappManifest = {
+    ...makeManifest(),
+    capabilities: {
+      ...makeManifest().capabilities,
+      sfu_audio_meter: true,
+      sfu_voice_room: true,
+    },
+  };
+  const deniedMediaBroker = new CapabilityBroker({
+    manifest: mediaManifest,
+    platform: "web",
+    userId: "u-alice",
+    channelId: "c-1",
+    authPrivateKeyHex: keys.privateKeyHex,
+    authPublicKeyHex: keys.publicKeyHex,
+    initialPermissions: {
+      audio: { status: "denied" },
+      camera: { status: "denied" },
+    },
+  });
+  const deniedMeter = decodeControlMessage(
+    (await deniedMediaBroker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 17,
+        capId: CapId.MEDIA,
+        methodId: 1,
+        userGestureToken: 0n,
+        payload: "{}",
+      })
+    ))!
+  );
+  assert.ok(deniedMeter.type === ControlMsgType.CAP_RESULT && deniedMeter.status === CapStatus.PERMISSION_DENIED);
+  const deniedVoice = decodeControlMessage(
+    (await deniedMediaBroker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 18,
+        capId: CapId.MEDIA,
+        methodId: 5,
+        userGestureToken: deniedMediaBroker.gestures.mint(),
+        payload: JSON.stringify({ roomKey: "room-1", audio: true, video: false }),
+      })
+    ))!
+  );
+  assert.ok(deniedVoice.type === ControlMsgType.CAP_RESULT && deniedVoice.status === CapStatus.PERMISSION_DENIED);
+});
+
+test("BrowserCappHost enforces manifest booleans, resolveMediaToken, fail-closed camera, once grants, wallet concurrency, and iOS digital_good block", async () => {
+  const { validateManifestBrowser } = await import("../src/browser.js");
+  const { encodeCommit } = await import("@mezon/capp-wire");
+
+  assert.throws(() =>
+    validateManifestBrowser({
+      ...makeManifest(),
+      capabilities: { ...makeManifest().capabilities, camera: "yes" },
+    })
+  );
+
+  const manifest: CappManifest = validateManifestBrowser({
+    ...makeManifest(),
+    capabilities: {
+      ...makeManifest().capabilities,
+      camera: true,
+      audio: true,
+      wallet_send_token: true,
+      sfu_voice_room: true,
+    },
+  });
+  assert.equal(manifest.capabilities.camera, true);
+
+  const win = new Window();
+  const container = win.document.createElement("div") as unknown as HTMLElement;
+  const sent: Uint8Array[] = [];
+  let releaseWallet!: (v: { approved: boolean; transactionId?: string }) => void;
+  let confirmCalls = 0;
+
+  const host = new BrowserCappHost(
+    container,
+    manifest,
+    (bytes) => sent.push(bytes),
+    {
+      platform: "ios",
+      resolveMediaToken: (token) => (token === "tok_abc" ? "data:image/jpeg;base64,AAAA" : null),
+      initialPermissions: {
+        camera: { status: "granted", mode: "once" },
+        "wallet.send_token": { status: "granted", mode: "once" },
+      },
+      onPickMedia: async () => ({ assetToken: "tok_abc", mimeType: "image/jpeg", width: 10, height: 10, byteSize: 4 }),
+      onConfirmWalletTransfer: async () => {
+        confirmCalls += 1;
+        return new Promise((resolve) => {
+          releaseWallet = resolve;
+        });
+      },
+    }
+  );
+
+  // resolveMediaToken wires through to ShadowDomRenderer
+  host.applyCommit(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.IMAGE, parentId: 0, index: 0 },
+      {
+        op: Opcode.PATCH_PROPS,
+        nodeId: 1,
+        props: [
+          { propId: PropId.SRC, value: { tag: TypeTag.STRING_REF, value: "media://tok_abc" } },
+        ],
+      },
+    ])
+  );
+  const img = (container as unknown as { shadowRoot: { querySelector: (s: string) => HTMLImageElement | null } }).shadowRoot.querySelector("img");
+  assert.ok(img && img.src === "data:image/jpeg;base64,AAAA");
+
+  const mintGesture = () => {
+    const fn = (host.renderer as unknown as { opts: { mintGestureToken: () => bigint } }).opts.mintGestureToken;
+    return fn();
+  };
+
+  const popLastResult = () => {
+    const msg = decodeControlMessage(sent.pop()!);
+    assert.equal(msg.type, ControlMsgType.CAP_RESULT);
+    return msg as { reqId: number; status: number; payload: string };
+  };
+
+  // First camera capture consumes "once" grant; second fails closed without onRequestPermission
+  await host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 1,
+      capId: CapId.MEDIA,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ source: "camera" }),
+    })
+  );
+  assert.equal(popLastResult().status, CapStatus.OK);
+  assert.equal(host.getPermissionStatus("camera"), "prompt");
+
+  await host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 2,
+      capId: CapId.MEDIA,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ source: "camera" }),
+    })
+  );
+  assert.equal(popLastResult().status, CapStatus.PERMISSION_DENIED);
+
+  // iOS digital_good blocked
+  await host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 3,
+      capId: CapId.WALLET,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ recipientId: "u-bob", amount: "100", token: "MEZON", purpose: "digital_good", idempotencyKey: "k-ios" }),
+    })
+  );
+  assert.equal(popLastResult().status, CapStatus.PERMISSION_DENIED);
+
+  // Control char in recipientId rejected
+  await host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 4,
+      capId: CapId.WALLET,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ recipientId: "u\nbob", amount: "100", token: "MEZON", purpose: "tip", idempotencyKey: "k-ctl" }),
+    })
+  );
+  assert.equal(popLastResult().status, CapStatus.INVALID_ARGS);
+
+  // Concurrent in-flight wallet deduplication + mismatch rejection
+  const p1 = host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 5,
+      capId: CapId.WALLET,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ recipientId: "u-bob", amount: "500", token: "mezon", purpose: "tip", idempotencyKey: "k-conc" }),
+    })
+  );
+  await new Promise((r) => setTimeout(r, 10));
+  const pMismatch = host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 6,
+      capId: CapId.WALLET,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ recipientId: "u-bob", amount: "999", token: "mezon", purpose: "tip", idempotencyKey: "k-conc" }),
+    })
+  );
+  await pMismatch;
+  assert.equal(popLastResult().status, CapStatus.INVALID_ARGS);
+
+  const p2 = host.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 7,
+      capId: CapId.WALLET,
+      methodId: 2,
+      userGestureToken: mintGesture(),
+      payload: JSON.stringify({ recipientId: "u-bob", amount: "500", token: "mezon", purpose: "tip", idempotencyKey: "k-conc" }),
+    })
+  );
+  assert.equal(confirmCalls, 1);
+  releaseWallet({ approved: true, transactionId: "tx-browser-1" });
+  await Promise.all([p1, p2]);
+  const resA = popLastResult();
+  const resB = popLastResult();
+  assert.equal(resA.status, CapStatus.OK);
+  assert.equal(resB.status, CapStatus.OK);
+  assert.equal(JSON.parse(resA.payload).transactionId, "tx-browser-1");
+  assert.equal(JSON.parse(resB.payload).transactionId, "tx-browser-1");
+  assert.match(JSON.parse(resA.payload).txHash, /^0x[0-9a-f]{64}$/);
+  assert.equal(host.getPermissionStatus("wallet.send_token"), "prompt");
+  win.close();
 });

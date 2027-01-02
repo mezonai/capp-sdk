@@ -18,10 +18,16 @@ import type {
   MediaPickResult,
   NetRequestInit,
   NetResponse,
+  PermissionRequestResult,
+  PermissionScope,
+  PermissionStatus,
   PurchaseReceipt,
   RemoteVideoTracksSnapshot,
   ScopedChannel,
   ScopedUser,
+  WalletEnabledStatus,
+  WalletSendTokenRequest,
+  WalletTransferReceipt,
 } from "./types.js";
 
 export interface AppAuthConfig extends AutoSessionOptions {
@@ -241,6 +247,33 @@ function createCapabilities(runtime: CappRuntime, features: ReadonlySet<string>)
       isAvailable: () => features.has("payments"),
       requestPurchase: (req, opts) =>
         runtime.callCapability<PurchaseReceipt>(CapId.PAYMENTS, 2, req, opts.gestureToken),
+    },
+    permissions: {
+      query: (scopes) =>
+        runtime.callCapability<{ grants: Record<string, PermissionStatus> }>(
+          CapId.PERMISSIONS,
+          1,
+          scopes ? { scopes } : {}
+        ),
+      request: (scope: PermissionScope, opts: { gestureToken: string; reason?: string }) =>
+        runtime.callCapability<PermissionRequestResult>(
+          CapId.PERMISSIONS,
+          2,
+          opts.reason ? { scope, reason: opts.reason } : { scope },
+          opts.gestureToken
+        ),
+      revoke: (scope: PermissionScope) =>
+        runtime.callCapability<{ scope: PermissionScope; status: "prompt" }>(
+          CapId.PERMISSIONS,
+          3,
+          { scope }
+        ),
+    },
+    wallet: {
+      isAvailable: () => features.has("wallet_send_token"),
+      getStatus: () => runtime.callCapability<WalletEnabledStatus>(CapId.WALLET, 1, {}),
+      sendToken: (req: WalletSendTokenRequest, opts: { gestureToken: string }) =>
+        runtime.callCapability<WalletTransferReceipt>(CapId.WALLET, 2, req, opts.gestureToken),
     },
   };
 }

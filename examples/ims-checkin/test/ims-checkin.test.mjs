@@ -34,7 +34,7 @@ async function flushAsync(ms = 40) {
   }
 }
 
-async function mountHarness({ fetcher, onPickMedia, initialKv = {} }) {
+async function mountHarness({ fetcher, onPickMedia, onRequestPermission, initialKv = {} }) {
   const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
   const wasmBytes = new Uint8Array(fs.readFileSync(wasmPath));
   const authKeys = generateEd25519KeyPair();
@@ -92,6 +92,12 @@ async function mountHarness({ fetcher, onPickMedia, initialKv = {} }) {
       dnsLookup: async () => ["203.0.113.10"],
       fetcher,
     },
+    onRequestPermission:
+      onRequestPermission ??
+      (async ({ scope }) => ({
+        granted: scope === "camera",
+        mode: "always",
+      })),
     onPickMedia: async (req) => {
       const res = await onPickMedia(req);
       if (res?.assetToken && res?.dataUrl) {
@@ -427,6 +433,45 @@ test("IMS check-in: API errors surface BadGatewayException message and Validatio
     findButton(h.shadow, "Open Camera & Capture").click();
     await h.settle();
     assert.match(shadowText(h.shadow), /Check In Failed: img should not be empty; img must be a string/);
+  } finally {
+    h.cleanup();
+  }
+});
+
+test("IMS check-in: denied camera permission blocks capture without invoking onPickMedia", async () => {
+  let pickerCalls = 0;
+  const h = await mountHarness({
+    initialKv: { ims_access_token: "tok_ok", ims_refresh_token: "ref_ok" },
+    fetcher: async (url) => {
+      if (url === `${IMS_BASE}/user/profile`) {
+        return {
+          status: 200,
+          headers: {},
+          body: JSON.stringify({ surname: "Nguyen", name: "Alice", emailAddress: "alice@ncc.asia" }),
+        };
+      }
+      throw new Error(`Unexpected fetch: ${url}`);
+    },
+    onRequestPermission: async () => ({ granted: false }),
+    onPickMedia: () => {
+      pickerCalls += 1;
+      return {
+        assetToken: "should_not_exist",
+        mimeType: "image/jpeg",
+        width: 640,
+        height: 480,
+        byteSize: 2048,
+        dataUrl: FAKE_IMG,
+        fullDataUrl: FAKE_FULL,
+      };
+    },
+  });
+
+  try {
+    findButton(h.shadow, "Open Camera & Capture").click();
+    await h.settle();
+    assert.equal(pickerCalls, 0, "onPickMedia must not run when camera permission is denied");
+    assert.match(shadowText(h.shadow), /Camera permission denied/i);
   } finally {
     h.cleanup();
   }

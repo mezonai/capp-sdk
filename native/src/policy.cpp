@@ -699,6 +699,16 @@ void PermissionPolicyGuard::revoke(PermissionScope scope) {
     grants_.erase(static_cast<int>(scope));
 }
 
+void PermissionPolicyGuard::consume_if_once(PermissionScope scope) {
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = grants_.find(static_cast<int>(scope));
+    if (it != grants_.end() &&
+        it->second.first == PermissionStatus::Granted &&
+        it->second.second == PermissionGrantMode::Once) {
+        grants_.erase(it);
+    }
+}
+
 void WalletPolicyGuard::validate_transfer_params(const WalletTransferParams& p) const {
     if (!enabled_) {
         throw PolicyError(PolicyError::Kind::Denied, "wallet_send_token disabled in manifest");
@@ -760,6 +770,45 @@ std::optional<WalletTransferReceipt> WalletPolicyGuard::find_cached_receipt(
     return r;
 }
 
+WalletTransferReceipt WalletPolicyGuard::record_confirmed_transfer(
+    const WalletTransferParams& params,
+    const std::string& tx_id_override,
+    const std::string& tx_hash_override,
+    uint64_t timestamp_ms_override) {
+    validate_transfer_params(params);
+    std::string fp = fingerprint(params);
+    std::lock_guard<std::mutex> lock(mu_);
+    auto it = receipts_.find(params.idempotency_key);
+    if (it != receipts_.end()) {
+        if (it->second.first != fp) {
+            throw PolicyError(PolicyError::Kind::Denied,
+                              "Idempotency key reused with mismatched wallet transfer parameters");
+        }
+        WalletTransferReceipt r = it->second.second;
+        r.cached = true;
+        return r;
+    }
+    uint64_t now_ms = timestamp_ms_override > 0
+        ? timestamp_ms_override
+        : static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch())
+                  .count());
+    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now().time_since_epoch())
+                  .count();
+    std::string tx_id = tx_id_override.empty() ? ("tx_wallet_" + std::to_string(ns)) : tx_id_override;
+    std::string tx_hash = tx_hash_override;
+    if (tx_hash.empty()) {
+        std::string material = tx_id + "|" + fp;
+        auto digest = sha256_bytes(reinterpret_cast<const uint8_t*>(material.data()), material.size());
+        tx_hash = "0x" + hex_encode(digest.data(), digest.size());
+    }
+    WalletTransferReceipt receipt{tx_id, tx_hash, params, now_ms, false};
+    receipts_.emplace(params.idempotency_key, std::make_pair(std::move(fp), receipt));
+    return receipt;
+}
+
 WalletTransferReceipt WalletPolicyGuard::authorize_transfer(
     ChatGestureGuard& gesture_guard,
     PermissionPolicyGuard& permissions,
@@ -774,28 +823,15 @@ WalletTransferReceipt WalletPolicyGuard::authorize_transfer(
         throw PolicyError(PolicyError::Kind::Denied, "wallet.send_token permission not granted");
     }
     if (auto cached = find_cached_receipt(params)) {
+        permissions.consume_if_once(PermissionScope::WalletSendToken);
         return *cached;
     }
     if (!user_confirmed) {
+        permissions.consume_if_once(PermissionScope::WalletSendToken);
         throw PolicyError(PolicyError::Kind::Denied, "User cancelled wallet transfer confirmation");
     }
-    auto now_ms = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::system_clock::now().time_since_epoch())
-            .count());
-    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-                  std::chrono::steady_clock::now().time_since_epoch())
-                  .count();
-    std::string tx_id = tx_id_override.empty() ? ("tx_wallet_" + std::to_string(ns)) : tx_id_override;
-    std::string tx_hash = tx_hash_override;
-    if (tx_hash.empty()) {
-        std::string material = tx_id + "|" + fingerprint(params);
-        auto digest = sha256_bytes(reinterpret_cast<const uint8_t*>(material.data()), material.size());
-        tx_hash = "0x" + hex_encode(digest.data(), digest.size());
-    }
-    WalletTransferReceipt receipt{tx_id, tx_hash, params, now_ms, false};
-    std::lock_guard<std::mutex> lock(mu_);
-    receipts_.emplace(params.idempotency_key, std::make_pair(fingerprint(params), receipt));
+    auto receipt = record_confirmed_transfer(params, tx_id_override, tx_hash_override, 0);
+    permissions.consume_if_once(PermissionScope::WalletSendToken);
     return receipt;
 }
 

@@ -79,8 +79,8 @@ All external effects pass through `MZMS` `CAP_CALL` RPC packets gated by `mezon.
 | `PAYMENTS` | `6` | `1=enabled`, `2=requestPurchase` | Gesture-gated, idempotent, host confirmation sheet; iOS requires `apple_iap`, Android requires `google_play_billing` for digital goods/subscriptions. |
 | `LOG` | `7` | Structured log event | Routed to host diagnostics. |
 | `COMPUTE` | `8` | `1=invoke({fnName, inputBase64})` | Invokes `integrity.wasm_compute` (strict zero-import Core Wasm module) with bounded timeout/fuel. |
-| `PERMISSIONS` | `9` | `1=query({scopes})`, `2=request({scope, reason?})`, `3=revoke({scope})` | Unified runtime approval for `camera`, `audio`, and `wallet.send_token`; `request` requires a `user_gesture_token` and manifest declaration. |
-| `WALLET` | `10` | `1=enabled`, `2=sendToken({recipientId, amount, token?, purpose?, memo?, idempotencyKey})` | Requires `wallet_send_token: true`, `wallet.send_token` grant, `user_gesture_token`, positive integer string `amount`, idempotency, and mandatory per-transfer host confirmation sheet. |
+| `PERMISSIONS` | `9` | `1=query({scopes})`, `2=request({scope, reason?})`, `3=revoke({scope})` | Unified runtime approval for `camera`, `audio`, and `wallet.send_token` (also exposed on TS SDK as `ctx.caps.permissions`); `request` requires a `user_gesture_token` and manifest declaration, `"once"` grants are consumed on first use, and `"always"` persists until revoked. |
+| `WALLET` | `10` | `1=enabled`, `2=sendToken({recipientId, amount, token?, purpose?, memo?, idempotencyKey})` | Exposed on TS SDK as `ctx.caps.wallet`; requires `wallet_send_token: true`, `wallet.send_token` grant, `user_gesture_token`, positive integer string `amount`, idempotency with conflict checks, mobile `digital_good` block, and mandatory per-transfer host confirmation sheet. |
 
 ---
 

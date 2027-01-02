@@ -1026,6 +1026,11 @@ void test_permissions_and_wallet_policy_guards() {
     }, "undeclared audio");
     perms.set_grant(PermissionScope::Camera, true, PermissionGrantMode::Once);
     REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Granted);
+    perms.consume_if_once(PermissionScope::Camera);
+    REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Prompt);
+    perms.set_grant(PermissionScope::Camera, true, PermissionGrantMode::Always);
+    perms.consume_if_once(PermissionScope::Camera);
+    REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Granted);
     perms.revoke(PermissionScope::Camera);
     REQUIRE(perms.status(PermissionScope::Camera) == PermissionStatus::Prompt);
 
@@ -1044,7 +1049,7 @@ void test_permissions_and_wallet_policy_guards() {
         wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, true);
     }, "wallet permission required");
 
-    perms.set_grant(PermissionScope::WalletSendToken, true, PermissionGrantMode::Always);
+    perms.set_grant(PermissionScope::WalletSendToken, true, PermissionGrantMode::Once);
 
     // Float amount rejected
     WalletTransferParams bad_amt = wp;
@@ -1056,10 +1061,13 @@ void test_permissions_and_wallet_policy_guards() {
     dig.purpose = WalletTransferPurpose::DigitalGood;
     require_throws([&]() { wallet.validate_transfer_params(dig); }, "android digital_good blocked");
 
-    // Missing confirmation rejected even when permission granted
+    // Missing confirmation rejected even when permission granted (and consumes "once")
     require_throws([&]() {
         wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, false);
     }, "confirmation required");
+    REQUIRE(perms.status(PermissionScope::WalletSendToken) == PermissionStatus::Prompt);
+
+    perms.set_grant(PermissionScope::WalletSendToken, true, PermissionGrantMode::Always);
 
     // Valid confirmed transfer + idempotent replay + mismatch rejection
     auto r1 = wallet.authorize_transfer(gestures, perms, gestures.mint_token(), wp, true);
@@ -1069,11 +1077,232 @@ void test_permissions_and_wallet_policy_guards() {
     REQUIRE(r2.cached);
     REQUIRE(r2.transaction_id == r1.transaction_id);
 
+    WalletTransferParams wp_direct = wp;
+    wp_direct.idempotency_key = "tip-native-direct";
+    auto r_direct = wallet.record_confirmed_transfer(wp_direct, "tx-direct-1");
+    REQUIRE(!r_direct.cached);
+    REQUIRE(r_direct.transaction_id == "tx-direct-1");
+    auto r_direct_replay = wallet.find_cached_receipt(wp_direct);
+    REQUIRE(r_direct_replay.has_value() && r_direct_replay->cached && r_direct_replay->transaction_id == "tx-direct-1");
+
     WalletTransferParams mismatch = wp;
     mismatch.amount = "99999";
     require_throws([&]() {
         wallet.authorize_transfer(gestures, perms, gestures.mint_token(), mismatch, true);
     }, "idempotency mismatch");
+}
+
+void test_ffi_permissions_and_wallet_lifecycle() {
+    auto commit_btn = encode_commit(1, 0, {
+        PatchOp::create_node(1, node_kind::BUTTON, 0, 0),
+        PatchOp::bind_handler(1, event_kind::PRESS, 1),
+    });
+    auto call_query = encode_control_message(ControlMessage::cap_call(
+        10, cap_id::PERMISSIONS, 1, 0, R"({"scopes":["camera","audio","wallet.send_token"]})"));
+    auto call_cam1 = encode_control_message(ControlMessage::cap_call(
+        20, cap_id::MEDIA, 2, 0, R"({"source":"camera"})"));
+    auto call_cam2 = encode_control_message(ControlMessage::cap_call(
+        21, cap_id::MEDIA, 2, 0, R"({"source":"camera"})"));
+    auto call_req_wallet = encode_control_message(ControlMessage::cap_call(
+        22, cap_id::PERMISSIONS, 2, 0, R"({"scope":"wallet.send_token","reason":"Tip"})"));
+    auto call_float = encode_control_message(ControlMessage::cap_call(
+        23, cap_id::WALLET, 2, 0,
+        R"({"recipientId":" user_bob ","amount":12.5,"token":"mezon","purpose":"tip","idempotencyKey":"k-float"})"));
+    auto call_send = encode_control_message(ControlMessage::cap_call(
+        24, cap_id::WALLET, 2, 0,
+        R"({"recipientId":" user_bob ","amount":"50000","token":"mezon","purpose":"tip","memo":"Coffee","idempotencyKey":" k-1 "})"));
+    auto call_replay = encode_control_message(ControlMessage::cap_call(
+        25, cap_id::WALLET, 2, 0,
+        R"({"recipientId":"user_bob","amount":"50000","token":"MEZON","purpose":"tip","memo":"Coffee","idempotencyKey":"k-1"})"));
+    auto call_mismatch = encode_control_message(ControlMessage::cap_call(
+        26, cap_id::WALLET, 2, 0,
+        R"({"recipientId":"user_bob","amount":"99999","token":"MEZON","purpose":"tip","memo":"Coffee","idempotencyKey":"k-1"})"));
+    auto call_ios_dig = encode_control_message(ControlMessage::cap_call(
+        27, cap_id::WALLET, 2, 0,
+        R"({"recipientId":"user_bob","amount":"500","token":"MEZON","purpose":"digital_good","idempotencyKey":"k-dig"})"));
+
+    WasmTestBuilder wb;
+    wb.add_mezon_imports();
+    uint32_t g_step = wb.add_global_i32(0, true);
+    uint32_t btn_off = wb.add_data(commit_btn);
+    uint32_t q_off = wb.add_data(call_query);
+    uint32_t c1_off = wb.add_data(call_cam1);
+    uint32_t c2_off = wb.add_data(call_cam2);
+    uint32_t rw_off = wb.add_data(call_req_wallet);
+    uint32_t fl_off = wb.add_data(call_float);
+    uint32_t sd_off = wb.add_data(call_send);
+    uint32_t rp_off = wb.add_data(call_replay);
+    uint32_t mm_off = wb.add_data(call_mismatch);
+    uint32_t dg_off = wb.add_data(call_ios_dig);
+
+    uint32_t l_10 = wb.add_str("10:0");
+    uint32_t l_20 = wb.add_str("20:0");
+    uint32_t l_21 = wb.add_str("21:1");
+    uint32_t l_22 = wb.add_str("22:0");
+    uint32_t l_23 = wb.add_str("23:6");
+    uint32_t l_24 = wb.add_str("24:0");
+    uint32_t l_25 = wb.add_str("25:0");
+    uint32_t l_26 = wb.add_str("26:6");
+    uint32_t l_27 = wb.add_str("27:1");
+    wb.add_bump_alloc();
+
+    std::vector<uint8_t> mb;
+    emit_send_commit_data(mb, btn_off, static_cast<uint32_t>(commit_btn.size()));
+    emit_send_cap_data(mb, q_off, static_cast<uint32_t>(call_query.size()));
+    mb.push_back(0x0B);
+    wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+    std::vector<uint8_t> msg;
+    auto emit_step = [&](int32_t step_num, uint32_t off, uint32_t sz) {
+        push_global_get(msg, g_step); push_i32_const(msg, step_num); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        push_i32_const(msg, static_cast<int32_t>(off));
+        push_local_get(msg, 0); push_i64_load(msg, 19);
+        push_i64_store(msg, 13);
+        emit_send_cap_data(msg, off, sz);
+        msg.push_back(0x0F);  // return
+        msg.push_back(0x0B);
+    };
+    push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x10); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    push_global_get(msg, g_step); push_i32_const(msg, 1); msg.push_back(0x6A); push_global_set(msg, g_step);
+    emit_step(1, c1_off, static_cast<uint32_t>(call_cam1.size()));
+    emit_step(2, c2_off, static_cast<uint32_t>(call_cam2.size()));
+    emit_step(3, rw_off, static_cast<uint32_t>(call_req_wallet.size()));
+    emit_step(4, fl_off, static_cast<uint32_t>(call_float.size()));
+    emit_step(5, sd_off, static_cast<uint32_t>(call_send.size()));
+    emit_step(6, rp_off, static_cast<uint32_t>(call_replay.size()));
+    emit_step(7, mm_off, static_cast<uint32_t>(call_mismatch.size()));
+    emit_step(8, dg_off, static_cast<uint32_t>(call_ios_dig.size()));
+    msg.push_back(0x0B);
+
+    auto emit_cap_check = [&](int32_t rid, int32_t st, uint32_t loff) {
+        push_local_get(msg, 0); push_i32_load(msg, 5); push_i32_const(msg, rid); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        push_local_get(msg, 0); push_i32_load16_u(msg, 9); push_i32_const(msg, st); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        emit_log_data(msg, 1, loff, 4);
+        msg.push_back(0x0B); msg.push_back(0x0B);
+    };
+    push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x21); msg.push_back(0x46);
+    msg.push_back(0x04); msg.push_back(0x40);
+    emit_cap_check(10, 0, l_10);
+    emit_cap_check(20, 0, l_20);
+    emit_cap_check(21, 1, l_21);
+    emit_cap_check(22, 0, l_22);
+    emit_cap_check(23, 6, l_23);
+    emit_cap_check(24, 0, l_24);
+    emit_cap_check(25, 0, l_25);
+    emit_cap_check(26, 6, l_26);
+    emit_cap_check(27, 1, l_27);
+    msg.push_back(0x0B);
+    msg.push_back(0x0B);
+    wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
+
+    CappManifest m = make_sample_manifest();
+    m.id = "ai.mezon.walletffi";
+    m.capabilities.camera = true;
+    m.capabilities.audio = false;
+    m.capabilities.wallet_send_token = true;
+    auto wasm_bytes = wb.build();
+    auto mza = pack_mza(m, {BundleInputFile{"dist/app.wasm", wasm_bytes, false}});
+
+    // Non-boolean capability field rejected by manifest_from_json
+    require_throws([&]() {
+        JsonValue bad = manifest_to_json(m);
+        JsonValue caps_obj = *bad.get("capabilities");
+        caps_obj.set("camera", JsonValue("yes"));
+        bad.set("capabilities", std::move(caps_obj));
+        (void)manifest_from_json(bad);
+    }, "non-boolean camera rejected");
+
+    // 1. C-FFI lifecycle: preload grants before load, resolve perm & wallet, post-load platform switch
+    MzaHostHandle* h = mza_host_create();
+    REQUIRE(h != nullptr);
+    REQUIRE(mza_host_set_permission_grants_json(h, R"({"camera":{"status":"granted","mode":"once"}})") == 0);
+    REQUIRE(mza_host_load_bundle(h, mza.data(), mza.size(), "inst-wf", "u1", "Alice", "c1", 400.0f, 600.0f, 0, nullptr) == 0);
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 1: camera once consumed -> ok
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 2: camera prompt fail-closed -> denied
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 3: request wallet.send_token
+
+    char* p_perm_raw = mza_host_take_pending_permission_requests_json(h);
+    REQUIRE(p_perm_raw != nullptr);
+    JsonValue p_perm = parse_json(p_perm_raw);
+    mza_host_string_free(p_perm_raw);
+    REQUIRE(p_perm.as_array().size() == 1);
+    REQUIRE(p_perm.as_array()[0].get("reqId")->as_u64() == 22);
+    REQUIRE(p_perm.as_array()[0].get("scope")->as_string() == "wallet.send_token");
+    REQUIRE(mza_host_resolve_permission_response(h, 22, cap_status::OK, R"({"granted":true,"mode":"once"})") == 0);
+
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 4: float amount rejected
+    char* p_none = mza_host_take_pending_wallet_requests_json(h);
+    REQUIRE(p_none != nullptr);
+    REQUIRE(parse_json(p_none).as_array().empty());
+    mza_host_string_free(p_none);
+
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 5: normalized wallet send queued
+    char* p_wal_raw = mza_host_take_pending_wallet_requests_json(h);
+    REQUIRE(p_wal_raw != nullptr);
+    JsonValue p_wal = parse_json(p_wal_raw);
+    mza_host_string_free(p_wal_raw);
+    REQUIRE(p_wal.as_array().size() == 1);
+    const auto& w0 = p_wal.as_array()[0];
+    REQUIRE(w0.get("reqId")->as_u64() == 24);
+    REQUIRE(w0.get("recipientId")->as_string() == "user_bob");
+    REQUIRE(w0.get("token")->as_string() == "MEZON");
+    REQUIRE(w0.get("idempotencyKey")->as_string() == "k-1");
+    REQUIRE(w0.get("permissionStatus")->as_string() == "granted");
+    REQUIRE(mza_host_resolve_wallet_response(h, 24, cap_status::OK, R"({"transactionId":"tx-ffi-1"})") == 0);
+
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 6: replay hits cached receipt synchronously
+    char* p_replay = mza_host_take_pending_wallet_requests_json(h);
+    REQUIRE(p_replay != nullptr);
+    REQUIRE(parse_json(p_replay).as_array().empty());
+    mza_host_string_free(p_replay);
+
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 7: mismatch rejected
+    REQUIRE(mza_host_set_platform(h, 1) == 0);    // post-load switch to iOS
+    REQUIRE(mza_host_dispatch_press(h, 1) == 0);  // step 8: digital_good blocked on iOS
+    char* p_ios = mza_host_take_pending_wallet_requests_json(h);
+    REQUIRE(p_ios != nullptr);
+    REQUIRE(parse_json(p_ios).as_array().empty());
+    mza_host_string_free(p_ios);
+    mza_host_destroy(h);
+
+    // 2. Direct CappHost run to assert every guest-visible CAP_RESULT status code and once consumption
+    HostLaunchConfig cfg{};
+    cfg.instance_id = "wf-direct";
+    cfg.user_id = "u1";
+    cfg.display_name = "Alice";
+    cfg.channel_id = "c1";
+    cfg.viewport_width = 400.0f;
+    cfg.viewport_height = 600.0f;
+    cfg.initial_permission_grants_json = R"({"camera":{"status":"granted","mode":"once"}})";
+    auto host = CappHost::from_mza_bytes(mza.data(), mza.size(), cfg);
+    REQUIRE(host->permissions.status(PermissionScope::Camera) == PermissionStatus::Granted);
+    host->press_button(1);
+    REQUIRE(host->permissions.status(PermissionScope::Camera) == PermissionStatus::Prompt);
+    host->press_button(1);
+    host->press_button(1);
+    host->resolve_permission_response(22, cap_status::OK, R"({"granted":true,"mode":"once"})");
+    REQUIRE(host->permissions.status(PermissionScope::WalletSendToken) == PermissionStatus::Granted);
+    host->press_button(1);
+    host->press_button(1);
+    host->resolve_wallet_response(24, cap_status::OK, R"({"transactionId":"tx-ffi-2"})");
+    REQUIRE(host->permissions.status(PermissionScope::WalletSendToken) == PermissionStatus::Prompt);
+    host->press_button(1);
+    host->press_button(1);
+    host->wallet.set_platform(HostPlatformKind::Ios);
+    host->press_button(1);
+
+    std::vector<std::string> expected{"10:0", "20:0", "21:1", "22:0", "23:6", "24:0", "25:0", "26:6", "27:1"};
+    for (const auto& tag : expected) {
+        bool found = false;
+        for (const auto& entry : host->sandbox->logs()) {
+            if (entry.second == tag) { found = true; break; }
+        }
+        REQUIRE(found);
+    }
 }
 
 void test_host_remote_video_policy_streaming_and_bindings() {
@@ -1997,6 +2226,7 @@ int main() {
         {"ffi_private_voice_room_and_media_controls", test_ffi_private_voice_room_and_media_controls},
         {"p0_p1_p2_native_regressions", test_p0_p1_p2_native_regressions},
         {"permissions_and_wallet_policy_guards", test_permissions_and_wallet_policy_guards},
+        {"ffi_permissions_and_wallet_lifecycle", test_ffi_permissions_and_wallet_lifecycle},
     };
 
     std::cout << "WAMR engine mode: " << mza_host_wasm_engine_mode() << "\n";

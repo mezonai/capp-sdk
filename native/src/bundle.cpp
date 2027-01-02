@@ -248,9 +248,18 @@ CappManifest manifest_from_json(const JsonValue& v) {
     if (const auto* b = caps->get("sfu_remote_video")) m.capabilities.sfu_remote_video = b->as_bool();
     if (const auto* b = caps->get("sfu_voice_room")) m.capabilities.sfu_voice_room = b->as_bool();
     if (const auto* b = caps->get("payments")) m.capabilities.payments = b->as_bool();
-    if (const auto* b = caps->get("camera")) m.capabilities.camera = b->as_bool();
-    if (const auto* b = caps->get("audio")) m.capabilities.audio = b->as_bool();
-    if (const auto* b = caps->get("wallet_send_token")) m.capabilities.wallet_send_token = b->as_bool();
+    if (const auto* b = caps->get("camera")) {
+        if (!b->is_bool()) throw BundleError("capabilities.camera must be boolean");
+        m.capabilities.camera = b->as_bool();
+    }
+    if (const auto* b = caps->get("audio")) {
+        if (!b->is_bool()) throw BundleError("capabilities.audio must be boolean");
+        m.capabilities.audio = b->as_bool();
+    }
+    if (const auto* b = caps->get("wallet_send_token")) {
+        if (!b->is_bool()) throw BundleError("capabilities.wallet_send_token must be boolean");
+        m.capabilities.wallet_send_token = b->as_bool();
+    }
 
     if (const auto* assets = v.get("assets"); assets && !assets->is_null()) {
         if (!assets->is_object()) throw BundleError("manifest.assets must be object");

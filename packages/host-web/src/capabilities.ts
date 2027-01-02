@@ -441,6 +441,50 @@ export class CapabilityBroker {
     this.permissionGrants.delete(scope);
   }
 
+  private consumeIfOnce(scope: PermissionScope): void {
+    const entry = this.permissionGrants.get(scope);
+    if (entry?.status === "granted" && entry.mode === "once") {
+      this.permissionGrants.delete(scope);
+    }
+  }
+
+  private async ensureMediaPermission(
+    scope: "camera" | "audio",
+    reason: string,
+    failClosedWithoutPrompt: boolean
+  ): Promise<void> {
+    const status = this.getPermissionStatus(scope);
+    if (status === "undeclared") {
+      throw Object.assign(new Error(`${scope} capability is not declared in manifest`), {
+        statusCode: CapStatus.PERMISSION_DENIED,
+      });
+    }
+    if (status === "denied") {
+      throw Object.assign(new Error(`${scope} permission denied by user`), {
+        statusCode: CapStatus.PERMISSION_DENIED,
+      });
+    }
+    if (status === "prompt") {
+      if (!this.opts.onRequestPermission) {
+        if (failClosedWithoutPrompt) {
+          throw Object.assign(new Error(`${scope} permission not granted`), {
+            statusCode: CapStatus.PERMISSION_DENIED,
+          });
+        }
+        return;
+      }
+      const decision = await this.opts.onRequestPermission({ scope, reason });
+      if (!decision.granted) {
+        this.setPermissionGrant(scope, "denied");
+        throw Object.assign(new Error(`${scope} permission denied by user`), {
+          statusCode: CapStatus.PERMISSION_DENIED,
+        });
+      }
+      this.setPermissionGrant(scope, "granted", decision.mode ?? "once");
+    }
+    this.consumeIfOnce(scope);
+  }
+
   mintAuthJwt(audience: string, nowSec = Math.floor(Date.now() / 1000)): string {
     if (!this.opts.manifest.capabilities.auth_audiences.includes(audience)) {
       throw new Error(`Audience not allowlisted: ${audience}`);
@@ -807,6 +851,7 @@ export class CapabilityBroker {
                 statusCode: CapStatus.PERMISSION_DENIED,
               });
             }
+            await this.ensureMediaPermission("audio", "Monitor microphone audio levels", false);
             this.audioMeterSubscriptions.set(msg.reqId, 1);
             result = { subscribed: true };
             break;
@@ -818,30 +863,11 @@ export class CapabilityBroker {
               });
             }
             if (payload.source === "camera") {
-              const camStatus = this.getPermissionStatus("camera");
-              if (camStatus === "undeclared") {
-                throw Object.assign(new Error("camera capability is not declared in manifest"), {
-                  statusCode: CapStatus.PERMISSION_DENIED,
-                });
-              }
-              if (camStatus === "denied") {
-                throw Object.assign(new Error("Camera permission denied by user"), {
-                  statusCode: CapStatus.PERMISSION_DENIED,
-                });
-              }
-              if (camStatus === "prompt" && this.opts.onRequestPermission) {
-                const decision = await this.opts.onRequestPermission({
-                  scope: "camera",
-                  reason: typeof payload.reason === "string" ? payload.reason : "Capture a photo with your camera",
-                });
-                if (!decision.granted) {
-                  this.setPermissionGrant("camera", "denied");
-                  throw Object.assign(new Error("Camera permission denied by user"), {
-                    statusCode: CapStatus.PERMISSION_DENIED,
-                  });
-                }
-                this.setPermissionGrant("camera", "granted", decision.mode ?? "once");
-              }
+              await this.ensureMediaPermission(
+                "camera",
+                typeof payload.reason === "string" ? payload.reason : "Capture a photo with your camera",
+                true
+              );
             }
             result = this.opts.onPickMedia
               ? await this.opts.onPickMedia(payload)
@@ -907,6 +933,12 @@ export class CapabilityBroker {
               }
               const audio = payload.audio !== false;
               const video = Boolean(payload.video);
+              if (audio) {
+                await this.ensureMediaPermission("audio", "Join voice room with microphone audio", false);
+              }
+              if (video) {
+                await this.ensureMediaPermission("camera", "Join voice room with camera video", false);
+              }
               const next = this.opts.voiceRoom
                 ? await this.opts.voiceRoom.join({ roomKey, audio, video })
                 : {
@@ -953,6 +985,11 @@ export class CapabilityBroker {
                 throw Object.assign(new Error("Must join private voice room first"), {
                   statusCode: CapStatus.INVALID_ARGS,
                 });
+              }
+              if (enabled && msg.methodId === 7) {
+                await this.ensureMediaPermission("audio", "Enable microphone in voice room", false);
+              } else if (enabled && msg.methodId === 8) {
+                await this.ensureMediaPermission("camera", "Enable camera in voice room", false);
               }
               let next: VoiceSessionSnapshot;
               if (this.opts.voiceRoom) {
@@ -1371,6 +1408,7 @@ export class CapabilityBroker {
           try {
             result = await transferPromise;
           } finally {
+            this.consumeIfOnce("wallet.send_token");
             if (this.inFlightWalletTransfers.get(idempotencyKey)?.promise === transferPromise) {
               this.inFlightWalletTransfers.delete(idempotencyKey);
             }

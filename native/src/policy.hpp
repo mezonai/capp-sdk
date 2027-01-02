@@ -220,6 +220,7 @@ public:
     PermissionGrantMode mode(PermissionScope scope) const;
     void set_grant(PermissionScope scope, bool granted, PermissionGrantMode mode);
     void revoke(PermissionScope scope);
+    void consume_if_once(PermissionScope scope);
 
 private:
     bool camera_declared_;
@@ -278,6 +279,11 @@ public:
     void validate_transfer_params(const WalletTransferParams& params) const;
     std::string fingerprint(const WalletTransferParams& params) const;
     std::optional<WalletTransferReceipt> find_cached_receipt(const WalletTransferParams& params) const;
+    WalletTransferReceipt record_confirmed_transfer(
+        const WalletTransferParams& params,
+        const std::string& tx_id_override = "",
+        const std::string& tx_hash_override = "",
+        uint64_t timestamp_ms_override = 0);
     WalletTransferReceipt authorize_transfer(
         ChatGestureGuard& gesture_guard,
         PermissionPolicyGuard& permissions,

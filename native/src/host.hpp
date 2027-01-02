@@ -40,6 +40,7 @@ struct HostLaunchConfig {
     std::optional<std::string> kv_db_path;
     std::optional<std::array<uint8_t, 32>> kv_dek;
     std::optional<std::string> initial_web_app_data;
+    std::optional<std::string> initial_permission_grants_json;
     HostPlatformKind platform = HostPlatformKind::Desktop;
 };
 
@@ -109,6 +110,7 @@ struct PendingPermissionRequest {
 struct PendingWalletTransferRequest {
     uint32_t req_id = 0;
     WalletTransferParams params;
+    PermissionStatus permission_status = PermissionStatus::Prompt;
     uint64_t gesture_token = 0;
 };
 

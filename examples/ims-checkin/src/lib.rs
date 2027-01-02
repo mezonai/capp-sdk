@@ -97,6 +97,8 @@ struct ImsCheckinApp {
     capture_req: u32,
     checkin_req: u32,
     confirm_req: u32,
+    capture_in_flight: bool,
+    checkin_in_flight: bool,
     auth_in_flight: bool,
     refreshed_for_pending: bool,
     pending_action: Option<PendingAction>,
@@ -297,6 +299,9 @@ impl ImsCheckinApp {
     }
 
     fn submit_checkin(&mut self, reset_refresh_flag: bool) {
+        if self.checkin_in_flight {
+            return;
+        }
         if self.captured_data_url.is_empty() {
             self.set_status("Capture a photo first.", TokenId::StatusWarning);
             return;
@@ -312,6 +317,7 @@ impl ImsCheckinApp {
         if reset_refresh_flag {
             self.refreshed_for_pending = false;
         }
+        self.checkin_in_flight = true;
         self.pending_action = Some(PendingAction::CheckIn);
         let url = format!("{IMS_API_BASE}/face-id/check-in");
         let bearer = format!("Bearer {}", self.access_token);
@@ -398,6 +404,7 @@ impl ImsCheckinApp {
     }
 
     fn handle_checkin_response(&mut self, http_status: i64, resp_body: &str) {
+        self.checkin_in_flight = false;
         if http_status == 401 && !self.refreshed_for_pending {
             self.refreshed_for_pending = true;
             self.start_token_refresh_or_relogin();
@@ -903,6 +910,10 @@ impl Capp for ImsCheckinApp {
                 self.ack_event_seq = ev.event_seq;
                 match ev.handler_id {
                     H_CAPTURE => {
+                        if self.capture_in_flight {
+                            return;
+                        }
+                        self.capture_in_flight = true;
                         self.set_status("Opening camera…", TokenId::StatusInfo);
                         self.capture_req = self
                             .caps
@@ -911,7 +922,11 @@ impl Capp for ImsCheckinApp {
                     H_SUBMIT => self.submit_checkin(true),
                     H_REAUTH => {
                         self.clear_tokens();
+                        self.pending_action = None;
+                        self.pending_confirm = None;
+                        self.checkin_in_flight = false;
                         self.refreshed_for_pending = false;
+                        self.set_modal_open(false, "", 0.0);
                         self.start_host_login(true);
                     }
                     H_SHARE => {
@@ -978,11 +993,16 @@ impl Capp for ImsCheckinApp {
                     return;
                 }
                 if req_id == self.capture_req {
+                    self.capture_in_flight = false;
                     if status == CapStatus::Ok as u16 {
                         self.handle_capture_result(&payload);
                     } else {
                         let msg = extract_error_message(&payload, status as i64);
-                        self.set_status(&format!("Camera cancelled: {msg}"), TokenId::StatusWarning);
+                        if status == CapStatus::PermissionDenied as u16 {
+                            self.set_status(&format!("Camera permission denied: {msg}"), TokenId::TextDanger);
+                        } else {
+                            self.set_status(&format!("Camera cancelled: {msg}"), TokenId::StatusWarning);
+                        }
                     }
                     return;
                 }
@@ -1068,6 +1088,7 @@ impl Capp for ImsCheckinApp {
                 }
                 if req_id == self.checkin_req {
                     if status != CapStatus::Ok as u16 {
+                        self.checkin_in_flight = false;
                         self.pending_action = None;
                         let msg = extract_error_message(&payload, status as i64);
                         self.set_status(&format!("Check In Failed: {msg}"), TokenId::TextDanger);

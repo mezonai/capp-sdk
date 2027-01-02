@@ -39,6 +39,7 @@ const H_SEND_TOKEN: u32 = 8;
 const H_SHARE: u32 = 9;
 
 const KV_LAST_TX: &str = "last_tx_summary";
+const KV_TX_COUNTER: &str = "tip_tx_counter";
 
 #[derive(Default)]
 struct TokenTipApp {
@@ -63,7 +64,13 @@ struct TokenTipApp {
     req_wallet: u32,
     revoke_reqs: Vec<u32>,
     send_req: u32,
+    share_req: u32,
     kv_get_req: u32,
+    kv_counter_req: u32,
+    send_in_flight: bool,
+    cam_in_flight: bool,
+    audio_in_flight: bool,
+    wallet_in_flight: bool,
 }
 
 impl TokenTipApp {
@@ -271,6 +278,7 @@ impl Capp for TokenTipApp {
 
         self.refresh_permissions();
         self.kv_get_req = self.caps.kv_get(KV_LAST_TX);
+        self.kv_counter_req = self.caps.kv_get(KV_TX_COUNTER);
     }
 
     fn on_message(&mut self, msg: HostMessage) {
@@ -279,6 +287,10 @@ impl Capp for TokenTipApp {
                 self.ack_event_seq = ev.event_seq;
                 match ev.handler_id {
                     H_REQ_CAM => {
+                        if self.cam_in_flight {
+                            return;
+                        }
+                        self.cam_in_flight = true;
                         self.req_cam = self.caps.permissions_request(
                             "camera",
                             "Take photos inside the app",
@@ -286,6 +298,10 @@ impl Capp for TokenTipApp {
                         );
                     }
                     H_REQ_AUDIO => {
+                        if self.audio_in_flight {
+                            return;
+                        }
+                        self.audio_in_flight = true;
                         self.req_audio = self.caps.permissions_request(
                             "audio",
                             "Record or stream microphone audio",
@@ -293,6 +309,10 @@ impl Capp for TokenTipApp {
                         );
                     }
                     H_REQ_WALLET => {
+                        if self.wallet_in_flight {
+                            return;
+                        }
+                        self.wallet_in_flight = true;
                         self.req_wallet = self.caps.permissions_request(
                             "wallet.send_token",
                             "Initiate token transfer prompts",
@@ -323,16 +343,40 @@ impl Capp for TokenTipApp {
                         }
                     }
                     H_SEND_TOKEN => {
-                        self.tx_counter += 1;
+                        if self.send_in_flight {
+                            return;
+                        }
                         let recipient = self.recipient.trim().to_owned();
                         let amount = self.amount.trim().to_owned();
                         let memo_owned = self.memo.trim().to_owned();
+                        if recipient.is_empty() {
+                            self.set_status("Recipient ID is required.", TokenId::StatusWarning);
+                            return;
+                        }
+                        let valid_amount = !amount.is_empty()
+                            && amount.len() <= 18
+                            && !amount.starts_with('0')
+                            && amount.bytes().all(|b| b.is_ascii_digit());
+                        if !valid_amount {
+                            self.set_status(
+                                "Amount must be a positive integer (1..18 digits).",
+                                TokenId::StatusWarning,
+                            );
+                            return;
+                        }
+                        self.tx_counter += 1;
+                        let counter_str = self.tx_counter.to_string();
+                        let _ = self.caps.kv_set(KV_TX_COUNTER, &counter_str);
                         let idem = format!("tip_{}_{}", self.tx_counter, amount);
                         let memo_opt = if memo_owned.is_empty() {
                             None
                         } else {
                             Some(memo_owned.as_str())
                         };
+                        self.send_in_flight = true;
+                        let mut c = self.next_commit();
+                        c.patch_props(NODE_BTN_SEND, PropList::new().disabled(true));
+                        c.send();
                         self.set_status("Waiting for host wallet confirmation…", TokenId::StatusInfo);
                         self.send_req = self.caps.wallet_send_token(
                             &recipient,
@@ -346,7 +390,7 @@ impl Capp for TokenTipApp {
                     }
                     H_SHARE => {
                         if self.can_post_card && !self.last_tx.is_empty() {
-                            let _ = self.caps.chat_post_card(
+                            self.share_req = self.caps.chat_post_card(
                                 "Token Transfer Receipt",
                                 &self.last_tx,
                                 Some("Confirmed via Mezon Wallet"),
@@ -378,6 +422,13 @@ impl Capp for TokenTipApp {
                     return;
                 }
                 if req_id == self.req_cam || req_id == self.req_audio || req_id == self.req_wallet {
+                    if req_id == self.req_cam {
+                        self.cam_in_flight = false;
+                    } else if req_id == self.req_audio {
+                        self.audio_in_flight = false;
+                    } else if req_id == self.req_wallet {
+                        self.wallet_in_flight = false;
+                    }
                     if status == CapStatus::Ok as u16 {
                         if let Some(val) = parse_json(&payload) {
                             let st = val.get("status").and_then(|v| v.as_str()).unwrap_or("unknown");
@@ -422,6 +473,10 @@ impl Capp for TokenTipApp {
                     return;
                 }
                 if req_id == self.send_req {
+                    self.send_in_flight = false;
+                    let mut btn_c = self.next_commit();
+                    btn_c.patch_props(NODE_BTN_SEND, PropList::new().disabled(false));
+                    btn_c.send();
                     if status == CapStatus::Ok as u16 {
                         if let Some(val) = parse_json(&payload) {
                             let tx_id = val.get("transactionId").and_then(|v| v.as_str()).unwrap_or("tx");
@@ -444,6 +499,24 @@ impl Capp for TokenTipApp {
                     } else {
                         let msg = Self::error_from_payload(&payload, status);
                         self.set_status(&format!("Transfer failed: {msg}"), TokenId::TextDanger);
+                    }
+                    return;
+                }
+                if req_id == self.share_req && self.share_req != 0 {
+                    self.share_req = 0;
+                    if status != CapStatus::Ok as u16 {
+                        let msg = Self::error_from_payload(&payload, status);
+                        self.set_status(&format!("Share failed: {msg}"), TokenId::TextDanger);
+                    } else {
+                        self.set_status("Receipt shared to chat.", TokenId::StatusSuccess);
+                    }
+                    return;
+                }
+                if req_id == self.kv_counter_req && status == CapStatus::Ok as u16 {
+                    if let Some(s) = parse_json(&payload).and_then(|v| v.as_str().map(str::to_owned)) {
+                        if let Ok(parsed) = s.parse::<u32>() {
+                            self.tx_counter = self.tx_counter.max(parsed);
+                        }
                     }
                     return;
                 }
