@@ -154,12 +154,10 @@ export function runDoctor(projectDir: string): DoctorReport {
       });
     }
 
-    if (manifest.ui_mode === "retained") {
-      const entryPath = path.join(projectDir, manifest.entry);
-      if (fs.existsSync(entryPath)) {
-        const bytes = new Uint8Array(fs.readFileSync(entryPath));
-        inspectEntryWasm(bytes, manifest.entry, budgets.maxHeapMb, budgets.maxAssetBytes, findings);
-      }
+    const entryPath = path.join(projectDir, manifest.entry);
+    if (fs.existsSync(entryPath)) {
+      const bytes = new Uint8Array(fs.readFileSync(entryPath));
+      inspectEntryWasm(bytes, manifest.entry, budgets.maxHeapMb, budgets.maxAssetBytes, findings);
     }
 
     if (manifest.integrity?.wasm_compute) {
@@ -208,22 +206,13 @@ export function runDoctor(projectDir: string): DoctorReport {
         const reader = openMza(bytes, { requireDeveloperSig: false, requireRegistrySig: false });
         const mzaBudgets = clampHostBudgets(reader.manifest);
         const entryBytes = reader.readFile(reader.manifest.entry);
-        if (reader.manifest.ui_mode === "retained") {
-          inspectEntryWasm(
-            entryBytes,
-            reader.manifest.entry,
-            mzaBudgets.maxHeapMb,
-            mzaBudgets.maxAssetBytes,
-            findings
-          );
-        } else if (entryBytes.byteLength > mzaBudgets.maxAssetBytes) {
-          findings.push({
-            severity: "error",
-            code: "OVERSIZED_BUNDLE",
-            message: `Bundle entry exceeds ${mzaBudgets.maxAssetBytes} bytes`,
-            file: reader.manifest.entry,
-          });
-        }
+        inspectEntryWasm(
+          entryBytes,
+          reader.manifest.entry,
+          mzaBudgets.maxHeapMb,
+          mzaBudgets.maxAssetBytes,
+          findings
+        );
       } catch (err) {
         findings.push({
           severity: "error",

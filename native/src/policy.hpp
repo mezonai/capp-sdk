@@ -300,16 +300,4 @@ private:
     std::unordered_map<std::string, std::pair<std::string, WalletTransferReceipt>> receipts_;
 };
 
-enum class WebViewPlacement { Inline, Stage, Modal };
-
-class WebViewStageGuard {
-public:
-    void open_stage(const CappManifest& manifest, const std::string& instance_id, WebViewPlacement placement);
-    void close_stage(std::string_view instance_id);
-
-private:
-    std::mutex mu_;
-    std::optional<std::string> active_instance_id_;
-};
-
 }  // namespace mezon::capp

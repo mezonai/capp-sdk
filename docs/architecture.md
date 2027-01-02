@@ -2,27 +2,27 @@
 
 [Back to README](../README.md)
 
-This document defines the **Hybrid WebAssembly (WAMR)** runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), explains the separation between retained UI Capps and WebView games, and addresses security isolation, mobile App Store compliance, Android W^X, storage encryption, and lifecycle guarantees.
+This document defines the **Hybrid WebAssembly (WAMR)** runtime architecture across all four Mezon client targets (**Web**, **Desktop Rust GPUI**, **Android**, and **iOS**), and addresses security isolation, mobile App Store compliance, Android W^X, storage encryption, and lifecycle guarantees.
 
 ---
 
-## 1. Core Architectural Principles and UI Mode Split
+## 1. Core Architectural Principles (Pure Core WebAssembly)
 
-Capps fall into two distinct runtime categories separated via the manifest `ui_mode` field:
+Mezon Capps run exclusively in **`"ui_mode": "retained"`** Core WebAssembly mode — WebView UI mode (`.html` entries) is not supported:
 
-| Aspect | `"ui_mode": "retained"` | `"ui_mode": "webview"` |
-| :--- | :--- | :--- |
-| **Entry Format** | Core WebAssembly (`"entry": "dist/app.wasm"`) compiled from Rust, C, or C++. | Sandboxed HTML/JS/WebGL/WebGPU (`"entry": "dist/index.html"` or `index.html`). |
-| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, turn-based games, charts, 2D canvases (`surface2d`), remote call camera tiles (`videoTile`). | Full 3D/physics games, Godot/Unity/Babylon.js/Pixi exports, WebGL/WebGPU scenes. |
-| **Placement** | Inline in chat threads, sidebars, popovers, modals. | Dedicated stage/modal container only (never inline in chat). |
-| **Rendering** | Native host widgets (`Shadow DOM`, `GPUI`, `Compose`/`Views`, `UIKit`). | Host WebView / Sandboxed `<iframe>` with WebGL/WebGPU. |
-| **Cold Start & RAM** | Target `< 50 ms` warm, `< 20 MB` RSS per instance. | Higher startup/memory overhead; strict single-active-stage limit (`maxActive = 1`). |
+| Aspect | `"ui_mode": "retained"` (Only Supported Mode) |
+| :--- | :--- |
+| **Entry Format** | Core WebAssembly (`"entry": "dist/app.wasm"`) compiled from Rust, C, or C++. |
+| **Use Cases** | Polls, standup bots, forms, Kanban cards, channel utilities, turn-based games, charts, 2D canvases (`surface2d`), remote call camera tiles (`videoTile`). |
+| **Placement** | Inline in chat threads, sidebars, popovers, modals. |
+| **Rendering** | Native host widgets (`Shadow DOM`, `GPUI`, `Compose`/`Views`, `UIKit`). |
+| **Cold Start & RAM** | Target `< 50 ms` warm, `< 20 MB` RSS per instance. |
 
 ### Why `surface2d` Replaces Cross-Platform GPU Texture Bridging
 
 Streaming raw 1080p@60Hz RGBA frames across a Wasm binary ring consumes ~500 MB/s of memory bandwidth, burning mobile battery, and Rust GPUI runs on **Metal** (macOS), **Blade/Vulkan** (Linux), and **DirectX** (Windows) without a single portable external GPU texture import API.
 
-**Resolution:** [`surface2d`](wire-protocol.md#7-side-channel-binary-ring-surface2d-and-streams) provides a compact **2D Draw-Command List** (`CLEAR`, `SAVE`/`RESTORE`, `TRANSFORM`, `CLIP_RECT`, `FILL_RECT`, `STROKE_PATH`, `DRAW_TEXT`, `BLIT_ASSET`) sent over a decoupled binary ring (`MZ2D`) and rasterized natively via Canvas2D (Web), GPUI/Skia paths (Desktop), Android Canvas/Skia, and CoreGraphics/Metal (iOS). Full 3D/shader engines use `"ui_mode": "webview"` in a dedicated stage/modal shell.
+**Resolution:** [`surface2d`](wire-protocol.md#7-side-channel-binary-ring-surface2d-and-streams) provides a compact **2D Draw-Command List** (`CLEAR`, `SAVE`/`RESTORE`, `TRANSFORM`, `CLIP_RECT`, `FILL_RECT`, `STROKE_PATH`, `DRAW_TEXT`, `BLIT_ASSET`) sent over a decoupled binary ring (`MZ2D`) and rasterized natively via Canvas2D (Web), GPUI/Skia paths (Desktop), Android Canvas/Skia, and CoreGraphics/Metal (iOS).
 
 ---
 
@@ -68,7 +68,6 @@ All retained Capps run as **Core WebAssembly** implementing the `mezon_capp_v1` 
 ### C. App Store Compliance (iOS) & Android W^X
 - **iOS App Store Guidelines 2.5.2 & 4.7:**
   - On iOS, `WAMR` is compiled exclusively in **Fast-Interpreter mode** with zero JIT code generators (`fast_jit` / `asmjit` / LLVM JIT) and zero downloaded AOT native machine code. All `.mza` bundles are signed Core Wasm bytecode interpreted inside a strict capability sandbox (`"mezon"` imports only).
-  - If Apple App Review requires WebKit execution for specific third-party interactive experiences, Mezon retains **`WKWebView` (`"ui_mode": "webview"`)** as a fallback container.
 - **Android W^X (Write XOR Execute):**
   - Modern Android targets restrict writable+executable pages from untrusted locations. WAMR `wamr-fast-interp` on `arm64`/`arm` avoids runtime code emission completely; on `x86_64` desktop/emulator targets where Fast-JIT runs, WAMR manages dedicated `mmap`/`mprotect` transitions strictly inside the host runtime.
 

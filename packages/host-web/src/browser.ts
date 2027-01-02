@@ -42,13 +42,6 @@ import {
   type WasmMountConfig,
   type WasmSandboxLogEntry,
 } from "./wasm-sandbox.js";
-import {
-  WebViewStageError,
-  WebViewStageManager,
-  type OpenWebViewStageOptions,
-  type WebViewStagePlacement,
-  type WebViewStageSession,
-} from "./webview-stage.js";
 
 export {
   ShadowDomRenderer,
@@ -62,8 +55,6 @@ export {
   WasmComputeError,
   WasmCappSandbox,
   WasmSandboxError,
-  WebViewStageError,
-  WebViewStageManager,
   isRemoteVideoTrackAuthorized,
 };
 export type {
@@ -72,9 +63,6 @@ export type {
   WasmMountConfig,
   WasmSandboxLogEntry,
   ShadowRendererOptions,
-  OpenWebViewStageOptions,
-  WebViewStagePlacement,
-  WebViewStageSession,
   BoundVideoTileInfo,
   RemoteVideoAttachBinding,
   RemoteVideoTrackDescriptor,
@@ -205,15 +193,17 @@ export function validateManifestBrowser(raw: unknown): CappManifest {
   if (typeof m.min_host_version !== "string" || !SEMVER_RE.test(m.min_host_version)) {
     throw new Error(`Invalid min_host_version: ${String(m.min_host_version)}`);
   }
-  if (m.ui_mode !== "retained" && m.ui_mode !== "webview") {
-    throw new Error(`Invalid ui_mode: ${String(m.ui_mode)}`);
+  if (m.ui_mode !== "retained") {
+    throw new Error(
+      `Invalid ui_mode: ${String(m.ui_mode)} (only 'retained' Core Wasm mode is supported)`
+    );
   }
   if (typeof m.entry !== "string") {
     throw new Error("Manifest missing string entry path");
   }
   const entry = canonicalizeBrowserPath(m.entry);
-  if (m.ui_mode === "retained" && !entry.endsWith(".wasm")) {
-    throw new Error(`Retained ui_mode requires a .wasm entry (got ${entry})`);
+  if (!entry.endsWith(".wasm")) {
+    throw new Error(`Manifest entry must be a .wasm binary (got ${entry})`);
   }
   if (m.requested_tier !== "standard" && m.requested_tier !== "elevated") {
     throw new Error(`Invalid requested_tier: ${String(m.requested_tier)}`);
@@ -249,14 +239,8 @@ export function validateManifestBrowser(raw: unknown): CappManifest {
       throw new Error(`Manifest capabilities.${optBool} must be a boolean`);
     }
   }
-  if (m.ui_mode === "webview") {
-    if (!m.webview || typeof m.webview !== "object" || Array.isArray(m.webview)) {
-      throw new Error("WebView ui_mode requires webview metadata block");
-    }
-    const wv = m.webview as Record<string, unknown>;
-    if (wv.presentation !== "stage" && wv.presentation !== "modal") {
-      throw new Error(`Invalid webview.presentation: ${String(wv.presentation)}`);
-    }
+  if (m.webview !== undefined) {
+    throw new Error("WebView mode is not supported");
   }
   return {
     id: m.id,
@@ -283,7 +267,6 @@ export function validateManifestBrowser(raw: unknown): CappManifest {
     },
     ...(m.assets ? { assets: m.assets as CappManifest["assets"] } : {}),
     ...(m.integrity ? { integrity: m.integrity as CappManifest["integrity"] } : {}),
-    ...(m.webview ? { webview: m.webview as CappManifest["webview"] } : {}),
   };
 }
 

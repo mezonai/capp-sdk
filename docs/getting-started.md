@@ -158,8 +158,7 @@ Every capability must be declared explicitly in `mezon.app.json`:
 }
 ```
 
-- For `"ui_mode": "retained"`, `entry` **must** end with `.wasm`.
-- For `"ui_mode": "webview"`, `entry` continues to accept `.html` web game bundles unchanged.
+- `"ui_mode"` **must** be `"retained"` and `entry` **must** end with `.wasm` (WebView `.html` bundles are not supported).
 
 ---
 

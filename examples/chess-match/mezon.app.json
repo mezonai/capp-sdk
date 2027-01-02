@@ -8,7 +8,7 @@
   "entry": "dist/app.wasm",
   "requested_tier": "standard",
   "capabilities": {
-    "kv_local_quota_mb": 2,
+    "kv_local_quota_mb": 4,
     "auth_audiences": ["https://chess.example.com"],
     "network_allowlist": ["https://chess.example.com"],
     "image_proxy_allowlist": [],

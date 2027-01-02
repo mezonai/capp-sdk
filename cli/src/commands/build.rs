@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 use crate::commands::init::{find_monorepo_root, strip_windows_verbatim_prefix};
-use crate::manifest::{validate_manifest, CappManifest, UiMode};
+use crate::manifest::{validate_manifest, CappManifest};
 use crate::mza::{pack_mza, BundleInputFile};
 use crate::wasm_inspect::has_wasm_magic;
 
@@ -388,52 +388,40 @@ pub fn build_project(project_dir: &Path, out_file: Option<&Path>) -> Result<Buil
         fs::create_dir_all(parent)?;
     }
 
-    let is_html_webview = manifest.ui_mode == UiMode::Webview && manifest.entry.ends_with(".html");
     let mut files = Vec::new();
 
-    if is_html_webview {
-        if !out_entry_path.is_file() {
-            bail!("Missing webview entry HTML file: {}", manifest.entry);
-        }
-        files.push(BundleInputFile {
-            path: manifest.entry.clone(),
-            data: fs::read(&out_entry_path)?,
-            compress: Some(true),
-        });
-    } else {
-        let cargo_toml_path = abs_project_dir.join("Cargo.toml");
-        let c_candidates = [
-            abs_project_dir.join("src/app.c"),
-            abs_project_dir.join("src/app.cpp"),
-            abs_project_dir.join("src/app.cc"),
-        ];
-        let c_src = c_candidates.iter().find(|p| p.is_file());
+    let cargo_toml_path = abs_project_dir.join("Cargo.toml");
+    let c_candidates = [
+        abs_project_dir.join("src/app.c"),
+        abs_project_dir.join("src/app.cpp"),
+        abs_project_dir.join("src/app.cc"),
+    ];
+    let c_src = c_candidates.iter().find(|p| p.is_file());
 
-        if cargo_toml_path.is_file() {
-            build_rust_wasm(&abs_project_dir, &out_entry_path, repo_root.as_deref())?;
-        } else if let Some(src_path) = c_src {
-            build_c_wasm(
-                &abs_project_dir,
-                src_path,
-                &out_entry_path,
-                repo_root.as_deref(),
-            )?;
-        } else if !out_entry_path.is_file() {
-            bail!(
-                "No Cargo.toml, src/app.{{c,cpp}}, or prebuilt {} found in {}",
-                manifest.entry,
-                abs_project_dir.display()
-            );
-        }
-
-        let wasm_bytes = fs::read(&out_entry_path)?;
-        assert_wasm_magic(&wasm_bytes, &manifest.entry)?;
-        files.push(BundleInputFile {
-            path: manifest.entry.clone(),
-            data: wasm_bytes,
-            compress: Some(true),
-        });
+    if cargo_toml_path.is_file() {
+        build_rust_wasm(&abs_project_dir, &out_entry_path, repo_root.as_deref())?;
+    } else if let Some(src_path) = c_src {
+        build_c_wasm(
+            &abs_project_dir,
+            src_path,
+            &out_entry_path,
+            repo_root.as_deref(),
+        )?;
+    } else if !out_entry_path.is_file() {
+        bail!(
+            "No Cargo.toml, src/app.{{c,cpp}}, or prebuilt {} found in {}",
+            manifest.entry,
+            abs_project_dir.display()
+        );
     }
+
+    let wasm_bytes = fs::read(&out_entry_path)?;
+    assert_wasm_magic(&wasm_bytes, &manifest.entry)?;
+    files.push(BundleInputFile {
+        path: manifest.entry.clone(),
+        data: wasm_bytes,
+        compress: Some(true),
+    });
 
     if let Some(wasm_compute_rel) = manifest
         .integrity

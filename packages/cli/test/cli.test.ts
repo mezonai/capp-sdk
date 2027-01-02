@@ -135,7 +135,7 @@ test("CLI init (rust & c) -> build -> keygen -> sign -> doctor -> dev end-to-end
   }
 });
 
-test("CLI doctor and build enforce Wasm import/export rules, wasm_compute, WebView stage, and remote video caps", async () => {
+test("CLI doctor and build enforce Wasm import/export rules, wasm_compute, WebView rejection, and remote video caps", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "mezon-cli-wasm-rules-"));
   const badWasmDir = path.join(tmpDir, "bad-wasm-app");
   const webviewDir = path.join(tmpDir, "webview-stage-app");
@@ -180,7 +180,7 @@ test("CLI doctor and build enforce Wasm import/export rules, wasm_compute, WebVi
     });
     assert.deepEqual(Array.from(computeReader.readFile("dist/sim.wasm")), Array.from(validComputeWasm));
 
-    // 3. WebView Stage app stays supported with HTML entry
+    // 3. WebView ui_mode and HTML entries are rejected
     fs.mkdirSync(path.join(webviewDir, "dist"), { recursive: true });
     fs.mkdirSync(path.join(webviewDir, "src"), { recursive: true });
     fs.writeFileSync(
@@ -219,13 +219,10 @@ test("CLI doctor and build enforce Wasm import/export rules, wasm_compute, WebVi
       path.join(webviewDir, "dist/index.html"),
       '<!doctype html><html><body><canvas id="game"></canvas></body></html>'
     );
-    assert.equal(runDoctor(webviewDir).ok, true);
-    const builtWebview = await buildProject(webviewDir);
-    const webviewReader = openMza(builtWebview.mzaBytes, {
-      requireDeveloperSig: false,
-      requireRegistrySig: false,
-    });
-    assert.match(webviewReader.readText("dist/index.html"), /<canvas id="game">/);
+    const wvReport = runDoctor(webviewDir);
+    assert.equal(wvReport.ok, false);
+    assert.ok(wvReport.findings.some((f) => f.code === "INVALID_MANIFEST"));
+    await assert.rejects(() => buildProject(webviewDir));
 
     // 4. Remote video doctor check for Rust/C source using NodeKind::VideoTile / MZA_NODE_VIDEO_TILE
     initProject(videoDir, "ai.mezon.video-demo", "c");

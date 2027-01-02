@@ -5,13 +5,33 @@ import {
   computeCapturedAndMaterial,
   createInitialPosition,
   evaluateOutcome,
+  fenToPosition,
   getLegalMoves,
   getLegalMovesFrom,
+  hasFideMatingMaterial,
+  historyToPgn,
   isInsufficientMaterial,
+  parseUciMove,
   pieceSymbol,
+  positionToFen,
   squareIndex,
+  type ChessMoveRecord,
   type ChessPosition,
 } from "../src/chess-engine.js";
+import { analyzeMatchHistory, chooseAiMove, computeAiHint } from "../src/chess-ai.js";
+import {
+  AI_BOT_LIST,
+  CHESS_OPENINGS,
+  DEFAULT_ELO,
+  KID_PUZZLES,
+  LICHESS_ELO_TEST_BANK,
+  calculateElo,
+  detectChessOpening,
+  estimateExternalRatings,
+  gradeDecisionMoveByCpLoss,
+  rankEloTestOpponents,
+  updateGlicko2EloTest,
+} from "../src/clan-data.js";
 
 function emptyPosition(turn: "white" | "black" = "white"): ChessPosition {
   return {
@@ -231,4 +251,136 @@ test("SAN disambiguates knights and tracks captured material balance", () => {
   assert.deepEqual(summary.capturedByWhite, ["bP"]);
   assert.deepEqual(summary.capturedByBlack, []);
   assert.equal(summary.materialDiff, 6);
+});
+
+test("King-onto-own-Rook castling gesture normalizes cleanly for O-O and O-O-O", () => {
+  const pos = emptyPosition("white");
+  pos.castling = { wK: true, wQ: true, bK: false, bQ: false };
+  setPiece(pos, "e1", "wK");
+  setPiece(pos, "h1", "wR");
+  setPiece(pos, "a1", "wR");
+  setPiece(pos, "e8", "bK");
+
+  const oo = applyChessMove(pos, "e1", "h1");
+  assert.ok(!("error" in oo));
+  assert.equal(oo.san, "O-O");
+  assert.equal(oo.position.board[squareIndex("g1")], "wK");
+  assert.equal(oo.position.board[squareIndex("f1")], "wR");
+
+  const ooo = applyChessMove(pos, "e1", "a1");
+  assert.ok(!("error" in ooo));
+  assert.equal(ooo.san, "O-O-O");
+  assert.equal(ooo.position.board[squareIndex("c1")], "wK");
+  assert.equal(ooo.position.board[squareIndex("d1")], "wR");
+});
+
+test("FEN round-trip, threefold repetition, PGN export, and FIDE Article 6.9 mating material", () => {
+  const init = createInitialPosition();
+  const fen = positionToFen(init);
+  assert.equal(fen, "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1");
+  assert.equal(positionToFen(fenToPosition(fen)), fen);
+
+  let pos = createInitialPosition();
+  const hist: ChessMoveRecord[] = [];
+  let seq = 1;
+  let lastOutcome = "playing";
+  for (const [f, t] of [
+    ["g1", "f3"], ["g8", "f6"], ["f3", "g1"], ["f6", "g8"],
+    ["g1", "f3"], ["g8", "f6"], ["f3", "g1"], ["f6", "g8"],
+  ] as const) {
+    const r = applyChessMove(pos, f, t);
+    assert.ok(!("error" in r));
+    pos = r.position;
+    lastOutcome = r.outcome;
+    hist.push({ seq: ++seq, color: r.move.piece[0] === "w" ? "white" : "black", from: f, to: t, piece: r.move.piece, san: r.san });
+  }
+  assert.equal(lastOutcome, "draw_repetition");
+  const pgn = historyToPgn(hist, { white: "Alice", black: "Bob", result: "1/2-1/2" });
+  assert.ok(pgn.includes("1. Nf3 Nf6"));
+
+  const sameB = emptyPosition("white");
+  setPiece(sameB, "e1", "wK");
+  setPiece(sameB, "c1", "wB");
+  setPiece(sameB, "e8", "bK");
+  setPiece(sameB, "f8", "bB");
+  assert.equal(hasFideMatingMaterial(sameB.board, "white"), false);
+
+  const oppB = emptyPosition("white");
+  setPiece(oppB, "e1", "wK");
+  setPiece(oppB, "c1", "wB");
+  setPiece(oppB, "e8", "bK");
+  setPiece(oppB, "c8", "bB");
+  assert.equal(hasFideMatingMaterial(oppB.board, "white"), true);
+
+  const kn = emptyPosition("white");
+  setPiece(kn, "e1", "wK");
+  setPiece(kn, "g1", "wN");
+  setPiece(kn, "e8", "bK");
+  assert.equal(hasFideMatingMaterial(kn.board, "white"), false);
+});
+
+test("Clan Chess data: 55+ ECO openings, all 40 KID_PUZZLES solutions legal, ELO K-factor, Glicko-2, AI & Analysis", () => {
+  assert.ok(CHESS_OPENINGS.length >= 55);
+  const italian = detectChessOpening(["e4", "e5", "Nf3", "Nc6", "Bc4"]);
+  assert.equal(italian?.eco, "C50");
+  assert.equal(italian?.enName, "Italian Game");
+
+  assert.equal(KID_PUZZLES.length, 40);
+  for (const puz of KID_PUZZLES) {
+    let p = fenToPosition(puz.fen);
+    for (const uci of puz.solutionUci) {
+      const mv = parseUciMove(uci);
+      assert.ok(mv, `Bad UCI '${uci}' in puzzle ${puz.id}`);
+      const res = applyChessMove(p, mv.from, mv.to, mv.promotion);
+      assert.ok(!("error" in res), `Illegal move '${uci}' in puzzle ${puz.id}: ${"error" in res ? res.error : ""}`);
+      p = res.position;
+    }
+  }
+
+  assert.equal(DEFAULT_ELO, 800);
+  const prov = calculateElo(800, 800, 0, 0, "1-0");
+  assert.equal(prov.whiteDelta, 16);
+  const est = calculateElo(800, 800, 35, 35, "1-0");
+  assert.equal(est.whiteDelta, 12);
+
+  assert.ok(LICHESS_ELO_TEST_BANK.length >= 100);
+  const gUp = updateGlicko2EloTest({ puzzleRating: 780, puzzleRd: 460, itemRating: 1200, itemRd: 75, score: 1.0 });
+  assert.ok(gUp.newPuzzleRating > 780);
+  assert.ok(gUp.newPuzzleRd < 460);
+  assert.equal(gradeDecisionMoveByCpLoss(20).grade, "EXCELLENT");
+  assert.equal(gradeDecisionMoveByCpLoss(90).grade, "GOOD");
+  assert.equal(gradeDecisionMoveByCpLoss(180).grade, "INACCURACY");
+  assert.equal(gradeDecisionMoveByCpLoss(400).grade, "BLUNDER");
+  const ext = estimateExternalRatings(1200, 1850);
+  assert.equal(ext.chessComRapid, 1200);
+  assert.ok(ext.fideEstimate !== null && ext.fideEstimate > 1000);
+
+  const ranked = rankEloTestOpponents([
+    { userId: "a", username: "a", displayName: "A", clanId: "c", bestTestElo: 1400, pvpElo: 800, eloDiff: 400, matchQuality: "challenge", isOnlineInApp: true, inSameVoiceRoom: false, activeMatchId: null },
+    { userId: "b", username: "b", displayName: "B", clanId: "c", bestTestElo: 1050, pvpElo: 800, eloDiff: 50, matchQuality: "perfect", isOnlineInApp: true, inSameVoiceRoom: true, activeMatchId: null },
+  ]);
+  assert.equal(ranked[0]?.userId, "b");
+
+  assert.equal(AI_BOT_LIST.length, 4);
+  const start = createInitialPosition();
+  for (const bot of AI_BOT_LIST) {
+    const mv = chooseAiMove(start, bot.difficulty, 80);
+    assert.ok(mv, `AI ${bot.difficulty} returned no move`);
+  }
+  const hint = computeAiHint(start, 80);
+  assert.ok(hint?.san);
+
+  let smPos = createInitialPosition();
+  const smHist: ChessMoveRecord[] = [];
+  let s = 1;
+  for (const [f, t] of [["e2", "e4"], ["e7", "e5"], ["d1", "h5"], ["b8", "c6"], ["f1", "c4"], ["g8", "f6"], ["h5", "f7"]] as const) {
+    const res = applyChessMove(smPos, f, t);
+    assert.ok(!("error" in res));
+    smPos = res.position;
+    smHist.push({ seq: ++s, color: res.move.piece[0] === "w" ? "white" : "black", from: f, to: t, piece: res.move.piece, san: res.san });
+  }
+  const analysis = analyzeMatchHistory("m1", smHist);
+  assert.equal(analysis.moves.length, 7);
+  assert.equal(analysis.moves[6]?.classification, "BEST");
+  assert.ok(analysis.whiteAccuracy > analysis.blackAccuracy);
 });

@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 
 use crate::commands::build::{build_project, BuildResult};
 use crate::commands::init::strip_windows_verbatim_prefix;
-use crate::manifest::{canonicalize_bundle_path, CappManifest, UiMode};
+use crate::manifest::{canonicalize_bundle_path, CappManifest};
 use crate::mza::{open_mza, MzaReader, OpenMzaOptions};
 
 pub const SANDBOX_CSP: &str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; connect-src 'none'; img-src 'none'; style-src 'none'; base-uri 'none'; form-action 'none';";
@@ -990,40 +990,15 @@ impl DevSource {
         }
     }
 
-    fn wasm_bytes(&self) -> Result<Option<Vec<u8>>> {
+    fn wasm_bytes(&self) -> Result<Vec<u8>> {
         match self {
             DevSource::Project { dir, cache } => {
                 let build = Self::get_build(dir, cache)?;
-                if build.manifest.ui_mode == UiMode::Webview {
-                    return Ok(None);
-                }
-                Ok(Some(fs::read(&build.entry_path)?))
+                Ok(fs::read(&build.entry_path)?)
             }
             DevSource::Mza { path, cache } => {
                 let (_, reader) = Self::get_mza(path, cache)?;
-                if reader.manifest.ui_mode == UiMode::Webview {
-                    return Ok(None);
-                }
-                Ok(Some(reader.read_file(&reader.manifest.entry)?))
-            }
-        }
-    }
-
-    fn webview_html(&self) -> Result<Option<Vec<u8>>> {
-        match self {
-            DevSource::Project { dir, cache } => {
-                let build = Self::get_build(dir, cache)?;
-                if build.manifest.ui_mode != UiMode::Webview {
-                    return Ok(None);
-                }
-                Ok(Some(fs::read(&build.entry_path)?))
-            }
-            DevSource::Mza { path, cache } => {
-                let (_, reader) = Self::get_mza(path, cache)?;
-                if reader.manifest.ui_mode != UiMode::Webview {
-                    return Ok(None);
-                }
-                Ok(Some(reader.read_file(&reader.manifest.entry)?))
+                reader.read_file(&reader.manifest.entry)
             }
         }
     }
@@ -1235,17 +1210,8 @@ pub fn start_dev_server_with_config(
                     );
                 }
                 "/app.wasm" => match source.wasm_bytes() {
-                    Ok(Some(bytes)) => {
+                    Ok(bytes) => {
                         write_response(&mut stream, "200 OK", "application/wasm", &headers, &bytes);
-                    }
-                    Ok(None) => {
-                        write_response(
-                            &mut stream,
-                            "404 Not Found",
-                            "text/plain; charset=utf-8",
-                            &headers,
-                            b"WebView apps do not expose /app.wasm",
-                        );
                     }
                     Err(err) => {
                         let msg = format!("Build failed: {err}");
@@ -1294,41 +1260,6 @@ pub fn start_dev_server_with_config(
                     }
                     Err(err) => {
                         let msg = format!("Build failed: {err}");
-                        write_response(
-                            &mut stream,
-                            "500 Internal Server Error",
-                            "text/plain; charset=utf-8",
-                            &headers,
-                            msg.as_bytes(),
-                        );
-                    }
-                },
-                "/webview" => match source.webview_html() {
-                    Ok(Some(bytes)) => {
-                        let wv_headers = [
-                            ("Access-Control-Allow-Origin", "*"),
-                            ("X-Content-Type-Options", "nosniff"),
-                            ("Content-Security-Policy", "sandbox allow-scripts"),
-                        ];
-                        write_response(
-                            &mut stream,
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            &wv_headers,
-                            &bytes,
-                        );
-                    }
-                    Ok(None) => {
-                        write_response(
-                            &mut stream,
-                            "404 Not Found",
-                            "text/plain; charset=utf-8",
-                            &headers,
-                            b"Not a webview app",
-                        );
-                    }
-                    Err(err) => {
-                        let msg = format!("Failed to read webview entry: {err}");
                         write_response(
                             &mut stream,
                             "500 Internal Server Error",

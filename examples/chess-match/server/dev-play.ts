@@ -460,6 +460,14 @@ async function mountChessPlayer(opts) {
       host.applyCommit(new Uint8Array(msg.payload));
       return;
     }
+    if (msg.type === "mezon:capp:surface2d" && msg.payload) {
+      try {
+        host.renderer.applySurface2dPacket(new Uint8Array(msg.payload));
+      } catch (err) {
+        console.warn("surface2d frame error:", err);
+      }
+      return;
+    }
     if (msg.type === "mezon:capp:cap-call" && msg.payload) {
       void host.handleCapCallBytes(new Uint8Array(msg.payload));
       return;
@@ -634,6 +642,10 @@ async function main(): Promise<void> {
     playersByUserId: {
       "user-white": "white",
       "user-black": "black",
+    },
+    initialVoiceRooms: {
+      "user-white": { channelId: "voice-chess-1", channelLabel: "Voice Chess #1" },
+      "user-black": { channelId: "voice-chess-1", channelLabel: "Voice Chess #1" },
     },
   });
   await chessServer.listen(0);

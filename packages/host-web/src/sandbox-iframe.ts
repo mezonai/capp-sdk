@@ -1,12 +1,10 @@
 export const SANDBOX_CSP =
   "default-src 'none'; script-src 'self' 'wasm-unsafe-eval' blob:; connect-src 'none'; img-src 'none'; style-src 'none'; base-uri 'none'; form-action 'none';";
 
-export function buildSandboxCsp(opts: { enableWasm?: boolean; allowWebViewMedia?: boolean } = {}): string {
+export function buildSandboxCsp(opts: { enableWasm?: boolean } = {}): string {
   const enableWasm = opts.enableWasm ?? true;
   const scriptSrc = enableWasm ? "'self' 'wasm-unsafe-eval' blob:" : "'self' blob:";
-  const imgSrc = opts.allowWebViewMedia ? "asset: blob: data:" : "'none'";
-  const styleSrc = opts.allowWebViewMedia ? "'self' 'unsafe-inline'" : "'none'";
-  return `default-src 'none'; script-src ${scriptSrc}; connect-src 'none'; img-src ${imgSrc}; style-src ${styleSrc}; base-uri 'none'; form-action 'none';`;
+  return `default-src 'none'; script-src ${scriptSrc}; connect-src 'none'; img-src 'none'; style-src 'none'; base-uri 'none'; form-action 'none';`;
 }
 
 export const SANDBOX_IFRAME_ATTRS = {

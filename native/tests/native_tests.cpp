@@ -1005,15 +1005,17 @@ void test_wasm_compute_fuel_and_policy_guards() {
     REQUIRE(r2.cached);
     REQUIRE(r1.tx_id == r2.tx_id);
 
-    CappManifest gm = make_sample_manifest();
-    gm.ui_mode = UiMode::Webview;
-    gm.entry = "index.html";
-    WebViewStageGuard stage_guard;
-    require_throws([&]() { stage_guard.open_stage(gm, "i1", WebViewPlacement::Inline); }, "inline ban");
-    stage_guard.open_stage(gm, "i1", WebViewPlacement::Stage);
-    require_throws([&]() { stage_guard.open_stage(gm, "i2", WebViewPlacement::Modal); }, "single stage");
-    stage_guard.close_stage("i1");
-    stage_guard.open_stage(gm, "i2", WebViewPlacement::Modal);
+    CappManifest bad_entry = make_sample_manifest();
+    bad_entry.entry = "index.html";
+    require_throws([&]() { validate_manifest(bad_entry); }, "non-wasm entry rejected");
+
+    JsonValue wv_json = manifest_to_json(make_sample_manifest());
+    wv_json.set("ui_mode", JsonValue("webview"));
+    require_throws([&]() { (void)manifest_from_json(wv_json); }, "webview ui_mode rejected");
+
+    JsonValue wv_block = manifest_to_json(make_sample_manifest());
+    wv_block.set("webview", JsonValue::object());
+    require_throws([&]() { (void)manifest_from_json(wv_block); }, "webview block rejected");
 }
 
 void test_permissions_and_wallet_policy_guards() {

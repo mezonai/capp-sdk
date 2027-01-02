@@ -1,4 +1,4 @@
-export type UiMode = "retained" | "webview";
+export type UiMode = "retained";
 export type ResourceTier = "standard" | "elevated";
 
 export interface ManifestCapabilities {
@@ -26,15 +26,6 @@ export interface ManifestIntegrity {
   wasm_compute: string | null;
 }
 
-export type WebViewPresentation = "stage" | "modal";
-
-export interface ManifestWebView {
-  presentation: WebViewPresentation;
-  webgl?: boolean;
-  webgpu?: boolean;
-  preferred_aspect_ratio?: string;
-}
-
 export interface CappManifest {
   id: string;
   version: string;
@@ -47,7 +38,6 @@ export interface CappManifest {
   capabilities: ManifestCapabilities;
   assets?: ManifestAssets;
   integrity?: ManifestIntegrity;
-  webview?: ManifestWebView;
 }
 
 export interface TierCeilings {
@@ -162,15 +152,20 @@ export function validateManifest(input: unknown): CappManifest {
   if (typeof m.min_host_version !== "string" || !SEMVER_RE.test(m.min_host_version)) {
     throw new ManifestValidationError(`Invalid min_host_version: ${String(m.min_host_version)}`);
   }
-  if (m.ui_mode !== "retained" && m.ui_mode !== "webview") {
-    throw new ManifestValidationError(`Invalid ui_mode: ${String(m.ui_mode)}`);
+  if (m.ui_mode !== "retained") {
+    throw new ManifestValidationError(
+      `Invalid ui_mode: ${String(m.ui_mode)} (only 'retained' Core Wasm mode is supported)`
+    );
   }
   if (typeof m.entry !== "string") {
     throw new ManifestValidationError("Manifest entry must be a string path");
   }
   const entry = canonicalizeBundlePath(m.entry);
-  if (m.ui_mode === "retained" && !entry.endsWith(".wasm")) {
-    throw new ManifestValidationError(`Retained ui_mode requires a .wasm entry: ${entry}`);
+  if (!entry.endsWith(".wasm")) {
+    throw new ManifestValidationError(`Manifest entry must be a .wasm binary: ${entry}`);
+  }
+  if (m.webview !== undefined) {
+    throw new ManifestValidationError("webview mode is not supported");
   }
 
   if (m.requested_tier !== "standard" && m.requested_tier !== "elevated") {
@@ -248,34 +243,6 @@ export function validateManifest(input: unknown): CappManifest {
     };
   }
 
-  let webview: ManifestWebView | undefined;
-  if (m.webview !== undefined) {
-    if (!m.webview || typeof m.webview !== "object") {
-      throw new ManifestValidationError("webview must be an object");
-    }
-    const w = m.webview as Record<string, unknown>;
-    if (w.presentation !== "stage" && w.presentation !== "modal") {
-      throw new ManifestValidationError(
-        `webview.presentation must be 'stage' or 'modal' (inline placement is forbidden): ${String(w.presentation)}`
-      );
-    }
-    if (w.webgl !== undefined && typeof w.webgl !== "boolean") {
-      throw new ManifestValidationError("webview.webgl must be boolean");
-    }
-    if (w.webgpu !== undefined && typeof w.webgpu !== "boolean") {
-      throw new ManifestValidationError("webview.webgpu must be boolean");
-    }
-    if (w.preferred_aspect_ratio !== undefined && typeof w.preferred_aspect_ratio !== "string") {
-      throw new ManifestValidationError("webview.preferred_aspect_ratio must be string");
-    }
-    webview = {
-      presentation: w.presentation,
-      webgl: w.webgl,
-      webgpu: w.webgpu,
-      preferred_aspect_ratio: w.preferred_aspect_ratio,
-    };
-  }
-
   return {
     id: m.id,
     version: m.version,
@@ -301,7 +268,6 @@ export function validateManifest(input: unknown): CappManifest {
     },
     assets,
     integrity,
-    webview,
   };
 }
 

@@ -340,7 +340,7 @@ fn cli_doctor_and_build_enforce_wasm_rules_compute_webview_video_and_js_rejectio
     .unwrap();
     assert_eq!(reader.read_file("dist/sim.wasm").unwrap(), valid_compute);
 
-    // 4. WebView Stage app stays supported with HTML entry
+    // 4. WebView ui_mode and HTML entry are rejected by doctor & build
     fs::create_dir_all(webview_dir.join("dist")).unwrap();
     fs::create_dir_all(webview_dir.join("src")).unwrap();
     fs::write(
@@ -378,22 +378,17 @@ fn cli_doctor_and_build_enforce_wasm_rules_compute_webview_video_and_js_rejectio
         r#"<!doctype html><html><body><canvas id="game"></canvas></body></html>"#,
     )
     .unwrap();
-    assert!(run_doctor(&webview_dir).ok);
-    run_ok(capp_bin().args(["build", webview_dir.to_str().unwrap()]));
-    let webview_bytes = fs::read(webview_dir.join("dist/ai.mezon.webview-stage-demo.mza")).unwrap();
-    let webview_reader = open_mza(
-        &webview_bytes,
-        &OpenMzaOptions {
-            require_developer_sig: false,
-            require_registry_sig: false,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(webview_reader
-        .read_text("dist/index.html")
-        .unwrap()
-        .contains(r#"<canvas id="game">"#));
+    let wv_report = run_doctor(&webview_dir);
+    assert!(!wv_report.ok);
+    assert!(wv_report
+        .findings
+        .iter()
+        .any(|f| f.code == "INVALID_MANIFEST"));
+    let wv_build = capp_bin()
+        .args(["build", webview_dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!wv_build.status.success());
 
     // 5. Retained .js entry is rejected by doctor & build
     init_project(&js_dir, "ai.mezon.legacy-js", InitLanguage::C).unwrap();

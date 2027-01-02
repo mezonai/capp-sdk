@@ -153,9 +153,8 @@ void validate_manifest(CappManifest& m) {
     if (m.sdk_api_version < 1) throw BundleError("sdk_api_version must be >= 1");
     if (!is_semver(m.min_host_version)) throw BundleError("Invalid min_host_version: " + m.min_host_version);
     m.entry = canonicalize_bundle_path(m.entry);
-    if (m.ui_mode == UiMode::Retained &&
-        (m.entry.size() < 5 || m.entry.compare(m.entry.size() - 5, 5, ".wasm") != 0)) {
-        throw BundleError("Retained ui_mode requires a .wasm entry: " + m.entry);
+    if (m.entry.size() < 5 || m.entry.compare(m.entry.size() - 5, 5, ".wasm") != 0) {
+        throw BundleError("Manifest entry must end with .wasm: " + m.entry);
     }
     if (!std::isfinite(m.capabilities.kv_local_quota_mb) || m.capabilities.kv_local_quota_mb < 0.0) {
         throw BundleError("kv_local_quota_mb must be >= 0");
@@ -226,8 +225,7 @@ CappManifest manifest_from_json(const JsonValue& v) {
 
     std::string um = req_str("ui_mode");
     if (um == "retained") m.ui_mode = UiMode::Retained;
-    else if (um == "webview") m.ui_mode = UiMode::Webview;
-    else throw BundleError("Invalid ui_mode: " + um);
+    else throw BundleError("Invalid ui_mode: " + um + " (only 'retained' is supported)");
 
     m.entry = req_str("entry");
     std::string tier = req_str("requested_tier");
@@ -286,19 +284,7 @@ CappManifest manifest_from_json(const JsonValue& v) {
     }
 
     if (const auto* wv = v.get("webview"); wv && !wv->is_null()) {
-        if (!wv->is_object()) throw BundleError("manifest.webview must be object");
-        ManifestWebView mw;
-        if (const auto* pr = wv->get("presentation"); pr && pr->is_string()) {
-            if (pr->as_string() == "stage") mw.presentation = WebViewPresentation::Stage;
-            else if (pr->as_string() == "modal") mw.presentation = WebViewPresentation::Modal;
-            else throw BundleError("Invalid webview.presentation");
-        }
-        if (const auto* g = wv->get("webgl")) mw.webgl = g->as_bool();
-        if (const auto* g = wv->get("webgpu")) mw.webgpu = g->as_bool();
-        if (const auto* ar = wv->get("preferred_aspect_ratio"); ar && ar->is_string()) {
-            mw.preferred_aspect_ratio = ar->as_string();
-        }
-        m.webview = std::move(mw);
+        throw BundleError("webview mode is not supported");
     }
     return m;
 }
@@ -310,7 +296,7 @@ JsonValue manifest_to_json(const CappManifest& m) {
     obj.set("version_code", JsonValue(m.version_code));
     obj.set("sdk_api_version", JsonValue(m.sdk_api_version));
     obj.set("min_host_version", JsonValue(m.min_host_version));
-    obj.set("ui_mode", JsonValue(m.ui_mode == UiMode::Webview ? "webview" : "retained"));
+    obj.set("ui_mode", JsonValue("retained"));
     obj.set("entry", JsonValue(m.entry));
     obj.set("requested_tier", JsonValue(m.requested_tier == ResourceTier::Elevated ? "elevated" : "standard"));
 
@@ -347,16 +333,6 @@ JsonValue manifest_to_json(const CappManifest& m) {
                                     ? JsonValue(*m.integrity->wasm_compute)
                                     : JsonValue::null());
         obj.set("integrity", std::move(i));
-    }
-    if (m.webview.has_value()) {
-        JsonValue w = JsonValue::object();
-        w.set("presentation", JsonValue(m.webview->presentation == WebViewPresentation::Modal ? "modal" : "stage"));
-        w.set("webgl", JsonValue(m.webview->webgl));
-        w.set("webgpu", JsonValue(m.webview->webgpu));
-        if (m.webview->preferred_aspect_ratio.has_value()) {
-            w.set("preferred_aspect_ratio", JsonValue(*m.webview->preferred_aspect_ratio));
-        }
-        obj.set("webview", std::move(w));
     }
     return obj;
 }

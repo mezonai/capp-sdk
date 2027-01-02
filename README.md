@@ -15,8 +15,6 @@ Mezon Channel Apps (Capps) compile **Rust**, **C**, or **C++** to compact **Core
 | **Desktop & Android (`arm64` / `arm` / Windows)** | **WAMR 2.4.6** | `wamr-fast-interp` | WAMR 2.4.6 has no Fast-JIT backend on these targets; uses Fast-Interpreter with zero JIT. |
 | **Web (Browser)** | **Browser `WebAssembly`** | Native browser Wasm | Runs inside a cookie-less cross-origin sandboxed `<iframe>` (`CSP 'wasm-unsafe-eval'`). |
 
-Full-featured 3D/WebGL/WebGPU games continue to use `"ui_mode": "webview"` with `.html` entries in a dedicated single-active stage/modal container.
-
 ---
 
 ## Quick Start
@@ -109,12 +107,6 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 |  - Android: Native Views / Compose          |   |  - Android: Canvas / Skia  |
 |  - iOS: Native UIKit + Taffy                |   |  - iOS: CoreGraphics/Metal |
 +---------------------------------------------+   +----------------------------+
-
-+------------------------------------------------------------------------------+
-| Stage / Modal Profile: "ui_mode": "webview"                                  |
-|  - Dedicated sandboxed HTML5/WebGL/WebGPU container for 3D game engines      |
-|  - Explicitly isolated from chat-inline retained UI and single-active capped |
-+------------------------------------------------------------------------------+
 ```
 
 ---
@@ -124,7 +116,7 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 | Document | Description |
 | :--- | :--- |
 | **[Getting Started Guide](docs/getting-started.md)** | **Start here:** install toolchains, scaffold Rust or C Capps, validate with `doctor`, build `.mza`, sign, and run locally. |
-| [Architecture & Platform Runtimes](docs/architecture.md) | Hybrid WAMR execution modes, App Store 2.5.2/4.7 compliance, Android W^X, `retained` vs `webview`, sandbox isolation, and storage encryption. |
+| [Architecture & Platform Runtimes](docs/architecture.md) | Hybrid WAMR execution modes, App Store 2.5.2/4.7 compliance, Android W^X, pure Core Wasm runtime model, sandbox isolation, and storage encryption. |
 | [Guest SDKs & UI Specification](docs/sdk-and-ui-spec.md) | Rust `mezon-capp-sdk`, C/C++ `mezon_capp.h`, `mezon_capp_v1` Wasm ABI, capabilities, IME-safe `input`, virtualized `scrollList`, tokens, and a11y/RTL. |
 | [Binary Wire Protocol & Backpressure](docs/wire-protocol.md) | Versioned little-endian binary command buffer (`MZUI`/`MZMS`/`MZ2D`), TLV props, atomic commits, credits, and DoS limits. |
 | [Bundle Format, Manifest & Security](docs/bundle-and-security.md) | Indexed `.mza` format (`MZA1`/`MZAS`), `mezon.app.json` schema, tier limits, Wasm import/memory validation, two-layer Ed25519 trust + kill-switch. |
@@ -139,8 +131,7 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 | [Standup Bot](examples/standup-bot/src/lib.rs) | Rust | Minimal counter & Vietnamese standup note Capp with `CapClient::kv_*` and gesture-gated `chat_post_card`. |
 | [Counter C](examples/counter-c/README.md) | C | Freestanding single-header `mezon_capp.h` counter with KV persistence and gesture-gated chat card posting. |
 | [Team Poll & Voting](examples/team-poll/README.md) | Rust | `<scrollList>`, `<switch>`, `<modal>`, `<image src="asset://...">`, `<icon>`, IME-safe `<input>`, KV, EdDSA JWT auth + HTTPS sync, and chat cards. |
-| [Chess Match](examples/chess-match/README.md) | Rust | Full turn-based chess rules, host-session auto-login + 401 refresh, 1500 ms timer polling, remote `<videoTile>`, and private SFU voice room controls. |
-| [WebGL 3D Stage](examples/webgl-stage/README.md) | WebGL (HTML) | Self-contained `"ui_mode": "webview"` (`presentation: "stage"`) 3D scene with custom GLSL shaders, orbit/zoom controls, and Canvas2D fallback. |
+| [Chess Match (Clan Chess)](examples/chess-match/README.md) | Rust | Full Clan Chess port: FIDE rules, 4 AI bots, 40 puzzles, adaptive Glicko-2 ELO test, 59 ECO openings, `Surface2d` eval bar, post-game review, Clan lobby/leaderboards, Fischer clocks, KV, `EN/VI`, and SFU voice/`<videoTile>`. |
 | [IMS Face Check-in](examples/ims-checkin/README.md) | Rust | Retained-mode NCC IMS Face-ID check-in (`ims-api.nccsoft.vn`) with gesture-gated camera capture (`media://`), auto-login/401 refresh, low-confidence modal, and chat cards. |
 | [Token Tip & Permissions](examples/token-tip/README.md) | Rust | Demonstrates `CapId::Permissions` (`camera`, `audio`, `wallet.send_token`) host approval dialogs and `CapId::Wallet` token transfers with mandatory per-tx confirmation. |
 

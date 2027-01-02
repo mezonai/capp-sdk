@@ -212,7 +212,7 @@ jobs:
           mkdir -p /tmp/capp-bin
           tar -C /tmp/capp-bin -xzf release-assets/capp-linux-x86_64.tar.gz
           chmod +x /tmp/capp-bin/capp
-          for ex in standup-bot counter-c team-poll chess-match webgl-stage ims-checkin token-tip; do
+          for ex in standup-bot counter-c team-poll chess-match ims-checkin token-tip; do
             /tmp/capp-bin/capp build "examples/$ex" --out "release-assets/$ex.mza"
           done
           rm -rf /tmp/capp-bin

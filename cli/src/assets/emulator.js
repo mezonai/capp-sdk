@@ -1748,7 +1748,6 @@
 
   function initShadowMount() {
     elMount.textContent = "";
-    elMount.classList.remove("webview-host");
     state.elements.clear();
     state.inputRevisions.clear();
     state.inputComposing.clear();
@@ -3583,21 +3582,6 @@
       renderKvInspector();
       renderTreeInspector();
       await probeHostSessionMode();
-
-      if (manifest.ui_mode === "webview") {
-        if (state.shadow) { state.shadow.textContent = ""; }
-        elMount.classList.add("webview-host");
-        elMount.textContent = "";
-        const wf = document.createElement("iframe");
-        wf.className = "webview-frame";
-        wf.setAttribute("sandbox", "allow-scripts");
-        wf.src = `/webview?t=${Date.now()}`;
-        wf.title = manifest.id;
-        elMount.appendChild(wf);
-        setStatus("mounted", "webview");
-        addLog("info", "HOST", `Loaded WebView app ${manifest.id}@${manifest.version}`);
-        return;
-      }
 
       initShadowMount();
       const wResp = await fetch("/app.wasm", { cache: "no-store" });

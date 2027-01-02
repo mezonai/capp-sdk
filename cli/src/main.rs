@@ -40,7 +40,7 @@ enum Commands {
         #[arg(long)]
         standalone: bool,
     },
-    /// Compile the guest Wasm (or package a WebView HTML entry) into a .mza bundle
+    /// Compile the guest Wasm into a .mza bundle
     Build {
         /// Project directory containing mezon.app.json
         #[arg(default_value = ".")]
