@@ -692,7 +692,15 @@ fn parse_web_app_data_assertion(
     })
 }
 
-fn read_http_target(stream: &mut TcpStream) -> Option<(String, Option<String>)> {
+struct HttpRequest {
+    path: String,
+    query: Option<String>,
+    host: Option<String>,
+    origin: Option<String>,
+    sec_fetch_site: Option<String>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Option<HttpRequest> {
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
     loop {
@@ -708,16 +716,88 @@ fn read_http_target(stream: &mut TcpStream) -> Option<(String, Option<String>)> 
         }
     }
     let text = std::str::from_utf8(&buf[..total]).ok()?;
-    let line = text.lines().next()?;
+    let mut lines = text.split("\r\n");
+    let line = lines.next()?;
     let target = line.split_whitespace().nth(1)?;
-    match target.split_once('?') {
-        Some((p, q)) => Some((p.to_owned(), Some(q.to_owned()))),
-        None => Some((target.to_owned(), None)),
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_owned(), Some(q.to_owned())),
+        None => (target.to_owned(), None),
+    };
+    let mut host = None;
+    let mut origin = None;
+    let mut sec_fetch_site = None;
+    for hdr in lines {
+        if hdr.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = hdr.split_once(':') {
+            let k_low = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_owned();
+            if k_low == "host" {
+                host = Some(val);
+            } else if k_low == "origin" {
+                origin = Some(val);
+            } else if k_low == "sec-fetch-site" {
+                sec_fetch_site = Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    Some(HttpRequest {
+        path,
+        query,
+        host,
+        origin,
+        sec_fetch_site,
+    })
+}
+
+fn extract_host_only(host_port: &str) -> &str {
+    let s = host_port.trim();
+    if let Some(rest) = s.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return &s[..end + 2];
+        }
+        return s;
+    }
+    match s.rsplit_once(':') {
+        Some((h, port)) if port.chars().all(|c| c.is_ascii_digit()) && !port.is_empty() => h,
+        _ => s,
     }
 }
 
+fn is_loopback_hostname(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "127.0.0.1" || h == "localhost" || h == "[::1]"
+}
+
+fn is_allowed_emu_api_request(req: &HttpRequest) -> bool {
+    let Some(host_hdr) = req.host.as_deref() else {
+        return false;
+    };
+    if !is_loopback_hostname(extract_host_only(host_hdr)) {
+        return false;
+    }
+    if let Some(sfs) = req.sec_fetch_site.as_deref() {
+        if sfs != "same-origin" && sfs != "none" {
+            return false;
+        }
+    }
+    if let Some(origin) = req.origin.as_deref() {
+        let rest = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"));
+        let Some(authority) = rest.map(|r| r.split(['/', '?', '#']).next().unwrap_or("")) else {
+            return false;
+        };
+        if authority.contains('@') || !is_loopback_hostname(extract_host_only(authority)) {
+            return false;
+        }
+    }
+    true
+}
+
 fn read_http_path(stream: &mut TcpStream) -> Option<String> {
-    read_http_target(stream).map(|(p, _)| p)
+    read_http_request(stream).map(|r| r.path)
 }
 
 fn write_response(
@@ -1109,13 +1189,35 @@ pub fn start_dev_server_with_config(
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-            let (path, query) = read_http_target(&mut stream).unwrap_or_else(|| ("/".to_owned(), None));
+            let req = read_http_request(&mut stream).unwrap_or(HttpRequest {
+                path: "/".to_owned(),
+                query: None,
+                host: None,
+                origin: None,
+                sec_fetch_site: None,
+            });
+            let path = req.path.clone();
+            let query = req.query.clone();
             let headers = [
                 ("Access-Control-Allow-Origin", "*"),
                 ("X-Content-Type-Options", "nosniff"),
             ];
             match path.as_str() {
                 "/api/host-session" => {
+                    if !is_allowed_emu_api_request(&req) {
+                        let auth_headers = [
+                            ("Cache-Control", "no-store"),
+                            ("X-Content-Type-Options", "nosniff"),
+                        ];
+                        write_response(
+                            &mut stream,
+                            "403 Forbidden",
+                            "application/json; charset=utf-8",
+                            &auth_headers,
+                            br#"{"error":"Forbidden cross-origin or non-loopback request"}"#,
+                        );
+                        continue;
+                    }
                     let qp = parse_query_params(query.as_deref());
                     let fallback_uid = host_config
                         .default_user_id

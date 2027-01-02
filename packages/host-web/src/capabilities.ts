@@ -796,9 +796,50 @@ export class CapabilityBroker {
             break;
           }
           if (msg.methodId === 4) {
+            if (!this.gestures.consume(msg.userGestureToken)) {
+              throw Object.assign(new Error("Valid user_gesture_token required for openDeepLink"), {
+                statusCode: CapStatus.GESTURE_REQUIRED,
+              });
+            }
+            const now = Date.now();
+            while (this.chatTimestamps.length > 0 && now - this.chatTimestamps[0]! > 10_000) {
+              this.chatTimestamps.shift();
+            }
+            if (this.chatTimestamps.length >= 5) {
+              throw Object.assign(new Error("Chat rate limit exceeded"), {
+                statusCode: CapStatus.RATE_LIMITED,
+              });
+            }
+            this.chatTimestamps.push(now);
             const target = typeof payload.target === "string" ? payload.target.trim() : "";
-            if (!target) {
-              throw Object.assign(new Error("Deep link target required"), {
+            let safeTarget = false;
+            if (target && target.length <= 2048 && !/[\x00-\x20\x7f\\]/.test(target)) {
+              const hasInstallRoute = (rawPath: string): boolean => {
+                const p = rawPath.replace(/^\/+/, "").toLowerCase();
+                const m = (r: string) => p === r || p.startsWith(`${r}/`) || p.startsWith(`${r}?`) || p.startsWith(`${r}#`);
+                return m("capp/install") || m("app/install");
+              };
+              if (target.startsWith("https://")) {
+                try {
+                  const u = new URL(target);
+                  const host = stripIpv6ZoneAndBrackets(u.hostname);
+                  const blocked =
+                    host === "localhost" ||
+                    host.endsWith(".localhost") ||
+                    host.endsWith(".local") ||
+                    host.endsWith(".internal") ||
+                    (net.isIP(host) !== 0 && isBlockedIpAddress(host));
+                  safeTarget = u.protocol === "https:" && !u.username && !u.password && !blocked && !hasInstallRoute(u.pathname);
+                } catch {
+                  safeTarget = false;
+                }
+              } else if (target.startsWith("mezon://") || target.startsWith("mezon.ai://")) {
+                const rest = target.startsWith("mezon://") ? target.slice(8) : target.slice(11);
+                safeTarget = Boolean(rest) && !rest.includes("@") && !hasInstallRoute(rest);
+              }
+            }
+            if (!safeTarget) {
+              throw Object.assign(new Error("Invalid or disallowed deep link target"), {
                 statusCode: CapStatus.INVALID_ARGS,
               });
             }
@@ -933,11 +974,12 @@ export class CapabilityBroker {
               }
               const audio = payload.audio !== false;
               const video = Boolean(payload.video);
+              const failClosed = Boolean(this.opts.voiceRoom);
               if (audio) {
-                await this.ensureMediaPermission("audio", "Join voice room with microphone audio", false);
+                await this.ensureMediaPermission("audio", "Join voice room with microphone audio", failClosed);
               }
               if (video) {
-                await this.ensureMediaPermission("camera", "Join voice room with camera video", false);
+                await this.ensureMediaPermission("camera", "Join voice room with camera video", failClosed);
               }
               const next = this.opts.voiceRoom
                 ? await this.opts.voiceRoom.join({ roomKey, audio, video })
@@ -986,10 +1028,11 @@ export class CapabilityBroker {
                   statusCode: CapStatus.INVALID_ARGS,
                 });
               }
+              const failClosed = Boolean(this.opts.voiceRoom);
               if (enabled && msg.methodId === 7) {
-                await this.ensureMediaPermission("audio", "Enable microphone in voice room", false);
+                await this.ensureMediaPermission("audio", "Enable microphone in voice room", failClosed);
               } else if (enabled && msg.methodId === 8) {
-                await this.ensureMediaPermission("camera", "Enable camera in voice room", false);
+                await this.ensureMediaPermission("camera", "Enable camera in voice room", failClosed);
               }
               let next: VoiceSessionSnapshot;
               if (this.opts.voiceRoom) {

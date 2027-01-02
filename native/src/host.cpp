@@ -68,8 +68,69 @@ int64_t parse_web_app_data_auth_date(const std::string& web_app_data) {
 
 bool is_safe_deep_link_url(std::string_view url) {
     if (url.empty() || url.size() > 2048) return false;
-    return url.rfind("https://", 0) == 0 || url.rfind("mezon://", 0) == 0 ||
-           url.rfind("mezon.ai://", 0) == 0;
+    for (unsigned char c : url) {
+        if (c <= 0x20 || c == 0x7F || c == '\\') return false;
+    }
+    auto lower_str = [](std::string_view s) {
+        std::string out;
+        out.reserve(s.size());
+        for (unsigned char c : s) {
+            out.push_back(static_cast<char>(std::tolower(c)));
+        }
+        return out;
+    };
+    auto starts_with_install_route = [](std::string_view path_low) {
+        while (!path_low.empty() && path_low.front() == '/') path_low.remove_prefix(1);
+        auto match_route = [&](std::string_view route) {
+            if (path_low.size() < route.size() || path_low.compare(0, route.size(), route) != 0) {
+                return false;
+            }
+            if (path_low.size() == route.size()) return true;
+            char next = path_low[route.size()];
+            return next == '/' || next == '?' || next == '#';
+        };
+        return match_route("capp/install") || match_route("app/install");
+    };
+    if (url.rfind("https://", 0) == 0) {
+        try {
+            auto [origin, host] = extract_https_origin(url);
+            (void)origin;
+            if (host == "localhost" ||
+                (host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0) ||
+                (host.size() > 6 && host.compare(host.size() - 6, 6, ".local") == 0) ||
+                (host.size() > 9 && host.compare(host.size() - 9, 9, ".internal") == 0)) {
+                return false;
+            }
+            bool looks_like_ip = !host.empty() && (host.find(':') != std::string::npos ||
+                std::all_of(host.begin(), host.end(), [](unsigned char c) {
+                    return std::isdigit(c) || c == '.';
+                }));
+            if (looks_like_ip && is_blocked_ip(host)) {
+                return false;
+            }
+        } catch (...) {
+            return false;
+        }
+        std::string_view rest = url.substr(8);
+        size_t path_pos = rest.find_first_of("/?#");
+        if (path_pos != std::string_view::npos) {
+            std::string path_low = lower_str(rest.substr(path_pos));
+            if (starts_with_install_route(path_low)) return false;
+        }
+        return true;
+    }
+    std::string_view rest;
+    if (url.rfind("mezon://", 0) == 0) {
+        rest = url.substr(8);
+    } else if (url.rfind("mezon.ai://", 0) == 0) {
+        rest = url.substr(11);
+    } else {
+        return false;
+    }
+    if (rest.empty() || rest.find('@') != std::string_view::npos) return false;
+    std::string rest_low = lower_str(rest);
+    if (starts_with_install_route(rest_low)) return false;
+    return true;
 }
 
 std::string trim_ascii(std::string_view s) {
@@ -753,8 +814,21 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
                     body = err_json(e.what());
                 }
             } else if (mid == 4) {
-                const auto* url_v = args.get("url");
-                std::string url = (url_v && url_v->is_string()) ? url_v->as_string() : "";
+                try {
+                    chat.consume_gesture_token(gesture_tok);
+                    chat.record_post_rate_limit();
+                } catch (const PolicyError& e) {
+                    if (e.kind == PolicyError::Kind::GestureRequired) status = cap_status::GESTURE_REQUIRED;
+                    else if (e.kind == PolicyError::Kind::RateLimited) status = cap_status::RATE_LIMITED;
+                    else status = cap_status::PERMISSION_DENIED;
+                    body = err_json(e.what());
+                    break;
+                }
+                const auto* target_v = args.get("target");
+                if (!target_v || !target_v->is_string()) {
+                    target_v = args.get("url");
+                }
+                std::string url = (target_v && target_v->is_string()) ? trim_ascii(target_v->as_string()) : "";
                 if (!is_safe_deep_link_url(url)) {
                     status = cap_status::INVALID_ARGS;
                     body = err_json("Invalid or disallowed deep link URL");
@@ -777,9 +851,12 @@ std::vector<std::vector<uint8_t>> CappHost::handle_cap_call(const uint8_t* bytes
             if (mid == 1) {
                 try {
                     media.check_audio_meter_subscribe();
-                    if (permissions.status(PermissionScope::Audio) == PermissionStatus::Denied) {
+                    auto audio_status = permissions.status(PermissionScope::Audio);
+                    if (audio_status != PermissionStatus::Granted) {
                         status = cap_status::PERMISSION_DENIED;
-                        body = err_json("audio permission denied by user");
+                        body = err_json(audio_status == PermissionStatus::Denied
+                                            ? "audio permission denied by user"
+                                            : "audio permission not granted");
                         break;
                     }
                     permissions.consume_if_once(PermissionScope::Audio);

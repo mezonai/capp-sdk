@@ -238,6 +238,7 @@ async function mountPlayer(opts) {
         return await resp.json();
       },
       resolveRemoteVideoStream: (trackId) => new MediaStream(),
+      onRequestPermission: async () => ({ granted: true, mode: "always" }),
       voiceRoom: {
         join: async ({ roomKey, audio, video }) => {
           const resp = await fetch("/api/private-voice/action", {

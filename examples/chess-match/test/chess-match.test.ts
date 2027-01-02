@@ -258,6 +258,7 @@ test("examples/chess-match full rules, spectator, resign/rematch, and private vo
         channelId: "chan-chess",
         authPrivateKeyHex: "",
         authPublicKeyHex: "",
+        onRequestPermission: async () => ({ granted: true, mode: "always" }),
         getHostSession: () =>
           generateMezonWebAppData({
             user: { id: userId, username: displayName.toLowerCase(), display_name: displayName },

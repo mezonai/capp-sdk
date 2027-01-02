@@ -997,10 +997,19 @@ test("P0/P1/P2 regressions: fzstd browser openMzaBrowser, IPv6 SSRF filters, KV 
   const opened = await browserMod.openMzaBrowser(signed, {
     trustedDeveloperKeys: new Map([[devKp.keyIdHex, devKp.publicKeyHex]]),
     requireDeveloperSig: true,
+    requireRegistrySig: false,
   });
   assert.deepEqual(
     Array.from(opened.readFile("dist/app.wasm")),
     [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]
+  );
+
+  // Default openMzaBrowser fails closed without a trusted registry countersignature
+  await assert.rejects(
+    browserMod.openMzaBrowser(signed, {
+      trustedDeveloperKeys: new Map([[devKp.keyIdHex, devKp.publicKeyHex]]),
+    }),
+    /registry.*signature verification failed/i
   );
 
   // Untrusted key rejected
@@ -1795,5 +1804,146 @@ test("BrowserCappHost enforces manifest booleans, resolveMediaToken, fail-closed
   assert.equal(JSON.parse(resB.payload).transactionId, "tx-browser-1");
   assert.match(JSON.parse(resA.payload).txHash, /^0x[0-9a-f]{64}$/);
   assert.equal(host.getPermissionStatus("wallet.send_token"), "prompt");
+  win.close();
+});
+
+test("security audit hardening: SVG asset blocking, Zstd window cap, Wasm table clamping, openDeepLink gesture+scheme", async () => {
+  const browserMod = await import("../src/browser.js");
+  const { validateAndClampWasmBinary } = await import("../src/wasm-sandbox.js");
+  const { CoreWasmComputeRunner } = await import("../src/wasm-compute.js");
+  const { packMza, signMza, generateEd25519KeyPair, validateZstdFrameHeader } = await import("@mezon/capp-bundle");
+  const { encodeCommit, NodeKind, PropId, TypeTag, Opcode } = await import("@mezon/capp-wire");
+
+  // 1. Zstd frame header declaring windowLog=25 (32 MiB > 8 MiB) rejected before allocation
+  const badZstdFrame = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0x00, 0x78, 0x01, 0x00, 0x00]);
+  assert.throws(() => validateZstdFrameHeader(badZstdFrame, 8 * 1024 * 1024, 4 * 1024 * 1024), /window size/i);
+
+  // 2. Wasm Section 4 table bombs and table64 rejected; valid small tables clamped
+  const pushUleb = (arr: number[], n: number) => {
+    let v = n >>> 0;
+    do {
+      let b = v & 0x7f;
+      v >>>= 7;
+      if (v !== 0) b |= 0x80;
+      arr.push(b);
+    } while (v !== 0);
+  };
+  const mkWasm = (sections: Array<{ id: number; body: number[] }>) => {
+    const out = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+    for (const s of sections) {
+      out.push(s.id);
+      pushUleb(out, s.body.length);
+      out.push(...s.body);
+    }
+    return new Uint8Array(out);
+  };
+  const oversizedTbl = [0x01, 0x70, 0x00];
+  pushUleb(oversizedTbl, 70_000);
+  assert.throws(() => validateAndClampWasmBinary(mkWasm([{ id: 4, body: oversizedTbl }]), 256), /exceeds ceiling/i);
+  assert.throws(() => validateAndClampWasmBinary(mkWasm([{ id: 4, body: [0x01, 0x70, 0x04, 0x01] }]), 256), /table flags/i);
+  // Compute runner rejects start section (section 8)
+  const startRunner = new CoreWasmComputeRunner({
+    loadBytes: () => mkWasm([{ id: 8, body: [0x00] }]),
+  });
+  await assert.rejects(() => startRunner.ensureLoaded(), /start section/i);
+
+  // 3. SVG asset:// is blocked on host origin instead of minting image/svg+xml blob URL
+  const svgBytes = new TextEncoder().encode('<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>');
+  const devKp = generateEd25519KeyPair();
+  const regKp = generateEd25519KeyPair();
+  const unsigned = packMza(makeManifest(), [
+    { path: "dist/app.wasm", data: new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]), compress: true },
+    { path: "assets/evil.svg", data: svgBytes, compress: false },
+    { path: "assets/disguised.png", data: svgBytes, compress: false },
+  ]);
+  const dualSigned = signMza(unsigned, {
+    developerPrivateKeyHex: devKp.privateKeyHex,
+    developerPublicKeyHex: devKp.publicKeyHex,
+    registryPrivateKeyHex: regKp.privateKeyHex,
+    registryPublicKeyHex: regKp.publicKeyHex,
+  });
+  const openedBundle = await browserMod.openMzaBrowser(dualSigned, {
+    trustedDeveloperKeys: new Map([[devKp.keyIdHex, devKp.publicKeyHex]]),
+    trustedRegistryKeys: new Map([[regKp.keyIdHex, regKp.publicKeyHex]]),
+  });
+  const win = new Window();
+  const doc = win.document as unknown as Document;
+  const hostEl = doc.createElement("div");
+  const outMsgs: Uint8Array[] = [];
+  const bh = new browserMod.BrowserCappHost(
+    hostEl,
+    openedBundle.manifest,
+    (b) => outMsgs.push(b),
+    {},
+    openedBundle as any
+  );
+  bh.applyCommit(
+    encodeCommit(1, 0, [
+      { op: Opcode.CREATE_NODE, nodeId: 1, kind: NodeKind.IMAGE, parentId: 0, index: 0 },
+      { op: Opcode.PATCH_PROPS, nodeId: 1, props: [{ propId: PropId.SRC, value: { tag: TypeTag.STRING_REF, value: "asset://assets/evil.svg" } }] },
+      { op: Opcode.CREATE_NODE, nodeId: 2, kind: NodeKind.IMAGE, parentId: 0, index: 1 },
+      { op: Opcode.PATCH_PROPS, nodeId: 2, props: [{ propId: PropId.SRC, value: { tag: TypeTag.STRING_REF, value: "asset://assets/disguised.png" } }] },
+    ])
+  );
+  const img1 = bh.renderer.getElement(1) as HTMLImageElement;
+  const img2 = bh.renderer.getElement(2) as HTMLImageElement;
+  assert.equal(img1.getAttribute("src"), null);
+  assert.equal(img1.dataset.blockedSrc, "asset://assets/evil.svg");
+  assert.equal(img2.getAttribute("src"), null);
+  assert.equal(img2.dataset.blockedSrc, "asset://assets/disguised.png");
+
+  // 4. openDeepLink enforces gesture token and blocks javascript: & recursive install routes
+  const popRes = () => {
+    for (let i = outMsgs.length - 1; i >= 0; i--) {
+      const m = decodeControlMessage(outMsgs[i]!);
+      if (m.type === ControlMsgType.CAP_RESULT) return m;
+    }
+    throw new Error("missing cap result");
+  };
+  await bh.handleCapCallBytes(
+    encodeControlMessage({
+      type: ControlMsgType.CAP_CALL,
+      reqId: 90,
+      capId: CapId.CHAT,
+      methodId: 4,
+      userGestureToken: 0n,
+      payload: JSON.stringify({ target: "https://example.com" }),
+    })
+  );
+  assert.equal(popRes().status, CapStatus.GESTURE_REQUIRED);
+
+  const broker = new CapabilityBroker({
+    manifest: makeManifest(),
+    userId: "u1",
+    channelId: "c1",
+    authPrivateKeyHex: devKp.privateKeyHex,
+    authPublicKeyHex: devKp.publicKeyHex,
+  });
+  const jsDl = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 91,
+        capId: CapId.CHAT,
+        methodId: 4,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({ target: "javascript:alert(1)" }),
+      })
+    ))!
+  );
+  assert.ok(jsDl.type === ControlMsgType.CAP_RESULT && jsDl.status === CapStatus.INVALID_ARGS);
+  const instDl = decodeControlMessage(
+    (await broker.handleCapCallBytes(
+      encodeControlMessage({
+        type: ControlMsgType.CAP_CALL,
+        reqId: 92,
+        capId: CapId.CHAT,
+        methodId: 4,
+        userGestureToken: broker.gestures.mint(),
+        payload: JSON.stringify({ target: "https://mezon.ai/capp/install?url=https://evil.example/a.mza" }),
+      })
+    ))!
+  );
+  assert.ok(instDl.type === ControlMsgType.CAP_RESULT && instDl.status === CapStatus.INVALID_ARGS);
   win.close();
 });

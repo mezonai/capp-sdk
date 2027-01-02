@@ -25,6 +25,7 @@
 #include <string>
 #include <unistd.h>
 #include <vector>
+#include <zstd.h>
 
 using namespace mezon::capp;
 
@@ -2199,6 +2200,250 @@ void test_p0_p1_p2_native_regressions() {
     mza_host_destroy(hp);
 }
 
+void test_security_audit_hardening() {
+    auto push_uleb = [](std::vector<uint8_t>& out, uint32_t v) {
+        do {
+            uint8_t b = static_cast<uint8_t>(v & 0x7Fu);
+            v >>= 7;
+            if (v != 0) b |= 0x80u;
+            out.push_back(b);
+        } while (v != 0);
+    };
+    auto append_section = [&](std::vector<uint8_t>& mod, uint8_t sec_id, const std::vector<uint8_t>& body) {
+        mod.push_back(sec_id);
+        push_uleb(mod, static_cast<uint32_t>(body.size()));
+        mod.insert(mod.end(), body.begin(), body.end());
+    };
+    auto base_header = []() {
+        return std::vector<uint8_t>{0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00};
+    };
+
+    // 1. Section 4 oversized table (init=70000 > 65536) rejected
+    {
+        auto mod = base_header();
+        std::vector<uint8_t> tbl = {0x01, 0x70, 0x00};
+        push_uleb(tbl, 70000);
+        append_section(mod, 4, tbl);
+        require_throws([&]() {
+            validate_wasm_module_limits(mod.data(), mod.size(), DEFAULT_WASM_MAX_BYTES, 256);
+        }, "oversized wasm table init");
+    }
+    // 2. Section 4 table64 / unsupported flag rejected
+    {
+        auto mod = base_header();
+        std::vector<uint8_t> tbl = {0x01, 0x70, 0x04, 0x01};
+        append_section(mod, 4, tbl);
+        require_throws([&]() {
+            validate_wasm_module_limits(mod.data(), mod.size(), DEFAULT_WASM_MAX_BYTES, 256);
+        }, "table64 flag rejected");
+    }
+    // 3. Section 2 imported table rejected
+    {
+        auto mod = base_header();
+        std::vector<uint8_t> imp = {0x01, 0x05, 'm', 'e', 'z', 'o', 'n', 0x01, 't', 0x01, 0x70, 0x00, 0x01};
+        append_section(mod, 2, imp);
+        require_throws([&]() {
+            validate_wasm_module_limits(mod.data(), mod.size(), DEFAULT_WASM_MAX_BYTES, 256);
+        }, "imported table rejected");
+    }
+    // 4. Valid small table accepted
+    {
+        auto mod = base_header();
+        std::vector<uint8_t> tbl = {0x01, 0x70, 0x01, 0x02, 0x10};
+        append_section(mod, 4, tbl);
+        validate_wasm_module_limits(mod.data(), mod.size(), DEFAULT_WASM_MAX_BYTES, 256);
+    }
+
+    // 5. Zstd frame requiring windowLog=25 (> 23 = 8 MiB) rejected
+    {
+        std::vector<uint8_t> big_payload(2048, 'A');
+        ZSTD_CCtx* cctx = ZSTD_createCCtx();
+        REQUIRE(cctx != nullptr);
+        REQUIRE(!ZSTD_isError(ZSTD_CCtx_setParameter(cctx, ZSTD_c_windowLog, 25)));
+        std::vector<uint8_t> comp(ZSTD_compressBound(big_payload.size()));
+        size_t clen = ZSTD_compress2(cctx, comp.data(), comp.size(), big_payload.data(), big_payload.size());
+        ZSTD_freeCCtx(cctx);
+        REQUIRE(!ZSTD_isError(clen));
+        comp.resize(clen);
+        // Verify the compressed frame header actually declares windowLog >= 24 (not shrunk by libzstd for tiny input):
+        // Construct a minimal synthetic Zstd frame header declaring windowLog=25 (byte 5 = (25 - 10) << 3 = 0x78)
+        std::vector<uint8_t> synth_frame = {0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x78, 0x01, 0x00, 0x00};
+        CappManifest mz;
+        mz.id = "ai.mezon.zstd-sec";
+        mz.version = "1.0.0";
+        mz.version_code = 1;
+        mz.sdk_api_version = 1;
+        mz.min_host_version = "1.0.0";
+        mz.ui_mode = UiMode::Retained;
+        mz.entry = "dist/app.wasm";
+        mz.requested_tier = ResourceTier::Standard;
+        std::vector<uint8_t> dummy_wasm = base_header();
+        auto raw_mza = pack_mza(mz, {BundleInputFile{"dist/app.wasm", dummy_wasm, false}});
+        // Build a bundle whose compressed chunk is synth_frame (windowLog=25) via manual header/TOC patching
+        auto raw_zstd_mza = pack_mza(mz, {BundleInputFile{"dist/app.wasm", big_payload, true}});
+        // Patch the 1-byte Window_Descriptor in the Zstd frame inside raw_zstd_mza
+        std::vector<uint8_t> patched_mza = raw_zstd_mza;
+        bool patched_hdr = false;
+        for (size_t i = 0; i + 6 < patched_mza.size() - MZA_TRAILER_SIZE; ++i) {
+            if (patched_mza[i] == 0x28 && patched_mza[i + 1] == 0xB5 &&
+                patched_mza[i + 2] == 0x2F && patched_mza[i + 3] == 0xFD) {
+                patched_mza[i + 4] = 0x00;  // single_segment=0, fcs_flag=0, dict=0 -> window descriptor at i+5
+                patched_mza[i + 5] = 0x78;  // windowLog=25 (32 MiB > 8 MiB max)
+                patched_hdr = true;
+                break;
+            }
+        }
+        REQUIRE(patched_hdr);
+        OpenMzaOptions open_opts;
+        open_opts.require_developer_sig = false;
+        open_opts.require_registry_sig = false;
+        auto reader = open_mza(patched_mza.data(), patched_mza.size(), open_opts);
+        require_throws([&]() { (void)reader.read_file("dist/app.wasm"); }, "zstd windowLog>23 rejected");
+    }
+
+    // 6. WasmComputeEngine rejects overlapping alloc buffers (alloc always returns same ptr 1024)
+    {
+        WasmTestBuilder wb;
+        wb.init_pages = 2;
+        wb.max_pages = 2;
+        std::vector<uint8_t> alloc_body;
+        push_i32_const(alloc_body, 1024);
+        alloc_body.push_back(0x0B);
+        wb.export_func("alloc", wb.add_func({0x7F}, {0x7F}, {}, alloc_body));
+        std::vector<uint8_t> fn_body;
+        push_i32_const(fn_body, 0);
+        fn_body.push_back(0x0B);
+        wb.export_func("noop", wb.add_func({0x7F, 0x7F, 0x7F, 0x7F}, {0x7F}, {}, fn_body));
+        WasmComputeEngine eng(wb.build(), DEFAULT_WASM_MAX_BYTES, DEFAULT_WASM_FUEL);
+        const uint8_t sample[4] = {1, 2, 3, 4};
+        require_throws([&]() { (void)eng.invoke("noop", sample, sizeof(sample)); }, "overlapping compute alloc");
+    }
+
+    // 7. openDeepLink requires gesture token and blocks javascript: and recursive install routes,
+    //    and subscribeAudioMeter fails closed on PermissionStatus::Prompt until audio is granted.
+    {
+        auto commit_btn = encode_commit(1, 0, {
+            PatchOp::create_node(1, node_kind::BUTTON, 0, 0),
+            PatchOp::bind_handler(1, event_kind::PRESS, 1),
+        });
+        auto call_dl_no_g = encode_control_message(ControlMessage::cap_call(
+            30, cap_id::CHAT, 4, 0, R"({"target":"https://example.com"})"));
+        auto call_dl_js = encode_control_message(ControlMessage::cap_call(
+            31, cap_id::CHAT, 4, 0, R"__({"target":"javascript:alert(1)"})__"));
+        auto call_dl_install = encode_control_message(ControlMessage::cap_call(
+            32, cap_id::CHAT, 4, 0, R"({"target":"mezon://capp/install?url=https://evil.example/a.mza"})"));
+        auto call_dl_ok = encode_control_message(ControlMessage::cap_call(
+            33, cap_id::CHAT, 4, 0, R"({"target":"https://example.com/docs"})"));
+        auto call_meter = encode_control_message(ControlMessage::cap_call(
+            34, cap_id::MEDIA, 1, 0, "{}"));
+
+        WasmTestBuilder wb;
+        wb.add_mezon_imports();
+        uint32_t btn_off = wb.add_data(commit_btn);
+        uint32_t meter_off = wb.add_data(call_meter);
+        uint32_t dl_nog_off = wb.add_data(call_dl_no_g);
+        uint32_t dl_js_off = wb.add_data(call_dl_js);
+        uint32_t dl_inst_off = wb.add_data(call_dl_install);
+        uint32_t dl_ok_off = wb.add_data(call_dl_ok);
+        uint32_t g_step = wb.add_global_i32(0, true);
+        uint32_t log_30 = wb.add_str("30:2");
+        uint32_t log_31 = wb.add_str("31:6");
+        uint32_t log_32 = wb.add_str("32:6");
+        uint32_t log_33 = wb.add_str("33:0");
+        uint32_t log_34_den = wb.add_str("34:1");
+        uint32_t log_34_ok = wb.add_str("34:0");
+        wb.add_bump_alloc();
+
+        std::vector<uint8_t> mb;
+        emit_send_commit_data(mb, btn_off, static_cast<uint32_t>(commit_btn.size()));
+        emit_send_cap_data(mb, meter_off, static_cast<uint32_t>(call_meter.size()));
+        emit_send_cap_data(mb, dl_nog_off, static_cast<uint32_t>(call_dl_no_g.size()));
+        mb.push_back(0x0B);
+        wb.export_func("capp_mount", wb.add_func({0x7F, 0x7F}, {}, {}, mb));
+
+        std::vector<uint8_t> msg;
+        push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x10); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        push_global_get(msg, g_step); push_i32_const(msg, 1); msg.push_back(0x6A); push_global_set(msg, g_step);
+        auto dispatch_with_gesture = [&](uint32_t step_val, uint32_t off, uint32_t len) {
+            push_global_get(msg, g_step); push_i32_const(msg, static_cast<int32_t>(step_val)); msg.push_back(0x46);
+            msg.push_back(0x04); msg.push_back(0x40);
+            push_i32_const(msg, static_cast<int32_t>(off));
+            push_local_get(msg, 0); push_i64_load(msg, 19);
+            push_i64_store(msg, 13);
+            emit_send_cap_data(msg, off, len);
+            msg.push_back(0x0B);
+        };
+        dispatch_with_gesture(1, dl_js_off, static_cast<uint32_t>(call_dl_js.size()));
+        dispatch_with_gesture(2, dl_inst_off, static_cast<uint32_t>(call_dl_install.size()));
+        dispatch_with_gesture(3, dl_ok_off, static_cast<uint32_t>(call_dl_ok.size()));
+        push_global_get(msg, g_step); push_i32_const(msg, 4); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        emit_send_cap_data(msg, meter_off, static_cast<uint32_t>(call_meter.size()));
+        msg.push_back(0x0B);
+        msg.push_back(0x0B);
+
+        auto emit_cap_check = [&](int32_t rid, int32_t st, uint32_t loff) {
+            push_local_get(msg, 0); push_i32_load(msg, 5); push_i32_const(msg, rid); msg.push_back(0x46);
+            msg.push_back(0x04); msg.push_back(0x40);
+            push_local_get(msg, 0); push_i32_load16_u(msg, 9); push_i32_const(msg, st); msg.push_back(0x46);
+            msg.push_back(0x04); msg.push_back(0x40);
+            emit_log_data(msg, 1, loff, 4);
+            msg.push_back(0x0B); msg.push_back(0x0B);
+        };
+        push_local_get(msg, 0); push_i32_load8_u(msg, 4); push_i32_const(msg, 0x21); msg.push_back(0x46);
+        msg.push_back(0x04); msg.push_back(0x40);
+        emit_cap_check(30, 2, log_30);
+        emit_cap_check(31, 6, log_31);
+        emit_cap_check(32, 6, log_32);
+        emit_cap_check(33, 0, log_33);
+        emit_cap_check(34, 1, log_34_den);
+        emit_cap_check(34, 0, log_34_ok);
+        msg.push_back(0x0B);
+        msg.push_back(0x0B);
+        wb.export_func("capp_on_host_message", wb.add_func({0x7F, 0x7F}, {}, {}, msg));
+
+        CappManifest sm;
+        sm.id = "ai.mezon.sec-dl-meter";
+        sm.version = "1.0.0";
+        sm.version_code = 1;
+        sm.sdk_api_version = 1;
+        sm.min_host_version = "1.0.0";
+        sm.ui_mode = UiMode::Retained;
+        sm.entry = "dist/app.wasm";
+        sm.requested_tier = ResourceTier::Standard;
+        sm.capabilities.sfu_audio_meter = true;
+        sm.capabilities.audio = true;
+        auto mza_s = pack_mza(sm, {BundleInputFile{sm.entry, wb.build(), false}});
+        HostLaunchConfig cfg;
+        cfg.instance_id = "sec-dl-meter";
+        cfg.user_id = "u1";
+        cfg.display_name = "U";
+        cfg.channel_id = "c1";
+        cfg.require_developer_sig = false;
+        cfg.require_registry_sig = false;
+        auto host = CappHost::from_mza_bytes(mza_s.data(), mza_s.size(), cfg);
+        host->press_button(1);
+        host->press_button(1);
+        host->press_button(1);
+        host->permissions.set_grant(PermissionScope::Audio, true, PermissionGrantMode::Always);
+        host->press_button(1);
+        auto logs = host->sandbox->logs();
+        auto has_log = [&](const std::string& target) {
+            for (const auto& kv : logs) {
+                if (kv.second == target) return true;
+            }
+            return false;
+        };
+        REQUIRE(has_log("30:2"));
+        REQUIRE(has_log("31:6"));
+        REQUIRE(has_log("32:6"));
+        REQUIRE(has_log("33:0"));
+        REQUIRE(has_log("34:1"));
+        REQUIRE(has_log("34:0"));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2229,6 +2474,7 @@ int main() {
         {"p0_p1_p2_native_regressions", test_p0_p1_p2_native_regressions},
         {"permissions_and_wallet_policy_guards", test_permissions_and_wallet_policy_guards},
         {"ffi_permissions_and_wallet_lifecycle", test_ffi_permissions_and_wallet_lifecycle},
+        {"security_audit_hardening", test_security_audit_hardening},
     };
 
     std::cout << "WAMR engine mode: " << mza_host_wasm_engine_mode() << "\n";

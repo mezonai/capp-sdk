@@ -656,7 +656,36 @@ export class ShadowDomRenderer {
     else el.removeAttribute("tabindex");
   }
 
+  private isUnsafeImageAsset(assetPath: string, bytes: Uint8Array): boolean {
+    const low = assetPath.toLowerCase();
+    const allowedExt =
+      low.endsWith(".png") ||
+      low.endsWith(".jpg") ||
+      low.endsWith(".jpeg") ||
+      low.endsWith(".webp") ||
+      low.endsWith(".gif");
+    if (!allowedExt) return true;
+    let i = 0;
+    if (bytes.byteLength >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+      i = 3;
+    }
+    while (i < bytes.byteLength && (bytes[i] === 0x20 || bytes[i] === 0x09 || bytes[i] === 0x0a || bytes[i] === 0x0d)) {
+      i++;
+    }
+    const head = new TextDecoder("utf-8", { fatal: false })
+      .decode(bytes.subarray(i, Math.min(bytes.byteLength, i + 64)))
+      .toLowerCase();
+    return (
+      head.startsWith("<svg") ||
+      head.startsWith("<?xml") ||
+      head.startsWith("<!doctype") ||
+      head.startsWith("<html")
+    );
+  }
+
   private applyImageSrc(nodeId: number, img: HTMLImageElement, src: string): void {
+    img.referrerPolicy = "no-referrer";
+    img.setAttribute?.("referrerpolicy", "no-referrer");
     if (src.startsWith("media://")) {
       const token = src.slice("media://".length);
       const resolved = token ? this.opts.resolveMediaToken?.(token) ?? null : null;
@@ -674,15 +703,31 @@ export class ShadowDomRenderer {
       try {
         if (this.opts.bundleReader?.hasFile(assetPath)) {
           const bytes = this.opts.bundleReader.readFile(assetPath);
-          const mime = assetPath.endsWith(".svg")
-            ? "image/svg+xml"
-            : assetPath.endsWith(".jpg") || assetPath.endsWith(".jpeg")
+          if (this.isUnsafeImageAsset(assetPath, bytes)) {
+            const prev = this.blobUrls.get(nodeId);
+            if (prev) {
+              URL.revokeObjectURL(prev);
+              this.blobUrls.delete(nodeId);
+            }
+            img.removeAttribute("src");
+            img.dataset.blockedSrc = src;
+            img.alt = "Blocked unsafe image asset";
+            return;
+          }
+          const low = assetPath.toLowerCase();
+          const mime =
+            low.endsWith(".jpg") || low.endsWith(".jpeg")
               ? "image/jpeg"
-              : "image/png";
+              : low.endsWith(".webp")
+                ? "image/webp"
+                : low.endsWith(".gif")
+                  ? "image/gif"
+                  : "image/png";
           const prev = this.blobUrls.get(nodeId);
           if (prev) URL.revokeObjectURL(prev);
           const blobUrl = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: mime }));
           this.blobUrls.set(nodeId, blobUrl);
+          delete img.dataset.blockedSrc;
           img.src = blobUrl;
           return;
         }

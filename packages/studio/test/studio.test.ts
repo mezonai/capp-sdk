@@ -275,6 +275,42 @@ test("Studio server builds & signs templates cleanly without mutating workspace 
     assert.equal(qrResp.headers.get("content-type"), "image/svg+xml; charset=utf-8");
     assert.ok((await qrResp.text()).startsWith("<svg "));
 
+    // 7b. DNS-rebinding Host header & cross-site Sec-Fetch-Site/Origin rejected on /api/*
+    const studioPort = new URL(studioUrl).port;
+    const rebindStatus = await new Promise<number>((resolve, reject) => {
+      const req = http.request(
+        {
+          host: "127.0.0.1",
+          port: Number(studioPort),
+          path: "/api/keys/export?kind=dev",
+          method: "GET",
+          headers: { host: `evil.rebind.attacker:${studioPort}` },
+        },
+        (r) => {
+          r.resume();
+          r.on("end", () => resolve(r.statusCode ?? 0));
+        }
+      );
+      req.on("error", reject);
+      req.end();
+    });
+    assert.equal(rebindStatus, 403);
+
+    const crossSiteResp = await fetch(`${studioUrl}/api/keys/export?kind=dev`, {
+      headers: { "sec-fetch-site": "cross-site" },
+    });
+    assert.equal(crossSiteResp.status, 403);
+
+    const crossOriginResp = await fetch(`${studioUrl}/api/upload-and-sign`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "https://evil.example",
+      },
+      body: JSON.stringify({}),
+    });
+    assert.equal(crossOriginResp.status, 403);
+
     // 8. Delete bundle
     const delResp = await fetch(`${studioUrl}/api/bundles/${upJson.bundle.slug}`, { method: "DELETE" });
     assert.equal(delResp.status, 200);

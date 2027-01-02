@@ -314,6 +314,72 @@ export function signMza(mzaBytes: Uint8Array, signOpts: SignMzaOptions): Uint8Ar
   return out;
 }
 
+export function validateZstdFrameHeader(
+  compressed: Uint8Array,
+  maxWindowBytes = 8 * 1024 * 1024,
+  maxContentBytes = 4 * 1024 * 1024
+): void {
+  if (compressed.byteLength < 5) {
+    throw new BundleSecurityError("Truncated Zstd frame header");
+  }
+  const magic =
+    ((compressed[0]! |
+      (compressed[1]! << 8) |
+      (compressed[2]! << 16) |
+      (compressed[3]! << 24)) >>>
+      0);
+  if (magic !== 0xfd2fb528) {
+    throw new BundleSecurityError(`Disallowed or invalid Zstd frame magic: 0x${magic.toString(16)}`);
+  }
+  const desc = compressed[4]!;
+  if ((desc & 0x08) !== 0) {
+    throw new BundleSecurityError("Invalid Zstd frame descriptor (reserved bit set)");
+  }
+  const singleSegment = ((desc >> 5) & 1) === 1;
+  const dictIdFlag = desc & 0x03;
+  const fcsFlag = desc >> 6;
+  let pos = 5;
+  let windowSize = 0;
+  if (!singleSegment) {
+    if (pos >= compressed.byteLength) {
+      throw new BundleSecurityError("Truncated Zstd window descriptor");
+    }
+    const wd = compressed[pos++]!;
+    const exponent = wd >> 3;
+    const mantissa = wd & 0x07;
+    const winBase = 2 ** (10 + exponent);
+    windowSize = winBase + (winBase / 8) * mantissa;
+    if (windowSize > maxWindowBytes) {
+      throw new BundleSecurityError(
+        `Zstd window size (${windowSize}B) exceeds limit (${maxWindowBytes}B)`
+      );
+    }
+  }
+  const dictBytes = dictIdFlag === 3 ? 4 : dictIdFlag;
+  pos += dictBytes;
+  const fcsBytes = fcsFlag === 0 ? (singleSegment ? 1 : 0) : 1 << fcsFlag;
+  if (pos + fcsBytes > compressed.byteLength) {
+    throw new BundleSecurityError("Truncated Zstd frame content size");
+  }
+  let frameContentSize = 0n;
+  for (let i = 0; i < fcsBytes; i++) {
+    frameContentSize |= BigInt(compressed[pos + i]!) << BigInt(i * 8);
+  }
+  if (fcsFlag === 1) {
+    frameContentSize += 256n;
+  }
+  if (fcsBytes > 0 && frameContentSize > BigInt(maxContentBytes)) {
+    throw new BundleSecurityError(
+      `Zstd frame content size (${frameContentSize}B) exceeds limit (${maxContentBytes}B)`
+    );
+  }
+  if (singleSegment && frameContentSize > BigInt(maxWindowBytes)) {
+    throw new BundleSecurityError(
+      `Zstd single-segment window (${frameContentSize}B) exceeds limit (${maxWindowBytes}B)`
+    );
+  }
+}
+
 export class MzaReader {
   private readonly entriesByPath = new Map<string, MzaTocEntry>();
 
@@ -352,6 +418,7 @@ export class MzaReader {
     if (entry.codec === CompressionCodec.RAW) {
       out = new Uint8Array(slice);
     } else {
+      validateZstdFrameHeader(slice, 8 * 1024 * 1024, this.budgets.maxAssetBytes);
       try {
         out = new Uint8Array(
           zlib.zstdDecompressSync(slice, { maxOutputLength: entry.uncompressedSize })
