@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
-use crate::commands::init::find_monorepo_root;
+use crate::commands::init::{find_monorepo_root, strip_windows_verbatim_prefix};
 use crate::manifest::{validate_manifest, CappManifest, UiMode};
 use crate::mza::{pack_mza, BundleInputFile};
 use crate::wasm_inspect::has_wasm_magic;
@@ -147,7 +147,19 @@ fn atomic_copy_file(src: &Path, dst: &Path) -> Result<()> {
         std::process::id()
     );
     let tmp_out = dst.with_file_name(tmp_name);
-    if let Err(err) = fs::copy(src, &tmp_out).and_then(|_| fs::rename(&tmp_out, dst)) {
+    if let Err(err) = fs::copy(src, &tmp_out).and_then(|_| match fs::rename(&tmp_out, dst) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            #[cfg(windows)]
+            {
+                if dst.exists() {
+                    let _ = fs::remove_file(dst);
+                    return fs::rename(&tmp_out, dst);
+                }
+            }
+            Err(rename_err)
+        }
+    }) {
         let _ = fs::remove_file(&tmp_out);
         return Err(err.into());
     }
@@ -192,8 +204,10 @@ fn build_rust_wasm(
     out_entry_path: &Path,
     repo_root: Option<&Path>,
 ) -> Result<()> {
-    let abs_project = fs::canonicalize(project_dir)
-        .with_context(|| format!("Failed to canonicalize {}", project_dir.display()))?;
+    let abs_project = strip_windows_verbatim_prefix(
+        fs::canonicalize(project_dir)
+            .with_context(|| format!("Failed to canonicalize {}", project_dir.display()))?,
+    );
     let cargo_toml_path = abs_project.join("Cargo.toml");
     let crate_name = parse_cargo_crate_name(&cargo_toml_path)?;
 
@@ -205,7 +219,9 @@ fn build_rust_wasm(
             abs_project.join(p)
         }
     } else if let Some(root) = repo_root {
-        let abs_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        let abs_root = fs::canonicalize(root)
+            .map(strip_windows_verbatim_prefix)
+            .unwrap_or_else(|_| root.to_path_buf());
         if abs_project.starts_with(&abs_root) {
             abs_root.join("target")
         } else {
@@ -354,8 +370,10 @@ fn assert_wasm_magic(bytes: &[u8], label: &str) -> Result<()> {
 }
 
 pub fn build_project(project_dir: &Path, out_file: Option<&Path>) -> Result<BuildResult> {
-    let abs_project_dir = fs::canonicalize(project_dir)
-        .with_context(|| format!("Missing project directory: {}", project_dir.display()))?;
+    let abs_project_dir = strip_windows_verbatim_prefix(
+        fs::canonicalize(project_dir)
+            .with_context(|| format!("Missing project directory: {}", project_dir.display()))?,
+    );
     let manifest_path = abs_project_dir.join("mezon.app.json");
     if !manifest_path.is_file() {
         bail!("Missing mezon.app.json in {}", abs_project_dir.display());

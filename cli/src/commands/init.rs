@@ -8,6 +8,67 @@ use serde_json::json;
 // Valid 1x1 transparent PNG bytes matching packages/cli/src/commands/init.ts
 const SAMPLE_PNG_HEX: &str = "89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d49444154789c6360000000020001e221bc330000000049454e44ae426082";
 
+const EMBEDDED_MEZON_CAPP_H: &str = include_str!("../../../sdks/c/mezon_capp.h");
+const EMBEDDED_RUST_SDK_FILES: &[(&str, &str)] = &[
+    (
+        "Cargo.toml",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/Cargo.toml"),
+    ),
+    (
+        "src/abi.rs",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/src/abi.rs"),
+    ),
+    (
+        "src/app.rs",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/src/app.rs"),
+    ),
+    (
+        "src/caps.rs",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/src/caps.rs"),
+    ),
+    (
+        "src/json.rs",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/src/json.rs"),
+    ),
+    (
+        "src/lib.rs",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/src/lib.rs"),
+    ),
+    (
+        "src/wire.rs",
+        include_str!("../../../sdks/rust/mezon-capp-sdk/src/wire.rs"),
+    ),
+];
+
+/// Strips Windows `\\?\` verbatim prefixes returned by `fs::canonicalize` so
+/// external compilers, linkers, and Cargo manifests receive normal paths.
+pub fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn write_embedded_rust_sdk(sdk_root: &Path) -> Result<()> {
+    for (rel, contents) in EMBEDDED_RUST_SDK_FILES {
+        let dest = sdk_root.join(rel);
+        if let Some(parent) = dest.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&dest, contents)
+            .with_context(|| format!("Failed to write embedded SDK file {}", dest.display()))?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum InitLanguage {
     Rust,
@@ -76,6 +137,15 @@ fn sanitize_crate_name(app_id: &str) -> String {
 }
 
 pub fn init_project(target_dir: &Path, app_id: &str, lang: InitLanguage) -> Result<()> {
+    init_project_with_options(target_dir, app_id, lang, false)
+}
+
+pub fn init_project_with_options(
+    target_dir: &Path,
+    app_id: &str,
+    lang: InitLanguage,
+    standalone: bool,
+) -> Result<()> {
     fs::create_dir_all(target_dir.join("src"))
         .with_context(|| format!("Failed to create {}", target_dir.join("src").display()))?;
     fs::create_dir_all(target_dir.join("assets"))
@@ -187,20 +257,33 @@ void capp_on_host_message(int32_t msg_ptr, int32_t msg_len) {
 }
 "#;
         fs::write(target_dir.join("src/app.c"), app_c)?;
+        if standalone || find_monorepo_root(Some(target_dir)).is_none() {
+            let inc_dir = target_dir.join("include");
+            fs::create_dir_all(&inc_dir)?;
+            fs::write(inc_dir.join("mezon_capp.h"), EMBEDDED_MEZON_CAPP_H)?;
+        }
         fs::write(target_dir.join(".gitignore"), "dist/\n*.key.json\n")?;
         return Ok(());
     }
 
     let crate_name = sanitize_crate_name(app_id);
-    let sdk_dep = match find_monorepo_root(Some(target_dir)) {
+    let monorepo_root = if standalone {
+        None
+    } else {
+        find_monorepo_root(Some(target_dir))
+    };
+    let sdk_dep = match monorepo_root {
         Some(root) => {
-            let sdk_path = root.join("sdks/rust/mezon-capp-sdk");
+            let sdk_path = strip_windows_verbatim_prefix(root.join("sdks/rust/mezon-capp-sdk"));
             format!(
                 "mezon-capp-sdk = {{ path = {} }}",
                 serde_json::to_string(&sdk_path.to_string_lossy())?
             )
         }
-        None => r#"mezon-capp-sdk = "0.1.0""#.to_owned(),
+        None => {
+            write_embedded_rust_sdk(&target_dir.join(".mezon/sdk"))?;
+            r#"mezon-capp-sdk = { path = ".mezon/sdk" }"#.to_owned()
+        }
     };
 
     let cargo_toml = format!(

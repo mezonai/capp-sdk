@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
+use sha2::{Digest, Sha256};
 
 use crate::commands::build::{build_project, BuildResult};
+use crate::commands::init::strip_windows_verbatim_prefix;
 use crate::manifest::{canonicalize_bundle_path, CappManifest, UiMode};
 use crate::mza::{open_mza, MzaReader, OpenMzaOptions};
 
@@ -442,7 +444,255 @@ impl Drop for DevServerHandle {
     }
 }
 
-fn read_http_path(stream: &mut TcpStream) -> Option<String> {
+#[derive(Debug, Clone, Default)]
+pub struct DevServerConfig {
+    pub app_token: Option<String>,
+    pub web_app_data: Option<String>,
+    pub default_user_id: Option<String>,
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let mut k = [0u8; 64];
+    if key.len() > 64 {
+        let h = Sha256::digest(key);
+        k[..32].copy_from_slice(&h);
+    } else {
+        k[..key.len()].copy_from_slice(key);
+    }
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..64 {
+        ipad[i] ^= k[i];
+        opad[i] ^= k[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(data);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let out = outer.finalize();
+    let mut res = [0u8; 32];
+    res.copy_from_slice(&out);
+    res
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((bytes.len() + 2) / 3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn encode_go_query(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')');
+        if unreserved {
+            out.push(b as char);
+        } else if b == b' ' {
+            out.push('+');
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn percent_decode_form(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+            out.push(bytes[i]);
+            i += 1;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_query_params(query: Option<&str>) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    let Some(q) = query else {
+        return map;
+    };
+    for part in q.split('&') {
+        if part.is_empty() {
+            continue;
+        }
+        let (k, v) = match part.split_once('=') {
+            Some((k, v)) => (k, v),
+            None => (part, ""),
+        };
+        map.insert(percent_decode_form(k), percent_decode_form(v));
+    }
+    map
+}
+
+pub fn generate_mezon_web_app_data(
+    app_token: &str,
+    user_id: &str,
+    username: &str,
+    display_name: &str,
+    auth_date: Option<u64>,
+    query_id: Option<&str>,
+) -> String {
+    let now_sec = auth_date.unwrap_or_else(|| {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    });
+    let auth_date_str = now_sec.to_string();
+    let qid = match query_id {
+        Some(q) if !q.is_empty() => q.to_owned(),
+        _ => {
+            let mut rnd = [0u8; 8];
+            let _ = getrandom::getrandom(&mut rnd);
+            hex::encode(rnd)
+        }
+    };
+    let user_json = format!(
+        r#"{{"id":{},"username":{},"avatar_url":"","display_name":{}}}"#,
+        serde_json::to_string(user_id).unwrap_or_else(|_| "\"\"".to_owned()),
+        serde_json::to_string(username).unwrap_or_else(|_| "\"\"".to_owned()),
+        serde_json::to_string(display_name).unwrap_or_else(|_| "\"\"".to_owned()),
+    );
+
+    let sig_key = hmac_sha256(app_token.as_bytes(), b"WebAppSignature");
+    let sig_hex = hex::encode(hmac_sha256(&sig_key, auth_date_str.as_bytes()));
+    let signature = base64_encode(sig_hex.as_bytes());
+
+    let str_web_app_data = format!(
+        "query_id={}&user={}&auth_date={}&signature={}",
+        encode_go_query(&qid),
+        encode_go_query(&user_json),
+        auth_date_str,
+        encode_go_query(&signature),
+    );
+    let data_key = hmac_sha256(app_token.as_bytes(), b"WebAppData");
+    let hash = hex::encode(hmac_sha256(&data_key, str_web_app_data.as_bytes()));
+    format!("{str_web_app_data}&hash={hash}")
+}
+
+fn parse_web_app_data_assertion(
+    raw: &str,
+    fallback_id: &str,
+    fallback_display: &str,
+) -> serde_json::Value {
+    let params = parse_query_params(Some(raw));
+    let query_id = params.get("query_id").cloned().unwrap_or_default();
+    let auth_date = params
+        .get("auth_date")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(0);
+    let mut uid = String::new();
+    let mut username = String::new();
+    let mut display_name = String::new();
+    let mut avatar_url = String::new();
+    if let Some(user_str) = params.get("user") {
+        if let Ok(u) = serde_json::from_str::<serde_json::Value>(user_str) {
+            if let Some(v) = u.get("id") {
+                if let Some(s) = v.as_str() {
+                    uid = s.to_owned();
+                } else if let Some(n) = v.as_i64() {
+                    uid = n.to_string();
+                }
+            }
+            if let Some(s) = u.get("username").and_then(|v| v.as_str()) {
+                username = s.to_owned();
+            }
+            if let Some(s) = u
+                .get("display_name")
+                .or_else(|| u.get("displayName"))
+                .and_then(|v| v.as_str())
+            {
+                display_name = s.to_owned();
+            }
+            if let Some(s) = u
+                .get("avatar_url")
+                .or_else(|| u.get("avatarUrl"))
+                .and_then(|v| v.as_str())
+            {
+                avatar_url = s.to_owned();
+            }
+        }
+    }
+    if uid.is_empty() {
+        uid = fallback_id.to_owned();
+    }
+    if username.is_empty() {
+        username = uid.clone();
+    }
+    if display_name.is_empty() {
+        display_name = if !fallback_display.is_empty() {
+            fallback_display.to_owned()
+        } else {
+            username.clone()
+        };
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
+    let expires_at_ms = if auth_date > 0 {
+        auth_date * 1000 + 240_000
+    } else {
+        now_ms + 240_000
+    };
+    let mut user_obj = serde_json::json!({
+        "id": uid,
+        "username": username,
+        "displayName": display_name,
+    });
+    if !avatar_url.is_empty() {
+        user_obj["avatarUrl"] = serde_json::Value::String(avatar_url);
+    }
+    serde_json::json!({
+        "webAppData": raw,
+        "queryId": query_id,
+        "authDate": auth_date,
+        "expiresAtMs": expires_at_ms,
+        "user": user_obj,
+    })
+}
+
+fn read_http_target(stream: &mut TcpStream) -> Option<(String, Option<String>)> {
     let mut buf = [0u8; 4096];
     let mut total = 0usize;
     loop {
@@ -460,8 +710,14 @@ fn read_http_path(stream: &mut TcpStream) -> Option<String> {
     let text = std::str::from_utf8(&buf[..total]).ok()?;
     let line = text.lines().next()?;
     let target = line.split_whitespace().nth(1)?;
-    let path = target.split('?').next().unwrap_or("/");
-    Some(path.to_owned())
+    match target.split_once('?') {
+        Some((p, q)) => Some((p.to_owned(), Some(q.to_owned()))),
+        None => Some((target.to_owned(), None)),
+    }
+}
+
+fn read_http_path(stream: &mut TcpStream) -> Option<String> {
+    read_http_target(stream).map(|(p, _)| p)
 }
 
 fn write_response(
@@ -650,8 +906,10 @@ fn open_mza_dev(bytes: &[u8]) -> Result<MzaReader> {
 
 impl DevSource {
     fn from_path(target: &Path) -> Result<(Self, CappManifest)> {
-        let canon = fs::canonicalize(target)
-            .with_context(|| format!("Missing project directory or .mza file: {}", target.display()))?;
+        let canon = strip_windows_verbatim_prefix(
+            fs::canonicalize(target)
+                .with_context(|| format!("Missing project directory or .mza file: {}", target.display()))?,
+        );
         let is_mza = canon.is_file()
             && canon
                 .extension()
@@ -802,6 +1060,15 @@ pub fn start_dev_server(
     host_port: u16,
     sandbox_port: u16,
 ) -> Result<DevServerHandle> {
+    start_dev_server_with_config(project_or_mza, host_port, sandbox_port, DevServerConfig::default())
+}
+
+pub fn start_dev_server_with_config(
+    project_or_mza: &Path,
+    host_port: u16,
+    sandbox_port: u16,
+    config: DevServerConfig,
+) -> Result<DevServerHandle> {
     let (source, initial_manifest) = DevSource::from_path(project_or_mza)?;
     let initial_id = html_escape(&initial_manifest.id);
     let initial_version = html_escape(&initial_manifest.version);
@@ -856,6 +1123,7 @@ pub fn start_dev_server(
 
     let host_shutdown = Arc::clone(&shutdown);
     let host_sandbox_url = html_escape(&sandbox_url);
+    let host_config = config.clone();
     let host_thread = thread::spawn(move || {
         for incoming in host_listener.incoming() {
             if host_shutdown.load(Ordering::SeqCst) {
@@ -866,12 +1134,84 @@ pub fn start_dev_server(
             };
             let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
             let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-            let path = read_http_path(&mut stream).unwrap_or_else(|| "/".to_owned());
+            let (path, query) = read_http_target(&mut stream).unwrap_or_else(|| ("/".to_owned(), None));
             let headers = [
                 ("Access-Control-Allow-Origin", "*"),
                 ("X-Content-Type-Options", "nosniff"),
             ];
             match path.as_str() {
+                "/api/host-session" => {
+                    let qp = parse_query_params(query.as_deref());
+                    let fallback_uid = host_config
+                        .default_user_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("user_alice");
+                    let req_uid = qp
+                        .get("userId")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(fallback_uid);
+                    let req_username = qp
+                        .get("username")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(req_uid);
+                    let req_display = qp
+                        .get("displayName")
+                        .map(|s| s.trim())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("Alice");
+
+                    let static_wad = host_config
+                        .web_app_data
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+                    let app_token = host_config
+                        .app_token
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty());
+
+                    let payload = if let Some(raw_wad) = static_wad {
+                        let mut v = parse_web_app_data_assertion(raw_wad, req_uid, req_display);
+                        v["signed"] = serde_json::Value::Bool(true);
+                        v["mode"] = serde_json::Value::String("static_web_app_data".to_owned());
+                        v
+                    } else if let Some(token) = app_token {
+                        let raw_wad = generate_mezon_web_app_data(
+                            token,
+                            req_uid,
+                            req_username,
+                            req_display,
+                            None,
+                            None,
+                        );
+                        let mut v = parse_web_app_data_assertion(&raw_wad, req_uid, req_display);
+                        v["signed"] = serde_json::Value::Bool(true);
+                        v["mode"] = serde_json::Value::String("signed_app_token".to_owned());
+                        v
+                    } else {
+                        serde_json::json!({
+                            "signed": false,
+                            "mode": "mock",
+                        })
+                    };
+                    let body = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
+                    let auth_headers = [
+                        ("Cache-Control", "no-store"),
+                        ("X-Content-Type-Options", "nosniff"),
+                    ];
+                    write_response(
+                        &mut stream,
+                        "200 OK",
+                        "application/json; charset=utf-8",
+                        &auth_headers,
+                        &body,
+                    );
+                }
                 "/" | "/index.html" => {
                     let html = EMULATOR_HTML
                         .replace("__APP_ID__", &initial_id)

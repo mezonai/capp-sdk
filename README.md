@@ -146,6 +146,21 @@ Native host runtime modules live under [`native/`](native/) (pure C/C++17 + `WAM
 
 ---
 
+## Standalone `capp` Binary (Linux / macOS / Windows)
+
+Prebuilt zero-dependency `capp` CLI binaries are produced by [`.github/workflows/publish.yml`](.github/workflows/publish.yml) on release tags (`v*`) and `workflow_dispatch`:
+
+- `capp-linux-x86_64.tar.gz` (`x86_64-unknown-linux-musl`, fully statically linked — no glibc or `libzstd` required)
+- `capp-linux-aarch64.tar.gz` (`aarch64-unknown-linux-musl`, fully statically linked)
+- `capp-macos-arm64.tar.gz` (`aarch64-apple-darwin`, links only `/usr/lib/libSystem.B.dylib`, macOS 11+)
+- `capp-macos-x86_64.tar.gz` (`x86_64-apple-darwin`, links only `/usr/lib/libSystem.B.dylib`, macOS 11+)
+- `capp-windows-x86_64.zip` (`x86_64-pc-windows-msvc`, static CRT — no VC++ Redistributable required)
+- `SHA256SUMS.txt`
+
+Both the Rust SDK (`mezon-capp-sdk`) and C/C++ header (`mezon_capp.h`) are embedded directly inside the binary, so `capp init` works offline outside the monorepo (pass `--standalone` to force local `.mezon/sdk` / `include/mezon_capp.h` embedding inside a monorepo checkout). Compiling guest `.wasm` modules still requires the guest toolchain (`cargo` + `wasm32-unknown-unknown` for Rust, or `clang` + `lld` for C/C++).
+
+---
+
 ## Build & Test From Source
 
 ```bash

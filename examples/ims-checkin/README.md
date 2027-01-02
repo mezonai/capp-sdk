@@ -22,4 +22,16 @@ capp emu examples/ims-checkin --port 4310
 node --test examples/ims-checkin/test/ims-checkin.test.mjs
 ```
 
-> **Note:** `capp emu` provides an unsigned dev `webAppData` assertion (`emu_sig`), so live `ims-api.nccsoft.vn` will reject `/auth/login-mezon`. Click **Open Camera & Capture** → **Use Sample Selfie** (or **Upload Photo** / live webcam) to exercise camera capture and `media://` preview interactively, and run `node --test examples/ims-checkin/test/ims-checkin.test.mjs` to exercise every IMS API flow end-to-end against a mock IMS backend.
+> **Note:** By default `capp emu` provides an unsigned dev `webAppData` assertion (`emu_sig`), so live `ims-api.nccsoft.vn` will reject `/auth/login-mezon`. Click **Open Camera & Capture** → **Use Sample Selfie** (or **Upload Photo** / live webcam) to exercise camera capture and `media://` preview interactively, and run `node --test examples/ims-checkin/test/ims-checkin.test.mjs` to exercise every IMS API flow end-to-end against a mock IMS backend.
+>
+> **Testing against live `ims-api.nccsoft.vn`:**
+> - Sign fresh assertions server-side with your Mezon app token (never exposed to the browser):
+>   ```bash
+>   capp emu examples/ims-checkin --port 4310 --app-token "$MEZON_APP_TOKEN" --user-id "$MEZON_USER_ID"
+>   ```
+> - Or pass a pre-signed `web_app_data` string (via CLI/env or pasted in-memory in **Permissions → Host Session Auth**):
+>   ```bash
+>   capp emu examples/ims-checkin --port 4310 --web-app-data "$MEZON_WEB_APP_DATA"
+>   ```
+> - Or seed `ims_access_token` (and optionally `ims_refresh_token`) directly in the **KV Storage** inspector tab and click **Rebuild & Remount**.
+> - Note: IMS `verifyMezonHash` enforces a 60-second `auth_date` window, so your host clock must match real UTC time.

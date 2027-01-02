@@ -16,6 +16,140 @@ permissions:
   id-token: write
 
 jobs:
+  build-cli-binaries:
+    name: Build standalone capp (${{ matrix.artifact }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            artifact: capp-linux-x86_64
+            archive_ext: tar.gz
+            bin_name: capp
+          - os: ubuntu-latest
+            target: aarch64-unknown-linux-musl
+            artifact: capp-linux-aarch64
+            archive_ext: tar.gz
+            bin_name: capp
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: capp-macos-arm64
+            archive_ext: tar.gz
+            bin_name: capp
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            artifact: capp-macos-x86_64
+            archive_ext: tar.gz
+            bin_name: capp
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: capp-windows-x86_64
+            archive_ext: zip
+            bin_name: capp.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install musl-tools (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Setup aarch64 musl cross-toolchain
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        uses: taiki-e/setup-cross-toolchain-action@v1
+        with:
+          target: aarch64-unknown-linux-musl
+
+      - name: Build static release binary (Linux x86_64 musl)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --manifest-path cli/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Build static release binary (Linux aarch64 musl)
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --manifest-path cli/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Build release binary (macOS)
+        if: startsWith(matrix.os, 'macos')
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --manifest-path cli/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Build static CRT release binary (Windows MSVC)
+        if: startsWith(matrix.os, 'windows')
+        env:
+          RUSTFLAGS: "-C target-feature=+crt-static"
+        run: cargo build --manifest-path cli/Cargo.toml --release --target ${{ matrix.target }}
+
+      - name: Verify zero non-OS runtime dependencies (Linux)
+        if: startsWith(matrix.os, 'ubuntu')
+        run: |
+          BIN="cli/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          INFO="$(file "$BIN")"
+          echo "$INFO"
+          echo "$INFO" | grep -qi "statically linked"
+          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+            "$BIN" --version
+          fi
+
+      - name: Verify zero non-OS runtime dependencies (macOS)
+        if: startsWith(matrix.os, 'macos')
+        run: |
+          BIN="cli/target/${{ matrix.target }}/release/${{ matrix.bin_name }}"
+          LIBS="$(otool -L "$BIN")"
+          echo "$LIBS"
+          NON_SYS="$(echo "$LIBS" | tail -n +2 | awk '{print $1}' | grep -v '^/usr/lib/libSystem\.B\.dylib$' || true)"
+          if [ -n "$NON_SYS" ]; then
+            echo "ERROR: unexpected dynamic library dependencies:"
+            echo "$NON_SYS"
+            exit 1
+          fi
+          if [ "${{ matrix.target }}" = "aarch64-apple-darwin" ]; then
+            "$BIN" --version
+          fi
+
+      - name: Verify zero VC++ Redistributable dependencies (Windows)
+        if: startsWith(matrix.os, 'windows')
+        shell: pwsh
+        run: |
+          $bin = "cli\target\${{ matrix.target }}\release\${{ matrix.bin_name }}"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find "VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe" | Select-Object -First 1
+          $deps = & $dumpbin /dependents $bin | Out-String
+          Write-Host $deps
+          if ($deps -match "VCRUNTIME140|MSVCP140|api-ms-win-crt-") {
+            throw "ERROR: Dynamic CRT dependency detected in $bin"
+          }
+          & $bin --version
+
+      - name: Package archive (Unix)
+        if: matrix.archive_ext == 'tar.gz'
+        run: |
+          mkdir -p dist-bin
+          tar -C "cli/target/${{ matrix.target }}/release" -czf "dist-bin/${{ matrix.artifact }}.tar.gz" "${{ matrix.bin_name }}"
+
+      - name: Package archive (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-bin | Out-Null
+          Compress-Archive -Path "cli\target\${{ matrix.target }}\release\${{ matrix.bin_name }}" -DestinationPath "dist-bin\${{ matrix.artifact }}.zip" -Force
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist-bin/*
+
   publish:
     runs-on: ubuntu-latest
     steps:
@@ -40,14 +174,6 @@ jobs:
           npm run build
           npm test
 
-      - name: Build sample .mza bundles
-        run: |
-          mkdir -p release-assets
-          node packages/cli/dist/src/cli.js build examples/standup-bot --out release-assets/standup-bot.mza
-          node packages/cli/dist/src/cli.js build examples/counter-c --out release-assets/counter-c.mza
-          node packages/cli/dist/src/cli.js build examples/team-poll --out release-assets/team-poll.mza
-          node packages/cli/dist/src/cli.js build examples/chess-match --out release-assets/chess-match.mza
-
       - name: Publish npm packages in dependency order
         if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.publish_npm == 'true'
         env:
@@ -62,9 +188,48 @@ jobs:
             npm publish --workspace="packages/$pkg" --access public --provenance
           done
 
-      - name: Create GitHub Release with sample .mza artifacts
+  release:
+    needs: [publish, build-cli-binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install clang & lld for sample C example
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - name: Download standalone capp binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Build sample .mza bundles using standalone Linux capp binary
+        run: |
+          mkdir -p /tmp/capp-bin
+          tar -C /tmp/capp-bin -xzf release-assets/capp-linux-x86_64.tar.gz
+          chmod +x /tmp/capp-bin/capp
+          for ex in standup-bot counter-c team-poll chess-match webgl-stage ims-checkin token-tip; do
+            /tmp/capp-bin/capp build "examples/$ex" --out "release-assets/$ex.mza"
+          done
+          rm -rf /tmp/capp-bin
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          (cd release-assets && sha256sum $(ls -1 | sort) > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: release-assets/*
+
+      - name: Create GitHub Release with standalone capp binaries & sample .mza artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release-assets/*.mza
+          files: release-assets/*
           generate_release_notes: true
